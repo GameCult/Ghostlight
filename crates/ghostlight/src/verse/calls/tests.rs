@@ -3,7 +3,7 @@ use crate::CommandId;
 use crate::controllers::{
     InferenceFaultClass, InferenceFaultDisposition, RequestShape, tool_request,
 };
-use codex_connector::{CodexInputItem, CodexToolDefinition};
+use model_connector::{InputItem, ToolDefinition};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MODEL: &str = "hosted/test-model";
@@ -73,10 +73,10 @@ fn request_for(command: CommandId, prompt: &str, max_output_tokens: u32) -> Infe
         InferencePurpose::Persona,
         MODEL,
         "Respond only in prose.",
-        vec![CodexInputItem::UserText {
+        vec![InputItem::UserText {
             text: prompt.into(),
         }],
-        Vec::<CodexToolDefinition>::new(),
+        Vec::<ToolDefinition>::new(),
         RequestShape {
             max_output_tokens,
             parallel_tool_calls: false,
@@ -100,13 +100,7 @@ fn bound_of(prepared: &PreparedInference) -> u64 {
         .expect("a provider request serializes")
         .len() as u64;
     payload
-        + u64::from(
-            prepared
-                .invocation
-                .request
-                .max_output_tokens
-                .expect("an allowance"),
-        )
+        + u64::from(prepared.invocation.request.max_output_tokens)
 }
 
 fn reply(text: &str, receipt: &str) -> InferenceOutput {
@@ -275,17 +269,6 @@ async fn cap_refuses_before_the_provider_is_called() {
         .infer(probe)
         .await
         .expect("a call that fits the cap is made");
-    assert_eq!(inner.calls(), 1);
-
-    // A request with no output allowance has no bound and is refused.
-    let mut open_ended = prepared_for("open ended", 1_200);
-    open_ended.invocation.request.max_output_tokens = None;
-    let unbounded = recording(&inner, &store, "run-open", u64::MAX);
-    let fault = unbounded
-        .infer(open_ended)
-        .await
-        .expect_err("no allowance, no bound");
-    assert_eq!(fault.class(), InferenceFaultClass::BudgetExhausted);
     assert_eq!(inner.calls(), 1);
 }
 
@@ -969,20 +952,20 @@ async fn usage_one_token_over_the_bound_faults_and_stores_no_record() {
 #[test]
 fn the_replay_key_covers_what_the_request_asks_and_not_what_names_it() {
     let base = prepared_for("key", 1_200).invocation.request.clone();
-    let digest = |edit: &dyn Fn(&mut CodexProviderRequest)| {
+    let digest = |edit: &dyn Fn(&mut ProviderRequest)| {
         let mut request = base.clone();
         edit(&mut request);
         content_digest(&request).unwrap()
     };
     let same = digest(&|_| {});
     assert_eq!(same, content_digest(&base).unwrap());
-    let changes: Vec<(&str, Box<dyn Fn(&mut CodexProviderRequest)>)> = vec![
+    let changes: Vec<(&str, Box<dyn Fn(&mut ProviderRequest)>)> = vec![
         ("model", Box::new(|r| r.model.push('x'))),
         ("instructions", Box::new(|r| r.instructions.push('x'))),
         (
             "tools",
             Box::new(|r| {
-                r.tools.push(CodexToolDefinition {
+                r.tools.push(ToolDefinition {
                     name: "t".into(),
                     description: "d".into(),
                     parameters_json: "{}".into(),
@@ -991,27 +974,19 @@ fn the_replay_key_covers_what_the_request_asks_and_not_what_names_it() {
         ),
         (
             "input",
-            Box::new(|r| r.input.push(CodexInputItem::UserText { text: "x".into() })),
+            Box::new(|r| r.input.push(InputItem::UserText { text: "x".into() })),
         ),
         (
             "max_output_tokens",
-            Box::new(|r| r.max_output_tokens = Some(1)),
+            Box::new(|r| r.max_output_tokens = 1),
         ),
         (
             "reasoning_effort",
-            Box::new(|r| r.reasoning_effort = Some("low".into())),
-        ),
-        (
-            "service_tier",
-            Box::new(|r| r.service_tier = Some("flex".into())),
+            Box::new(|r| r.reasoning_effort = Some(model_connector::ReasoningEffort::High)),
         ),
         (
             "output_schema_json",
             Box::new(|r| r.output_schema_json = Some("{}".into())),
-        ),
-        (
-            "previous_response_id",
-            Box::new(|r| r.previous_response_id = Some("p".into())),
         ),
         (
             "parallel_tool_calls",
@@ -1019,29 +994,21 @@ fn the_replay_key_covers_what_the_request_asks_and_not_what_names_it() {
         ),
         ("schema_id", Box::new(|r| r.schema_id.push_str(".v2"))),
         (
-            "reasoning_summary",
-            Box::new(|r| r.reasoning_summary = Some("auto".into())),
-        ),
-        (
-            "output_format_name",
-            Box::new(|r| r.output_format_name = Some("persona_reply".into())),
-        ),
-        (
             "tool_choice",
             Box::new(|r| {
                 r.tool_choice = match r.tool_choice {
-                    codex_connector::CodexToolChoice::Auto => {
-                        codex_connector::CodexToolChoice::Required
+                    model_connector::ToolChoice::Auto => {
+                        model_connector::ToolChoice::Required
                     }
-                    codex_connector::CodexToolChoice::Required => {
-                        codex_connector::CodexToolChoice::Auto
+                    model_connector::ToolChoice::Required => {
+                        model_connector::ToolChoice::Auto
                     }
                 }
             }),
         ),
         (
-            "prompt_cache_key",
-            Box::new(|r| r.prompt_cache_key = Some("ghostlight-persona-1".into())),
+            "cache_retention",
+            Box::new(|r| r.cache_retention = Some(model_connector::CacheRetention::Short)),
         ),
     ];
     for (field, change) in changes {

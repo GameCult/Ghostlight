@@ -6,11 +6,11 @@
 //! own vocabulary. Both spell a property the same way because both spell it
 //! here. Nothing in this module reads world state, a snapshot, or a config.
 
-use codex_connector::CodexToolDefinition;
+use model_connector::ToolDefinition;
 use serde_json::{Value, json};
 
-pub(super) fn tool(name: &str, description: &str, schema: Value) -> CodexToolDefinition {
-    CodexToolDefinition {
+pub(super) fn tool(name: &str, description: &str, schema: Value) -> ToolDefinition {
+    ToolDefinition {
         name: name.into(),
         description: description.into(),
         parameters_json: serde_json::to_string(&schema)
