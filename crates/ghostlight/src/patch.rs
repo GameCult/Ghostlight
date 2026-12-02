@@ -1578,6 +1578,9 @@ pub enum Mismatch {
     /// tool catalog would have two tools with one name.
     DuplicateAffordanceKind {
         handle: DraftHandle,
+        /// The kind name already taken, by the kernel's own speak entry or by
+        /// a standing or earlier declared entry: grant that entry instead.
+        kind: AffordanceKindName,
     },
     DuplicateRole {
         handle: DraftHandle,
@@ -3327,6 +3330,7 @@ pub(super) fn resolve_patch(
             if !kind_names.insert(affordance.kind.clone()) {
                 mismatches.push(Mismatch::DuplicateAffordanceKind {
                     handle: affordance.handle.clone(),
+                    kind: affordance.kind.clone(),
                 });
             }
         }
@@ -8386,7 +8390,8 @@ mod tests {
         assert_eq!(
             rejected,
             vec![Mismatch::DuplicateAffordanceKind {
-                handle: DraftHandle::new("second")
+                handle: DraftHandle::new("second"),
+                kind: AffordanceKindName("haul".into()),
             }]
         );
 
