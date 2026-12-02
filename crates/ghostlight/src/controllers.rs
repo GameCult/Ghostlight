@@ -42,9 +42,9 @@ use cultcache_rs::{CacheBackingStore, CultCacheEnvelope, OwnedRedbMessagePackBac
 use ghostlight_persona_projection::{
     CaptureToolFeedback, GroupedAgentPrompt, InterpretationAccumulator, InterpretationFinalization,
     InterpretationReport, InterpreterPrompt, LabeledView, OperationalAgentPrompt, PersonaPrompt,
-    PersonaTurn, PersonaTurnBinding, ProjectorPrompt, RecordGapToolCall, SourceSpan, TranslationGapKind,
+    NarratorPrompt, PersonaTurn, PersonaTurnBinding, ProjectorPrompt, RecordGapToolCall, SourceSpan, TranslationGapKind,
     build_grouped_agent_prompt, build_interpreter_prompt, build_operational_agent_prompt,
-    build_persona_prompt, build_projector_prompt, sha256,
+    build_narrator_prompt, build_persona_prompt, build_projector_prompt, sha256,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -4794,9 +4794,9 @@ impl PersonaLane {
         )
     }
 
-    /// The player's own view: the same Projector `turn` runs, over the
-    /// player's own selected slice, with no Persona stage after it (Q11,
-    /// P6.3).
+    /// The player's own view: the storyteller over the player's own selected
+    /// slice, in second person. Not the Persona lane's Projector, whose
+    /// lived stream is written from inside a person (Q11, P6.3).
     pub async fn narrate(
         &self,
         command_id: CommandId,
@@ -4808,16 +4808,15 @@ impl PersonaLane {
             });
         }
         let selected = self.select(opportunity).await?;
-        let projector = build_projector_invocation(
+        let narrator = build_narrator_invocation(
             |request| self.prepare(request),
             command_id,
             &self.projector_model,
             &selected,
         )?;
-        let projector_output = self.infer(projector.invocation).await?;
-        let (lived_stream, _projector_receipt) =
-            projector_output.prose_only(InferencePurpose::Projector)?;
-        Ok(lived_stream)
+        let narrator_output = self.infer(narrator).await?;
+        let (narration, _receipt) = narrator_output.prose_only(InferencePurpose::Projector)?;
+        Ok(narration)
     }
 }
 
@@ -4864,6 +4863,54 @@ impl SelectedDecision {
             "pressures": self.projector_pressures(),
         }))
         .map_err(|error| ControllerError::Serialization(error.to_string()))
+    }
+
+    /// What the storyteller may know of the player's surroundings, all from
+    /// this subject's own slice: the place, who stands in it, and each open way
+    /// out of it with the place it leads to. Who stands beyond an exit is
+    /// another subject's position and stays out.
+    fn narrator_context(&self) -> Result<String, ControllerError> {
+        serde_json::to_string_pretty(&json!({
+            "world": self.snapshot.title,
+            "player": self.subject.label,
+            "place": self.place_label(self.subject.position),
+            "now": self.snapshot.now,
+            "permission": catalog_permissions(&self.granted),
+            "present": self.present_labels(),
+            "exits": self.narrator_exits(),
+            "material": self.projector_material(),
+            "holdings": self.projector_holdings(),
+            "dependencies": self.projector_dependencies(),
+            "authority": self.projector_authority(),
+            "offices_held": self.projector_offices(&self.subject.offices_held),
+            "offices_granted": self.projector_offices(&self.subject.offices_granted),
+            "redress": self.projector_redress(),
+            "commitments": self.projector_commitments(),
+            "pressures": self.projector_pressures(),
+        }))
+        .map_err(|error| ControllerError::Serialization(error.to_string()))
+    }
+
+    /// The open routes that leave the subject's place, with where each leads.
+    fn narrator_exits(&self) -> Vec<Value> {
+        let Some(here) = self.subject.position else {
+            return Vec::new();
+        };
+        self.subject
+            .components
+            .routes
+            .keys()
+            .filter_map(|edge_id| self.snapshot.routes.iter().find(|route| route.id == *edge_id))
+            .filter(|route| route.from == here && route.open)
+            .map(|route| {
+                json!({
+                    "label": route.label,
+                    "leads_to": self.place_label(Some(route.to)),
+                    "access": route.access,
+                    "cost": route.cost,
+                })
+            })
+            .collect()
     }
 
     /// Who else stands in this subject's own place, by label. The same reach
@@ -6730,6 +6777,30 @@ fn build_projector_invocation(
         guidance,
         invocation,
     })
+}
+
+/// The one builder of the storyteller's request for a human player's view.
+fn build_narrator_invocation(
+    prepare: impl Fn(InferenceRequest) -> Result<PreparedInference, ControllerError>,
+    command_id: CommandId,
+    model: &str,
+    selected: &SelectedDecision,
+) -> Result<PreparedInference, ControllerError> {
+    let prompt = build_narrator_prompt(&NarratorPrompt {
+        player: &selected.subject.label,
+        typed_context: &selected.narrator_context()?,
+        visible_stimulus: &selected.visible_stimulus()?,
+        domain_guidance: &selected.snapshot.guidance(),
+        word_budget: PERSONA_WORD_BUDGET,
+    });
+    prepare(text_request(
+        command_id,
+        InferencePurpose::Projector,
+        model,
+        "Narrate the player's present moment to the player, in second person, from the private view in the user message. Return only that narration.",
+        prompt,
+        1_200,
+    )?)
 }
 
 /// The Persona request these inputs build, unprepared. Its only input is the
