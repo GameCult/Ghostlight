@@ -46,7 +46,7 @@ textarea { resize: vertical; line-height: 1.5; }
 .line { border-left: 4px solid var(--bad); background: var(--badbg); border-radius: .4rem; padding: .6rem .8rem; margin: .75rem 0; }
 .line.info { border-color: var(--accent); background: var(--panel); }
 .turn { margin: 1.4rem 0; }
-.you { color: var(--muted); font-style: italic; border-left: 3px solid var(--line); padding-left: .8rem; margin: 0 0 .7rem; white-space: pre-wrap; }
+.you { color: var(--muted); font-style: italic; border-left: 3px solid var(--line); padding-left: .8rem; margin: .8rem 0; white-space: pre-wrap; }
 .story { white-space: pre-wrap; margin: 0; }
 .ask { border: 1px solid var(--accent); border-radius: .6rem; padding: .6rem .8rem; margin: .8rem 0; }
 .status { color: var(--muted); font: 500 .85rem var(--head); }

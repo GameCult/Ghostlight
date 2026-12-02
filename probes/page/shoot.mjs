@@ -24,6 +24,7 @@ async function shot(name) {
   for (const [label, [w, h]] of Object.entries(widths)) {
     await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: label === "phone" ? 2 : 1, mobile: label === "phone" });
     await sleep(350);
+    await js("document.querySelector('#say') && window.scrollTo(0, document.documentElement.scrollHeight)"); await sleep(200);
     const overflow = await js("document.documentElement.scrollWidth > document.documentElement.clientWidth");
     const { result } = await cdp("Page.captureScreenshot", { format: "png" });
     writeFileSync(join(out, `${name}-${label}.png`), Buffer.from(result.data, "base64"));
