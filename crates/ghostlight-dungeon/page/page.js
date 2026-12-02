@@ -225,7 +225,7 @@ async function beginView() {
     el("label", { for: "title" }, "2. Name the world"), title,
     el("label", { for: "name" }, "3. What you are called in it"), name,
     el("label", { for: "brief" }, "4. Anything the storyteller should know (optional)"), brief,
-    lenses.length ? [el("label", {}, "5. What the world reaches for"), lensRows] : "",
+    lenses.length ? [el("label", {}, "5. What the world reaches for"), ...lensRows] : "",
     go, msg,
     el("p", { class: "small" }, "A world seeded from lore takes a few minutes. You can leave this page; it carries on."));
 }
