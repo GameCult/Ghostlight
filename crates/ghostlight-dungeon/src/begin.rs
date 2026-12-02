@@ -724,6 +724,18 @@ pub(crate) mod tests {
                     "position": {"ref": "draft", "value": "hall"},
                 }),
             ));
+            calls.push((
+                "create_commitment",
+                serde_json::json!({
+                    "subject": {"ref": "draft", "value": handle},
+                    "counterparty": null,
+                    "kind": "goal",
+                    "due": 600,
+                    "period": null,
+                    "checks": [],
+                    "statement": "Keep the harbor lamps lit through the winter.",
+                }),
+            ));
         }
         calls.push(("submit", serde_json::json!({})));
         output(
