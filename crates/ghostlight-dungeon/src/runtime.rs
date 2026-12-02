@@ -45,8 +45,18 @@ use tokio::sync::{Mutex, Semaphore, mpsc};
 use tracing_subscriber::EnvFilter;
 
 const CULTNET_SNAPSHOT_BODY_LIMIT: usize = 16 * 1024;
+const PROXY_HEADERS: [&str; 5] = [
+    "x-real-ip",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+];
 const CONNECTOR_ADDRESS_ENVIRONMENT: &str = "GHOSTLIGHT_CONNECTOR_ADDR";
-const CONNECTOR_KEY_CREDENTIAL: &str = "connector-key";
+/// The credential path Idunn hands the workload: the operator binding's
+/// `[workload.secret_files]` entry of this name becomes a systemd credential
+/// and this variable holds the path of the loaded file, never its bytes.
+const CONNECTOR_KEY_FILE_ENVIRONMENT: &str = "GHOSTLIGHT_CONNECTOR_KEY_FILE";
 const CONNECTOR_CALLER: &str = "ghostlight";
 
 #[derive(Clone)]
@@ -74,19 +84,24 @@ struct ProductionAdmission {
     write_lease: ProcessWriteLeaseGuard,
 }
 
-/// The connector binding the Dungeon opens its one inference port with. The
-/// key is read here and nowhere else, from the systemd credential directory,
-/// and only its path is handed on.
+/// The connector binding the Dungeon opens its one inference port with. Only
+/// the path of the key's credential file is read here; the one connector port
+/// opens the file.
 fn connector_binding() -> anyhow::Result<ConnectorBinding> {
     let endpoint = std::env::var(CONNECTOR_ADDRESS_ENVIRONMENT)
         .with_context(|| format!("{CONNECTOR_ADDRESS_ENVIRONMENT} is required"))?
         .parse()
         .with_context(|| format!("{CONNECTOR_ADDRESS_ENVIRONMENT} is not a socket address"))?;
-    let credentials =
-        std::env::var_os("CREDENTIALS_DIRECTORY").context("CREDENTIALS_DIRECTORY is required")?;
+    let key_path = std::env::var_os(CONNECTOR_KEY_FILE_ENVIRONMENT)
+        .map(PathBuf::from)
+        .with_context(|| format!("{CONNECTOR_KEY_FILE_ENVIRONMENT} is required"))?;
+    ensure!(
+        key_path.is_absolute(),
+        "{CONNECTOR_KEY_FILE_ENVIRONMENT} is not an absolute path"
+    );
     Ok(ConnectorBinding {
         endpoint,
-        key_path: PathBuf::from(credentials).join(CONNECTOR_KEY_CREDENTIAL),
+        key_path,
         caller_runtime_id: CONNECTOR_CALLER.into(),
     })
 }
@@ -146,6 +161,7 @@ pub(crate) fn service_router(state: AppState) -> Router {
             post(cultnet_snapshot).layer(DefaultBodyLimit::max(CULTNET_SNAPSHOT_BODY_LIMIT)),
         )
         .merge(api::router())
+        .merge(crate::page::router())
         .with_state(state)
 }
 
@@ -290,8 +306,12 @@ async fn cultnet_snapshot(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !peer.ip().is_loopback() {
-        return StatusCode::FORBIDDEN.into_response();
+    // Idunn's route observation reaches this daemon straight over loopback and
+    // carries no proxy header. nginx sets `X-Real-IP` on every request it
+    // forwards, so a request that carries any of these came from the public
+    // side and finds no route here, whatever its peer address says.
+    if !peer.ip().is_loopback() || PROXY_HEADERS.iter().any(|name| headers.contains_key(*name)) {
+        return StatusCode::NOT_FOUND.into_response();
     }
     if headers.get(header::CONTENT_TYPE) != Some(&HeaderValue::from_static("application/msgpack")) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
@@ -804,25 +824,32 @@ mod tests {
     }
 
     /// The connector key is a credential path, never a value: the binding
-    /// carries the path under CREDENTIALS_DIRECTORY and the caller id, and
+    /// carries the path Idunn's credential delivered and the caller id, and
     /// nothing else of it.
     #[test]
     fn the_connector_key_is_bound_by_credential_path_only() {
         // SAFETY: the test sets and clears process env it alone reads.
         unsafe {
             std::env::set_var(CONNECTOR_ADDRESS_ENVIRONMENT, "127.0.0.1:7001");
-            std::env::set_var("CREDENTIALS_DIRECTORY", "/run/credentials/ghostlight.service");
+            std::env::set_var(
+                CONNECTOR_KEY_FILE_ENVIRONMENT,
+                "/run/credentials/idunn-ghostlight-x.service/GHOSTLIGHT_CONNECTOR_KEY_FILE",
+            );
         }
         let binding = connector_binding().unwrap();
         assert_eq!(binding.caller_runtime_id, "ghostlight");
         assert_eq!(
             binding.key_path,
-            PathBuf::from("/run/credentials/ghostlight.service").join("connector-key")
+            PathBuf::from("/run/credentials/idunn-ghostlight-x.service/GHOSTLIGHT_CONNECTOR_KEY_FILE")
         );
         unsafe {
-            std::env::remove_var("CREDENTIALS_DIRECTORY");
+            std::env::set_var(CONNECTOR_KEY_FILE_ENVIRONMENT, "relative/key");
         }
-        assert!(connector_binding().is_err(), "no credential directory, no binding");
+        assert!(connector_binding().is_err(), "a relative path is no credential");
+        unsafe {
+            std::env::remove_var(CONNECTOR_KEY_FILE_ENVIRONMENT);
+        }
+        assert!(connector_binding().is_err(), "no credential path, no binding");
         unsafe {
             std::env::remove_var(CONNECTOR_ADDRESS_ENVIRONMENT);
         }

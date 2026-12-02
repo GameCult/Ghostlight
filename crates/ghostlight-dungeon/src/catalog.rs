@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
-const STORE_TYPE: &str = "ghostlight.dungeon_catalog.v1";
+pub(crate) const STORE_TYPE: &str = "ghostlight.dungeon_catalog.v1";
 const STORE_KEY: &str = "primary";
 
 /// A world and who may play it. `snapshot_id` is the vault snapshot the world

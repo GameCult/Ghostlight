@@ -44,9 +44,9 @@ pub const IDUNN_RUNTIME_CANDIDATE_BIND_ENVIRONMENT: &str = "GAMECULT_IDUNN_CANDI
 pub const IDUNN_PROCESS_WRITE_LEASE_ENVIRONMENT: &str = "GAMECULT_IDUNN_PROCESS_WRITE_LEASE";
 
 pub(crate) const TARGET: &str = "ghostlight";
-const STATE_SCHEMA_GENERATION: &str = "world-v3";
+const STATE_SCHEMA_GENERATION: &str = "dungeon-v1";
 const STATE_CONTRACT_SHA256: &str =
-    "sha256-4ac3d4ceabedc48b4fc5a3c143ece00ac495d8d756bdc24f10034bcc1231970f";
+    "sha256-f7a7e4206608cb4c47a867b02146f8657201ab10eab3937d1bb8c37fe6d605ef";
 const CULTNET_RUDP_PROTOCOL_ID: &str = "cultnet.transport.rudp.v0";
 const ODIN_CULTMESH_CATALOG_CONNECTION_ID: u32 = 0x0d1d_0002;
 const RUNTIME_PRESENCE_IDENTITY_FD_NAME: &str = "gamecult-runtime-presence-identity";
@@ -161,7 +161,7 @@ impl RuntimePresencePublisher {
             expected.state_schema_generation.as_deref() == Some(STATE_SCHEMA_GENERATION)
                 && expected.state_contract_sha256.as_deref() == Some(STATE_CONTRACT_SHA256)
                 && expected.write_lease_required,
-            "Expected does not name Ghostlight's writable world-v3 state"
+            "Expected does not name the Dungeon's writable dungeon-v1 state"
         );
         ensure!(
             activation.expected_projection_sha256 == expected.canonical_sha256()?
@@ -1411,7 +1411,7 @@ pub(crate) mod tests {
         assert!(
             error
                 .to_string()
-                .contains("does not name Ghostlight's writable world-v3 state")
+                .contains("does not name the Dungeon's writable dungeon-v1 state")
         );
     }
 
@@ -1827,5 +1827,144 @@ pub(crate) mod tests {
         assert!(!is_root_read_only_file(0, 4_000, 0o644));
         assert!(!is_root_read_only_file(0, 4_000, 0o464));
         assert!(!is_root_read_only_file(0, 4_000, 0o446));
+    }
+}
+
+/// The recipe and the binary agree on the state Idunn fences. The recipe's
+/// `[state]` block is Idunn's input; `STATE_CONTRACT_SHA256` is the digest the
+/// daemon admits it by. Both are derived here from one typed table, so a slot
+/// edited in either place, or a schema constant bumped in code, fails a test
+/// instead of failing a deploy.
+#[cfg(test)]
+mod recipe_drift {
+    use super::*;
+    use serde::Serialize;
+    use sha2::{Digest, Sha256};
+
+    const RECIPE_TOML: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deployment/idunn/recipe.toml"
+    ));
+
+    // Mirrors Idunn's `StateDeclaration` wire shape: field order and the
+    // kebab-case unit variants decide the bytes it hashes.
+    #[derive(Serialize)]
+    struct Declaration {
+        schema_generation: &'static str,
+        slots: Vec<Slot>,
+        migration: Option<()>,
+    }
+
+    #[derive(Serialize)]
+    struct Slot {
+        id: &'static str,
+        relative_path: &'static str,
+        kind: &'static str,
+        schema: &'static str,
+        writer: &'static str,
+        recovery: &'static str,
+        startup: &'static str,
+    }
+
+    fn slot(id: &'static str, path: &'static str, kind: &'static str, schema: &'static str, recovery: &'static str) -> Slot {
+        Slot {
+            id,
+            relative_path: path,
+            kind,
+            schema,
+            writer: "process-bound-single-writer",
+            recovery,
+            startup: "create-or-open-after-write-lease",
+        }
+    }
+
+    /// The slots the daemon opens, each schema read from the code that owns it.
+    fn declaration() -> Declaration {
+        Declaration {
+            schema_generation: STATE_SCHEMA_GENERATION,
+            slots: vec![
+                slot("catalog", "catalog.cc", "cultcache-file", crate::catalog::STORE_TYPE, "preserve"),
+                slot("app-sessions", "service/app-sessions-v2.cc", "cultcache-file", crate::app_session::STORE_SCHEMA, "preserve"),
+                slot("snapshots", crate::vaults::SNAPSHOT_DIRECTORY, "external-file", ghostlight::VAULT_SNAPSHOT_SCHEMA, "rebuildable"),
+                slot("timelines", "timelines", "external-file", STATE_SCHEMA, "preserve"),
+            ],
+            migration: None,
+        }
+    }
+
+    fn state_text(declaration: &Declaration) -> String {
+        let mut text = format!("[state]\nschema_generation = \"{}\"\n\n", declaration.schema_generation);
+        for slot in &declaration.slots {
+            text += &format!(
+                "[[state.slots]]\nid = \"{}\"\nrelative_path = \"{}\"\nkind = \"{}\"\nschema = \"{}\"\nwriter = \"{}\"\nrecovery = \"{}\"\nstartup = \"{}\"\n\n",
+                slot.id, slot.relative_path, slot.kind, slot.schema, slot.writer, slot.recovery, slot.startup
+            );
+        }
+        text
+    }
+
+    fn contract_sha256(declaration: &Declaration) -> String {
+        let bytes = rmp_serde::to_vec(declaration).expect("the declaration encodes");
+        let digest = Sha256::digest(bytes);
+        format!("sha256-{}", digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    }
+
+    /// The recipe's `[state]` through its last slot, line endings folded.
+    fn recipe_state(recipe: &str) -> String {
+        let start = recipe.find("[state]").expect("recipe has a [state] block");
+        let end = recipe.find("[[provides]]").expect("[state] is followed by [[provides]]");
+        recipe[start..end].replace("\r\n", "\n")
+    }
+
+    #[test]
+    fn the_recipe_state_is_the_contract_the_daemon_admits() {
+        let declaration = declaration();
+        assert_eq!(
+            recipe_state(RECIPE_TOML),
+            state_text(&declaration),
+            "recipe [state] differs from the slots the daemon opens"
+        );
+        assert_eq!(
+            STATE_CONTRACT_SHA256,
+            contract_sha256(&declaration),
+            "STATE_CONTRACT_SHA256 is not the digest of the slots the recipe declares"
+        );
+    }
+
+    #[test]
+    fn an_edited_slot_or_schema_is_caught() {
+        let declaration = declaration();
+        for (from, to) in [
+            ("catalog.cc", "catalog-v2.cc"),
+            ("ghostlight.vault_snapshot.v1", "ghostlight.vault_snapshot.v2"),
+            ("recovery = \"rebuildable\"", "recovery = \"preserve\""),
+            ("dungeon-v1", "dungeon-v2"),
+        ] {
+            let drifted = RECIPE_TOML.replacen(from, to, 1);
+            assert_ne!(drifted, RECIPE_TOML, "{from} is not in the recipe");
+            assert_ne!(recipe_state(&drifted), state_text(&declaration), "{from} -> {to} went unseen");
+        }
+    }
+
+    #[test]
+    fn the_recipe_provides_what_the_daemon_provides_and_nothing_retired() {
+        let provided = format!(
+            "capability = \"ghostlight.world-service\"\nschema = \"{STATE_SCHEMA}\"\ncompatibility = \"{}\"",
+            state_schema_compatibility_tag()
+        );
+        assert!(RECIPE_TOML.contains(&provided), "recipe [[provides]] disagrees with actual_capabilities()");
+        assert_eq!(RECIPE_TOML.matches("[[provides]]").count(), 1);
+        let odin = format!(
+            "kind = \"shared-infrastructure\"\ncapability = \"{}\"\nschema = \"{}\"\ncompatibility = \"{}\"",
+            ODIN_CAPABILITY.0, ODIN_CAPABILITY.1, ODIN_CAPABILITY.2
+        );
+        assert!(RECIPE_TOML.contains(&odin), "recipe Odin dependency disagrees with ODIN_CAPABILITY");
+        assert_eq!(RECIPE_TOML.matches("[[dependencies]]").count(), 1);
+        let lowered = RECIPE_TOML.to_lowercase();
+        for word in ["eve", "mesh", "codexconnector", "codex-connector", "web-build", "npm"] {
+            assert!(!lowered.split(|c: char| !c.is_alphanumeric() && c != '-').any(|token| token == word), "recipe names {word}");
+        }
+        assert!(!lowered.contains("connection-ghostlight.key"), "the key path belongs to the operator binding");
+        assert!(!lowered.contains("credentials_directory"));
     }
 }

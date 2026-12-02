@@ -6,6 +6,7 @@ mod catalog;
 mod heimdall;
 mod idunn_health;
 mod invite;
+mod page;
 mod play;
 mod run_ahead;
 mod runtime;

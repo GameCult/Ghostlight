@@ -152,9 +152,18 @@ async fn authenticated_principal(
     }
 }
 
+/// The sign-in providers this daemon offers, for the page's buttons.
+fn offered_providers(state: &AppState) -> Vec<&'static str> {
+    ["discord", "google", "twitch"]
+        .into_iter()
+        .filter(|name| state.heimdall.offered(name).is_some())
+        .collect()
+}
+
 async fn me(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    let providers = offered_providers(&state);
     let Some(principal) = authenticated_principal(&headers, &state).await else {
-        return reply(StatusCode::OK, json!({"signedIn": false}));
+        return reply(StatusCode::OK, json!({"signedIn": false, "providers": providers}));
     };
     let catalog = state.catalog.lock().await;
     let player = catalog.player(principal.account_subject_hash());
@@ -162,6 +171,7 @@ async fn me(headers: HeaderMap, State(state): State<AppState>) -> Response {
         StatusCode::OK,
         json!({
             "signedIn": true,
+            "providers": providers,
             "currentTimeline": player.and_then(|player| player.timeline.as_deref()),
             "destination": player.and_then(|player| player.destination.as_deref()),
         }),
@@ -1568,6 +1578,63 @@ mod tests {
         }
     }
 
+    async fn raw(app: &App, method: Method, uri: &str, peer: &str, proxy_header: Option<(&str, &str)>) -> (StatusCode, HeaderMap, String) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some((name, value)) = proxy_header {
+            request = request.header(name, value);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `/cultnet/snapshot` is Idunn's route observation: it answers a direct
+    /// loopback caller and finds no route for anything that came through the
+    /// reverse proxy, which reaches the daemon from loopback too.
+    #[tokio::test]
+    async fn the_route_observation_is_not_reachable_through_the_proxy() {
+        let app = app(vec![], &[]).await;
+        for header in ["x-real-ip", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded"] {
+            let (status, _, _) =
+                raw(&app, Method::POST, "/cultnet/snapshot", "127.0.0.1:1", Some((header, "203.0.113.9"))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{header} from the proxy on loopback");
+        }
+        let (status, _, _) = raw(&app, Method::POST, "/cultnet/snapshot", "203.0.113.9:1", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a non-loopback peer");
+        let (status, _, _) = raw(&app, Method::POST, "/cultnet/snapshot", "127.0.0.1:1", None).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "a direct loopback caller reaches the handler");
+    }
+
+    /// The page is three embedded files with a script-free policy. Its script
+    /// renders server text only as text, and no file names the connector key.
+    #[tokio::test]
+    async fn the_page_is_served_unauthenticated_under_a_strict_policy() {
+        let app = app(vec![], &[]).await;
+        for (uri, kind) in [("/", "text/html"), ("/page.css", "text/css"), ("/page.js", "text/javascript")] {
+            let (status, headers, body) = raw(&app, Method::GET, uri, "203.0.113.9:1", Some(("x-real-ip", "203.0.113.9"))).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(headers[header::CONTENT_TYPE].to_str().unwrap().starts_with(kind), "{uri}");
+            let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+            assert!(policy.contains("script-src 'self'") && !policy.contains("unsafe-"), "{policy}");
+            assert!(!body.contains("connection-ghostlight") && !body.contains("CREDENTIALS_DIRECTORY"), "{uri}");
+            if uri == "/" {
+                assert!(!body.contains("<script>") && !body.contains(" onclick="), "no inline script in the page");
+            }
+            if uri == "/page.js" {
+                for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] {
+                    assert!(!body.contains(sink), "the script must not use {sink}");
+                }
+            }
+        }
+        let (status, _, _) = raw(&app, Method::GET, "/page.js", "203.0.113.9:1", None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
     #[test]
     fn answer_token_admits_only_two_present_and_equal_tokens() {
         assert!(answer_token_admits(Some("a"), Some("a")));
@@ -1612,7 +1679,7 @@ mod tests {
             let path = entry.unwrap().path();
             let text = std::fs::read_to_string(&path).unwrap();
             let production = text.split("\n#[cfg(test)]").next().unwrap();
-            if production.contains("connector-key") {
+            if production.contains("GHOSTLIGHT_CONNECTOR_KEY_FILE") {
                 files.push(path.file_name().unwrap().to_string_lossy().into_owned());
             }
         }
