@@ -294,18 +294,6 @@ pub(super) fn valid_elaboration_progression(
                 ..
             },
         ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
-        (
-            SeedCheckpoint::ReadyToSubmit {
-                completed: existing,
-                refusals: existing_refusals,
-                ..
-            },
-            SeedCheckpoint::NoPatch {
-                completed: next,
-                refusals: next_refusals,
-                ..
-            },
-        ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
         _ => false,
     }
 }
@@ -1846,6 +1834,18 @@ pub(super) fn valid_seed_progression(existing: &SeedCheckpoint, next: &SeedCheck
                 ..
             },
             SeedCheckpoint::SeedInFlight {
+                completed: next,
+                refusals: next_refusals,
+                ..
+            },
+        ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
+        (
+            SeedCheckpoint::ReadyToSubmit {
+                completed: existing,
+                refusals: existing_refusals,
+                ..
+            },
+            SeedCheckpoint::NoPatch {
                 completed: next,
                 refusals: next_refusals,
                 ..
