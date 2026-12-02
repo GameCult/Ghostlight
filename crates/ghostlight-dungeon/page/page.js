@@ -234,13 +234,13 @@ function playView(row) {
   $retryRow = el("div", { class: "row" });
   show(el("h1", {}, row.title), el("p", { class: "small" }, "Earlier turns stay on screen while this page is open; after a reload the open turn is shown again."), $log, $status, $retryRow);
   document.querySelector(".compose")?.remove();
-  $text = el("textarea", { id: "say", rows: "2", "aria-label": "What do you do?", placeholder: "What do you do?" });
+  $text = el("textarea", { id: "say", rows: "2", "aria-label": "What do you do?", placeholder: "What do you do? (Empty Send carries on an unfinished turn.)" });
   $text.value = LS.get("draft:" + S.timeline) || "";
   $text.addEventListener("input", () => LS.set("draft:" + S.timeline, $text.value));
   $send = el("button", { class: "btn", type: "button", onclick: () => send($text.value) }, "Send");
   document.body.append(el("div", { class: "compose" }, el("div", { class: "in" }, $text, el("div", { class: "row" }, $send,
-    el("button", { class: "btn alt", type: "button", onclick: () => send("") }, "Continue"))
-  , el("p", { class: "small", id: "sendnote", style: "margin:.3rem 0 0" }, "Leave the box empty and press Send or Continue to carry on an unfinished turn."))));
+    el("button", { class: "btn alt", type: "button", title: "Carry on an unfinished turn", onclick: () => send("") }, "Continue"))
+  )));
   connect();
 }
 const leavePlay = () => document.querySelector(".compose")?.remove();
@@ -268,6 +268,7 @@ function onTurn(view) {
     $status.className = "status"; $status.textContent = ""; $retryRow.replaceChildren();
     return;
   }
+  const nearBottom = !S.log.length || window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 240;
   let entry = S.log.find((e) => e.id === turn.id);
   if (!entry) { entry = { id: turn.id, you: S.nextYou }; S.nextYou = null; S.log.push(entry); }
   Object.assign(entry, { state: turn.state, narration: turn.narration, question: turn.question, refusal: turn.refusal, fault: turn.fault });
@@ -289,7 +290,7 @@ function onTurn(view) {
   } else if (turn.refusal) {
     $retryRow.append(el("button", { class: "btn alt", type: "button", onclick: editAgain, disabled: !S.lastText }, "Edit and resend"));
   }
-  last.node?.scrollIntoView?.({ block: "end", behavior: "smooth" });
+  if (nearBottom) window.scrollTo(0, document.documentElement.scrollHeight);
 }
 
 function renderLog() {

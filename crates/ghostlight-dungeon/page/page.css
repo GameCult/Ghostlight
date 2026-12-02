@@ -17,10 +17,10 @@ html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font: var(--fs)/1.65 var(--body); overflow-wrap: anywhere; }
 .bar { position: sticky; top: 0; z-index: 5; display: flex; justify-content: space-between; align-items: center; gap: .5rem;
   padding: .4rem max(.75rem, env(safe-area-inset-left)); background: var(--bg); border-bottom: 1px solid var(--line); }
-.brand { background: none; border: 0; color: var(--accent); font: 600 1.05rem var(--head); letter-spacing: .06em; text-transform: uppercase; min-height: 44px; padding: 0 .25rem; cursor: pointer; }
-.tools { display: flex; gap: .25rem; flex-wrap: wrap; justify-content: flex-end; }
-.tool { background: none; border: 1px solid var(--line); color: var(--muted); font: 500 .8rem var(--head); border-radius: .5rem; min-height: 44px; min-width: 44px; padding: 0 .6rem; cursor: pointer; }
-main { max-width: 44rem; margin: 0 auto; padding: .75rem max(.75rem, env(safe-area-inset-left)) 9rem; }
+.brand { white-space: nowrap; background: none; border: 0; color: var(--accent); font: 600 1.05rem var(--head); letter-spacing: .06em; text-transform: uppercase; min-height: 44px; padding: 0 .25rem; cursor: pointer; }
+.tools { display: flex; gap: .2rem; justify-content: flex-end; }
+.tool { background: none; border: 1px solid var(--line); color: var(--muted); font: 500 .8rem var(--head); border-radius: .5rem; min-height: 44px; min-width: 44px; padding: 0 .5rem; cursor: pointer; }
+main { max-width: 44rem; margin: 0 auto; padding: .75rem max(.75rem, env(safe-area-inset-left)) 10rem; }
 h1, h2 { font-family: var(--head); font-weight: 300; line-height: 1.2; margin: .5rem 0 .75rem; }
 h1 { font-size: 1.6rem; } h2 { font-size: 1.25rem; }
 .note, .small { color: var(--muted); font-size: .9rem; line-height: 1.5; }
@@ -59,7 +59,7 @@ textarea { resize: vertical; line-height: 1.5; }
 @media (prefers-reduced-motion: reduce) { .bar2 i { animation: none; width: 100%; } }
 .compose { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); padding: .5rem max(.75rem, env(safe-area-inset-left)) max(.5rem, env(safe-area-inset-bottom)); }
 .compose .in { max-width: 44rem; margin: 0 auto; }
-.compose textarea { min-height: 3.2rem; max-height: 40vh; }
+.compose textarea { min-height: 2.8rem; max-height: 30vh; }
 .compose .row { margin-top: .4rem; }
 .compose .btn { flex: 1 1 8rem; }
 @media (min-width: 700px) { :root { --fs: 1.2rem; } main { padding-top: 1.25rem; } }
