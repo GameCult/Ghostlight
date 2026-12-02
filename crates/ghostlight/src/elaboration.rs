@@ -49,7 +49,15 @@ use uuid::Uuid;
 /// The elaborator wants many tool calls inside one round and several rounds for
 /// repair, where the operational agent wants one terminal choice.
 /// `TOOL_STEP_BUDGET` is left alone for the lane it belongs to.
+///
+/// A round budget is per attempt: the rounds since the last refusal, or since
+/// the start. A refusal opens a fresh attempt with the whole budget, so a repair
+/// is never starved by the rounds the refused draft spent.
 pub(super) const ELABORATION_ROUND_BUDGET: usize = 6;
+/// How many times the kernel may refuse one session's patch and the session
+/// still be repaired. The refusal after these is terminal: the session ends
+/// without a patch and says why, instead of being re-chosen forever.
+pub(super) const MAX_REFUSALS: usize = 2;
 /// A seed session authors a whole shortfall, not one answer: several subjects,
 /// each with a grant, a goal, and an obligation, then a submit. Measured on
 /// the road at one declaration per response, six rounds discarded everything.
@@ -212,15 +220,43 @@ impl ElaborationCheckpoint {
                 refusals,
                 completed,
                 ..
-            } => derive_elaboration_capture(
-                agent_prompt,
-                refusals,
-                completed,
-                ELABORATION_ROUND_BUDGET,
-            )
-            .is_ok_and(|capture| !capture.submitted),
+            } => {
+                derive_elaboration_capture(
+                    agent_prompt,
+                    refusals,
+                    completed,
+                    ELABORATION_ROUND_BUDGET,
+                )
+                .is_ok_and(|capture| !capture.submitted)
+                    || ended_by_refusal(
+                        agent_prompt,
+                        refusals,
+                        completed,
+                        ELABORATION_ROUND_BUDGET,
+                    )
+            }
         }
     }
+}
+
+/// Whether the conversation ends in the refusal past `MAX_REFUSALS`: the last
+/// refusal follows the last round, and the repair it would have opened was
+/// never authored. A `NoPatch` row is either this or a conversation that
+/// ended without a submit.
+fn ended_by_refusal(
+    agent_prompt: &str,
+    refusals: &[Refusal],
+    completed: &[InferenceOutput],
+    budget: usize,
+) -> bool {
+    refusals.len() > MAX_REFUSALS
+        && refusals
+            .last()
+            .is_some_and(|refusal| refusal.after_round == completed.len())
+        && matches!(
+            evaluate_elaboration_loop(agent_prompt, refusals, completed, budget),
+            Ok(ElaborationLoopEvaluation::Continue { .. })
+        )
 }
 
 /// A session may gather more evidence and may end, but it may never rewrite the
@@ -272,6 +308,20 @@ pub(super) fn valid_elaboration_progression(
                 ..
             },
         ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
+        // The refusal that ends the session: the same reopening, stored as the
+        // end instead of another repair.
+        (
+            ElaborationCheckpoint::ReadyToSubmit {
+                completed: existing,
+                refusals: existing_refusals,
+                ..
+            },
+            ElaborationCheckpoint::NoPatch {
+                completed: next,
+                refusals: next_refusals,
+                ..
+            },
+        ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
         _ => false,
     }
 }
@@ -301,7 +351,7 @@ pub struct EvidenceError {
 /// The referents the answer names, as world labels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvidenceQuery {
-    pub(crate) referents: Vec<String>,
+    pub referents: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,7 +378,7 @@ pub trait EvidenceSource: Send + Sync {
 /// structure and operate on it, but cannot mint quantity, because `admit`
 /// requires a listed reference and there are none. Creation of quantity without
 /// provenance should be impossible, not merely discouraged.
-pub(crate) struct NullEvidenceSource;
+pub struct NullEvidenceSource;
 
 #[async_trait]
 impl EvidenceSource for NullEvidenceSource {
@@ -353,6 +403,36 @@ pub(super) enum ElaborationLoopEvaluation {
     Complete { capture: ElaborationCapture },
 }
 
+/// What one sweep did: how much demand it saw, how many sessions it started,
+/// what each ended as, and every session that failed outright. The caller logs
+/// or surfaces it; the library has no sink of its own for the run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    pub claimed: usize,
+    pub started: usize,
+    pub committed: usize,
+    pub rejected: usize,
+    pub superseded: usize,
+    pub no_patch: usize,
+    /// Sessions the world refused past `MAX_REFUSALS`; each was logged at error
+    /// with its last refusal and is no longer claimed.
+    pub abandoned: usize,
+    /// Sessions that ended in an error, with the error.
+    pub failed: Vec<String>,
+}
+
+impl SweepReport {
+    fn count(&mut self, outcome: ElaborationOutcome) {
+        match outcome {
+            ElaborationOutcome::Committed => self.committed += 1,
+            ElaborationOutcome::Rejected => self.rejected += 1,
+            ElaborationOutcome::Superseded => self.superseded += 1,
+            ElaborationOutcome::NoPatch => self.no_patch += 1,
+            ElaborationOutcome::Abandoned => self.abandoned += 1,
+        }
+    }
+}
+
 /// What one session's step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ElaborationOutcome {
@@ -363,6 +443,10 @@ pub(super) enum ElaborationOutcome {
     Superseded,
     /// The round budget was spent without a submit. The boundary stays derived.
     NoPatch,
+    /// The world refused the session's patch past `MAX_REFUSALS`. The session
+    /// is stored as `NoPatch`, with the last refusal in its gap, and no sweep
+    /// claims it again.
+    Abandoned,
 }
 
 /// The authoring lane's runner. Holds no state between sweeps; every field is a
@@ -546,25 +630,64 @@ impl ElaborationRunner {
                             draft,
                         )
                         .await;
-                    return match submitted {
-                        Ok(_) => Ok(ElaborationOutcome::Committed),
+                    let mismatches = match submitted {
+                        Ok(_) => return Ok(ElaborationOutcome::Committed),
                         Err(MailboxError::Kernel(KernelError::PatchRejected(mismatches))) => {
-                            // A rejected command mutates nothing, so reusing the
-                            // id is correct and the idempotency probe never sees
-                            // a conflicting commit.
-                            refusals.push(Refusal {
-                                after_round: completed.len(),
-                                mismatches,
-                            });
-                            self.persist_repair(command_id, &session, &agent_prompt, &refusals, &completed)
-                                .await?;
-                            Ok(ElaborationOutcome::Rejected)
+                            mismatches
+                        }
+                        // The patch resolved and the answer still stands: the
+                        // kernel names no site, so the repair is told what the
+                        // answer needs.
+                        Err(MailboxError::Kernel(KernelError::AnswerNotSatisfied)) => {
+                            vec![unsatisfied_answer(snapshot, &session.answer)]
                         }
                         Err(MailboxError::Kernel(KernelError::AnswerNotDerived)) => {
-                            Ok(ElaborationOutcome::Superseded)
+                            return Ok(ElaborationOutcome::Superseded);
                         }
-                        Err(error) => Err(snapshot_error(error)),
+                        Err(error) => return Err(snapshot_error(error)),
                     };
+                    tracing::info!(
+                        command_id = ?command_id,
+                        refusal = refusals.len() + 1,
+                        sites = %render_refusal_sites(&mismatches),
+                        "elaboration patch refused"
+                    );
+                    // A rejected command mutates nothing, so reusing the
+                    // id is correct and the idempotency probe never sees
+                    // a conflicting commit.
+                    refusals.push(Refusal {
+                        after_round: completed.len(),
+                        mismatches,
+                    });
+                    if refusals.len() > MAX_REFUSALS {
+                        let last = refusals.last().map_or_else(String::new, |refusal| {
+                            render_refusal_sites(&refusal.mismatches)
+                        });
+                        tracing::error!(
+                            command_id = ?command_id,
+                            refusals = refusals.len(),
+                            last_refusal = %last,
+                            "elaboration session abandoned: the world kept refusing its patch"
+                        );
+                        self.persist(ElaborationCheckpoint::NoPatch {
+                            command_id,
+                            session,
+                            agent_prompt,
+                            refusals,
+                            completed,
+                            gaps: vec![ControllerNeed {
+                                detail: format!(
+                                    "The world refused the patch {} times; last refusal: {last}",
+                                    MAX_REFUSALS + 1
+                                ),
+                            }],
+                        })
+                        .await?;
+                        return Ok(ElaborationOutcome::Abandoned);
+                    }
+                    self.persist_repair(command_id, &session, &agent_prompt, &refusals, &completed)
+                        .await?;
+                    return Ok(ElaborationOutcome::Rejected);
                 }
             }
         }
@@ -634,8 +757,9 @@ impl ElaborationRunner {
 
     /// One sweep: one snapshot, one read of the store's in-flight sessions, one
     /// claim set, and one session per entry. One permit per session for its
-    /// whole step, from the ceiling the caller owns. The library holds no
-    /// concurrency number of its own.
+    /// whole step, from the ceiling the caller owns, and at most `max_sessions`
+    /// sessions start, in claim order: the rest of the demand waits for the
+    /// next sweep. The library holds no concurrency or spend number of its own.
     ///
     /// The claim set is the only set of sessions alive only while one sweep
     /// runs at a time. The caller's loop awaits each sweep; nothing here guards
@@ -646,19 +770,26 @@ impl ElaborationRunner {
     /// returned such an error. A session that panics is that same error: its
     /// siblings finish, nothing starts after it, and it is returned. Any other
     /// error ends only its own session.
-    pub async fn sweep(&self, permits: Arc<Semaphore>) -> Result<(), ControllerError> {
+    pub async fn sweep(
+        &self,
+        permits: Arc<Semaphore>,
+        max_sessions: usize,
+    ) -> Result<SweepReport, ControllerError> {
+        let mut report = SweepReport::default();
         let snapshot = self.mailbox.snapshot().await.map_err(snapshot_error)?;
         if snapshot.phase != WorldPhase::Active {
-            return Ok(());
+            return Ok(report);
         }
         let in_flight = self.work.elaboration_in_flight().await?;
         let entries = demand_entries(&snapshot, &sweep_jurisdictions(&snapshot), &in_flight)?;
+        let entries = self.fair_claims(entries, &in_flight).await?;
+        report.claimed = entries.len();
         let snapshot = Arc::new(snapshot);
         // Raised by a session before it releases its permit, so the sweep sees
         // it before it starts the session that permit admits.
         let stopped = Arc::new(AtomicBool::new(false));
         let mut running = JoinSet::new();
-        for (command_id, session) in entries {
+        for (command_id, session) in entries.into_iter().take(max_sessions) {
             if stopped.load(Ordering::SeqCst) {
                 break;
             }
@@ -668,6 +799,7 @@ impl ElaborationRunner {
             if stopped.load(Ordering::SeqCst) {
                 break;
             }
+            report.started += 1;
             let runner = self.clone();
             let snapshot = snapshot.clone();
             let stopped = stopped.clone();
@@ -682,18 +814,20 @@ impl ElaborationRunner {
                     .as_ref()
                     .is_err_and(ControllerError::requires_quarantine);
                 drop(held);
-                outcome
+                (command_id, outcome)
             });
         }
         let mut quarantine = None;
         while let Some(joined) = running.join_next().await {
             match joined {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) if error.requires_quarantine() => {
+                Ok((_, Ok(outcome))) => report.count(outcome),
+                Ok((command_id, Err(error))) if error.requires_quarantine() => {
+                    report.failed.push(format!("{command_id:?}: {error}"));
                     quarantine.get_or_insert(error);
                 }
-                Ok(Err(error)) => {
-                    tracing::debug!(%error, "elaboration step did not admit a patch");
+                Ok((command_id, Err(error))) => {
+                    tracing::error!(command_id = ?command_id, %error, "elaboration session failed");
+                    report.failed.push(format!("{command_id:?}: {error}"));
                 }
                 Err(error) => {
                     quarantine.get_or_insert(ControllerError::Serialization(format!(
@@ -702,7 +836,52 @@ impl ElaborationRunner {
                 }
             }
         }
-        quarantine.map_or(Ok(()), Err)
+        tracing::info!(
+            claimed = report.claimed,
+            started = report.started,
+            committed = report.committed,
+            rejected = report.rejected,
+            superseded = report.superseded,
+            no_patch = report.no_patch,
+            abandoned = report.abandoned,
+            failed = report.failed.len(),
+            "elaboration sweep"
+        );
+        quarantine.map_or(Ok(report), Err)
+    }
+
+    /// The claim set in the order a bounded sweep should spend on it. An entry
+    /// no session has touched goes before one a session already tried, so an
+    /// entry the kernel refused is not retried ahead of untried demand; the
+    /// tried ones follow least recently stored first, so they rotate. An entry
+    /// whose stored session ended without a patch is a fixed point that runs no
+    /// inference, and it takes no slot.
+    async fn fair_claims(
+        &self,
+        entries: Vec<(CommandId, ElaboratorSession)>,
+        in_flight: &[(CommandId, ElaboratorSession)],
+    ) -> Result<Vec<(CommandId, ElaboratorSession)>, ControllerError> {
+        let mut untried = Vec::new();
+        let mut tried: Vec<((CommandId, ElaboratorSession), usize)> = Vec::new();
+        for entry in entries {
+            if let Some(position) = in_flight.iter().position(|(id, _)| *id == entry.0) {
+                tried.push((entry, position));
+                continue;
+            }
+            match self.work.lookup(entry.0).await? {
+                ControllerWorkLookup::Missing => untried.push(entry),
+                ControllerWorkLookup::Confirmed(ControllerWork::Elaboration(
+                    ElaborationCheckpoint::NoPatch { .. },
+                ))
+                | ControllerWorkLookup::CustodyUncertain(ControllerWork::Elaboration(
+                    ElaborationCheckpoint::NoPatch { .. },
+                )) => {}
+                _ => tried.push((entry, usize::MAX)),
+            }
+        }
+        tried.sort_by_key(|(_, position)| *position);
+        untried.extend(tried.into_iter().map(|(entry, _)| entry));
+        Ok(untried)
     }
 
     /// The first entry of one jurisdiction's claim set, stepped: what a sweep
@@ -1019,7 +1198,12 @@ fn build_prompt(
         "Answer: {}\n",
         render_answer(snapshot, &session.answer)
     ));
+    prompt.push_str(&render_promise(snapshot, &session.answer));
     prompt.push_str(&render_clock(snapshot));
+    prompt.push_str(
+        "\nEverything below already stands. Reference it by its bracketed id and declare only what is missing. An affordance kind that already stands, the kernel's own speak among them, cannot be declared again: grant it by id.\n\n",
+    );
+    prompt.push_str(&super::table::render_world_structure(snapshot));
     prompt.push('\n');
     prompt_body(&mut prompt, receipts);
     prompt
@@ -1057,19 +1241,28 @@ fn render_refusal(mismatches: &[Mismatch]) -> String {
         "The world refused the patch you submitted; every site below failed a structural check. \
          The draft is discarded. Author the complete patch again with tool calls, repairing every site, then submit again:\n",
     );
-    for mismatch in mismatches {
-        text.push_str(&format!("- {}\n", render_mismatch(mismatch)));
-    }
+    text.push_str(&render_refusal_sites(mismatches));
     text
 }
 
-/// The world's own premise, when it has one. The seed session's optional
-/// sentence rides beside it; the two are not the same thing.
+/// The refusal's sites, one per line, as the model reads them and as the logs
+/// record them.
+fn render_refusal_sites(mismatches: &[Mismatch]) -> String {
+    mismatches
+        .iter()
+        .map(|mismatch| format!("- {}\n", render_mismatch(mismatch)))
+        .collect()
+}
+
+/// The world's own guidance, when it has any: its era and its premise. The
+/// seed session's optional sentence rides beside it; the two are not the same
+/// thing.
 fn render_brief(snapshot: &WorldSnapshot) -> String {
-    if snapshot.brief.is_empty() {
+    let guidance = snapshot.guidance();
+    if guidance.is_empty() {
         String::new()
     } else {
-        format!("Brief: {}\n", snapshot.brief)
+        format!("World guidance:\n{guidance}\n")
     }
 }
 
@@ -1094,6 +1287,62 @@ pub(super) fn render_jurisdiction(snapshot: &WorldSnapshot, jurisdiction: Jurisd
                 |entry| entry.label.clone(),
             ),
         JurisdictionKey::Uncovered => "everything no declared root covers".to_owned(),
+    }
+}
+
+/// What answers a promise whose counterparty can neither command nor litigate it.
+const MISSING_STRUCTURE_NEEDS: &str = "the promise's counterparty must be able to command the promisor (grant_authority to the counterparty, over the promisor or a ground that covers it) or a forum must stand over the counterparty (open_forum with standing over the counterparty); declaring more subjects or facts does not answer it";
+
+/// The promise a missing-structure boundary is about, with who holds it and who
+/// it is owed to, by id, and what answers it. Empty for every other answer.
+fn render_promise(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> String {
+    let PatchAnswer::Boundary(CausalBoundary::MissingStructure { subject, key, .. }) = answer
+    else {
+        return String::new();
+    };
+    let named = |id: SubjectId| {
+        snapshot.subjects.iter().find(|entry| entry.id == id).map_or_else(
+            || format!("[{}]", super::table::id_text(id)),
+            |entry| format!("{} [{}]", entry.label, super::table::id_text(entry.id)),
+        )
+    };
+    let Some(commitment) = snapshot
+        .subjects
+        .iter()
+        .find(|entry| entry.id == *subject)
+        .and_then(|entry| entry.commitments.iter().find(|held| held.key == *key))
+    else {
+        return String::new();
+    };
+    let owed = commitment
+        .counterparty
+        .map_or_else(|| "no one".to_owned(), named);
+    format!(
+        "Promise: {} promised \"{}\" to {}. It is answered when {MISSING_STRUCTURE_NEEDS}.
+",
+        named(*subject),
+        commitment.statement.as_str(),
+        owed
+    )
+}
+
+/// What the world still lacks when a clean patch did not answer. The wording
+/// follows each boundary's own predicate: the repair is a patch that makes the
+/// predicate stop holding.
+fn unsatisfied_answer(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Mismatch {
+    let needs = match answer {
+        PatchAnswer::Boundary(CausalBoundary::MissingStructure { .. }) => MISSING_STRUCTURE_NEEDS,
+        PatchAnswer::Boundary(CausalBoundary::UnelaboratedDestination { .. }) => {
+            "the place must stop being a dead end: put something in it, or give it a second route"
+        }
+        PatchAnswer::Boundary(_) => "the boundary's own structure must change",
+        PatchAnswer::Deficit(_) => {
+            "more subjects must qualify in this jurisdiction: each needs a controller, an affordance grant, a position inside it and a held goal"
+        }
+    };
+    Mismatch::AnswerNotSatisfied {
+        answered: render_answer(snapshot, answer),
+        needs: needs.to_owned(),
     }
 }
 
@@ -1140,6 +1389,8 @@ pub(super) fn evaluate_elaboration_loop(
     }];
     let mut fold = DraftFold::default();
     let mut receipts = Vec::new();
+    // The first round of the current attempt; a refusal moves it.
+    let mut attempt_start = 0;
 
     for (round, output) in completed.iter().enumerate() {
         if output.receipt_digest.is_empty() || output.receipt_digest.trim() != output.receipt_digest
@@ -1191,17 +1442,19 @@ pub(super) fn evaluate_elaboration_loop(
                 text: render_refusal(&refusal.mismatches),
             });
             fold = DraftFold::default();
+            attempt_start = round + 1;
             continue;
         }
 
-        let is_complete = fold.submitted || !called_tool || round + 1 == budget;
+        let is_complete =
+            fold.submitted || !called_tool || round + 1 - attempt_start == budget;
         if is_complete {
             if round + 1 != completed.len() {
                 return Err(ControllerError::Serialization(
                     "elaboration evidence continued after total finalization".into(),
                 ));
             }
-            if !fold.submitted && called_tool && round + 1 == budget {
+            if !fold.submitted && called_tool && round + 1 - attempt_start == budget {
                 // What was authored is still a patch; the resolver decides it,
                 // not the round counter. An empty draft has nothing to submit.
                 if fold.draft.declarations.is_empty() && fold.draft.operations.is_empty() {
@@ -1228,7 +1481,7 @@ pub(super) fn evaluate_elaboration_loop(
         }
     }
 
-    if completed.len() >= budget {
+    if completed.len() - attempt_start >= budget {
         return Err(ControllerError::Serialization(
             "elaboration evidence exceeded its round budget".into(),
         ));
@@ -1296,6 +1549,7 @@ pub(super) struct ElaborationOracle {
 impl ElaborationOracle {
     pub(super) fn new(completed: &[InferenceOutput], refusals: &[Refusal], budget: usize) -> Self {
         let mut fold = DraftFold::default();
+        let mut attempt_start = 0;
         for (round, output) in completed.iter().enumerate() {
             for event in &output.events {
                 if let InferenceEvent::ToolCall {
@@ -1307,11 +1561,12 @@ impl ElaborationOracle {
             }
             if refusal_after(refusals, round + 1).is_some() {
                 fold = DraftFold::default();
+                attempt_start = round + 1;
             }
         }
         Self {
             fold,
-            remaining: budget.saturating_sub(completed.len()) as u32,
+            remaining: budget.saturating_sub(completed.len() - attempt_start) as u32,
         }
     }
 }
@@ -1646,8 +1901,11 @@ impl SeedCheckpoint {
                 refusals,
                 completed,
                 ..
-            } => derive_elaboration_capture(agent_prompt, refusals, completed, SEED_ROUND_BUDGET)
-                .is_ok_and(|capture| !capture.submitted),
+            } => {
+                derive_elaboration_capture(agent_prompt, refusals, completed, SEED_ROUND_BUDGET)
+                    .is_ok_and(|capture| !capture.submitted)
+                    || ended_by_refusal(agent_prompt, refusals, completed, SEED_ROUND_BUDGET)
+            }
         }
     }
 }
@@ -1690,6 +1948,18 @@ pub(super) fn valid_seed_progression(existing: &SeedCheckpoint, next: &SeedCheck
                 ..
             },
             SeedCheckpoint::SeedInFlight {
+                completed: next,
+                refusals: next_refusals,
+                ..
+            },
+        ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
+        (
+            SeedCheckpoint::ReadyToSubmit {
+                completed: existing,
+                refusals: existing_refusals,
+                ..
+            },
+            SeedCheckpoint::NoPatch {
                 completed: next,
                 refusals: next_refusals,
                 ..
@@ -1931,6 +2201,32 @@ impl SeedRunner {
                                 after_round: completed.len(),
                                 mismatches,
                             });
+                            if refusals.len() > MAX_REFUSALS {
+                                let last = refusals.last().map_or_else(String::new, |refusal| {
+                                    render_refusal_sites(&refusal.mismatches)
+                                });
+                                tracing::error!(
+                                    command_id = ?command_id,
+                                    refusals = refusals.len(),
+                                    last_refusal = %last,
+                                    "seed session abandoned: the world kept refusing its patch"
+                                );
+                                self.persist(SeedCheckpoint::NoPatch {
+                                    command_id,
+                                    session,
+                                    agent_prompt,
+                                    refusals,
+                                    completed,
+                                    gaps: vec![ControllerNeed {
+                                        detail: format!(
+                                            "The world refused the patch {} times; last refusal: {last}",
+                                            MAX_REFUSALS + 1
+                                        ),
+                                    }],
+                                })
+                                .await?;
+                                return Ok(SeedOutcome::NoPatch);
+                            }
                             self.persist_repair(command_id, &session, &agent_prompt, &refusals, &completed)
                                 .await?;
                             Ok(SeedOutcome::Rejected)
@@ -2757,5 +3053,75 @@ mod tests {
                 if matches!(&fact.standing, FactStandingRef::Canonical { evidence }
                     if evidence == &EvidenceRef::new("vault:forged"))
         ));
+    }
+    /// The refusal that follows a round which spent the whole budget is still
+    /// repairable: the repair attempt has the whole budget again, and the oracle
+    /// reports it, rather than the session dying at "exceeded its round budget".
+    #[test]
+    fn a_refusal_opens_a_fresh_round_budget_for_the_repair() {
+        let drafting = || output(vec![("declare_place", place("shed"))]);
+        let submitting = || output(vec![("declare_place", place("shed")), ("submit", serde_json::json!({}))]);
+        let mut completed: Vec<InferenceOutput> = (0..ELABORATION_ROUND_BUDGET - 1).map(|_| drafting()).collect();
+        completed.push(submitting());
+        let refusals = vec![Refusal {
+            after_round: completed.len(),
+            mismatches: vec![Mismatch::EmptyHandle { position: 0 }],
+        }];
+        // The refused draft used every round the budget allows.
+        assert!(matches!(
+            evaluate_elaboration_loop("p", &refusals, &completed, ELABORATION_ROUND_BUDGET),
+            Ok(ElaborationLoopEvaluation::Continue { .. })
+        ));
+        assert_eq!(
+            ElaborationOracle::new(&completed, &refusals, ELABORATION_ROUND_BUDGET).remaining_rounds()
+                as usize,
+            ELABORATION_ROUND_BUDGET
+        );
+        // The repair submits in one round and finalizes.
+        completed.push(submitting());
+        assert!(matches!(
+            evaluate_elaboration_loop("p", &refusals, &completed, ELABORATION_ROUND_BUDGET),
+            Ok(ElaborationLoopEvaluation::Complete { capture }) if capture.submitted
+        ));
+        // A repair that never submits ends at the budget, not before and not after.
+        let mut idle: Vec<InferenceOutput> = completed[..completed.len() - 1].to_vec();
+        idle.extend((0..ELABORATION_ROUND_BUDGET - 1).map(|_| drafting()));
+        assert!(matches!(
+            evaluate_elaboration_loop("p", &refusals, &idle, ELABORATION_ROUND_BUDGET),
+            Ok(ElaborationLoopEvaluation::Continue { .. })
+        ));
+        idle.push(drafting());
+        let Ok(ElaborationLoopEvaluation::Complete { capture }) =
+            evaluate_elaboration_loop("p", &refusals, &idle, ELABORATION_ROUND_BUDGET)
+        else {
+            panic!("the repair's last round did not finalize");
+        };
+        // What the repair authored is submitted as authored, with the gap named.
+        assert!(capture.submitted);
+        assert!(capture.gaps.iter().any(|gap| gap.detail.contains("round budget ended")));
+    }
+
+    #[test]
+    fn a_sweep_report_counts_each_outcome_once() {
+        let mut report = SweepReport::default();
+        for outcome in [
+            ElaborationOutcome::Committed,
+            ElaborationOutcome::Rejected,
+            ElaborationOutcome::Rejected,
+            ElaborationOutcome::Superseded,
+            ElaborationOutcome::Superseded,
+            ElaborationOutcome::Superseded,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::Abandoned,
+        ] {
+            report.count(outcome);
+        }
+        assert_eq!(
+            (report.committed, report.rejected, report.superseded, report.no_patch, report.abandoned),
+            (1, 2, 3, 4, 1)
+        );
     }
 }

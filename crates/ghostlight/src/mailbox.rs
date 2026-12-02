@@ -8,7 +8,8 @@ use super::{
     patch::kernel_speak_grant, prepare_creation,
     verse::{CreateVerseWorldIntent, VerseGenesisError},
 };
-use crate::VerifiedPrincipalEvidence;
+use crate::patch::{AccessKind, ComponentOp, Cost, RouteDeclaration};
+use crate::{SubjectId, VerifiedPrincipalEvidence};
 use chrono::Utc;
 use std::path::Path;
 use thiserror::Error;
@@ -212,6 +213,7 @@ impl WorldMailbox {
                 scale_intent,
                 lens_weights: input.lens_weights,
                 grammar: None,
+                era: input.era,
             },
             AuthenticatedCaller::verified_principal(principal_id),
         )
@@ -716,6 +718,98 @@ impl SeedPort {
     }
 }
 
+impl SeedPort {
+    /// Stands the world's first person among people. Genesis puts the human at
+    /// the commons, which a seed never populates, so the first turn would open
+    /// in an empty room. This moves the human to the most populated place the
+    /// seed declared (ties to the lowest label, then id) through one declared
+    /// route that the same patch closes behind them, and answers where they
+    /// now stand, or `None` when there is nothing to change: no seeded place
+    /// has anyone in it, or the human already stands in one. Draft only, like
+    /// every seed submission.
+    pub async fn stand_first_person_among_people(
+        &self,
+        command_id: CommandId,
+        world_id: WorldId,
+    ) -> Result<Option<String>, MailboxError> {
+        let snapshot = self.mailbox.snapshot().await?;
+        let Some(spawn) = first_person_spawn(&snapshot) else {
+            return Ok(None);
+        };
+        let route = Ref::Draft(DraftHandle::new("spawn-route"));
+        let patch = WorldPatch {
+            declarations: vec![Declaration::Route(RouteDeclaration {
+                handle: DraftHandle::new("spawn-route"),
+                label: "the way in".into(),
+                from: Ref::Existing(spawn.from),
+                to: Ref::Existing(spawn.to),
+                access: AccessKind::Public,
+                cost: Cost(1),
+            })],
+            operations: vec![
+                ComponentOp::Relocate {
+                    subject: Ref::Existing(spawn.subject),
+                    via: route.clone(),
+                },
+                ComponentOp::CloseRoute { route },
+            ],
+            evidence: Vec::new(),
+        };
+        self.submit_seed(command_id, world_id, patch).await?;
+        Ok(Some(spawn.label))
+    }
+}
+
+struct FirstPersonSpawn {
+    subject: SubjectId,
+    from: EntityId,
+    to: EntityId,
+    label: String,
+}
+
+/// The human's move, read from the snapshot alone: to the seeded place (one
+/// with a container; the commons and the jurisdiction roots have none) holding
+/// the most other subjects.
+fn first_person_spawn(snapshot: &WorldSnapshot) -> Option<FirstPersonSpawn> {
+    let human = snapshot
+        .subjects
+        .iter()
+        .find(|subject| subject.controller_mode == Some(crate::ControllerMode::Human) && !subject.retired)?;
+    let from = human.position?;
+    let seeded = |id: EntityId| {
+        snapshot
+            .places
+            .iter()
+            .any(|place| place.id == id && place.container.is_some())
+    };
+    if seeded(from) {
+        return None;
+    }
+    let population = |place: &crate::PlaceSnapshot| {
+        snapshot
+            .subjects
+            .iter()
+            .filter(|other| other.id != human.id && !other.retired && other.position == Some(place.id))
+            .count()
+    };
+    let (count, place) = snapshot
+        .places
+        .iter()
+        .filter(|place| place.container.is_some())
+        .map(|place| (population(place), place))
+        .min_by(|(a, place_a), (b, place_b)| {
+            b.cmp(a)
+                .then_with(|| place_a.label.cmp(&place_b.label))
+                .then_with(|| place_a.id.cmp(&place_b.id))
+        })?;
+    (count > 0).then(|| FirstPersonSpawn {
+        subject: human.id,
+        from,
+        to: place.id,
+        label: place.label.clone(),
+    })
+}
+
 /// The play table's one door. Minted only by Dungeon, which constructs one
 /// `PlayPort` in its `AppState`; exclusivity is that single construction site,
 /// pinned by a negative grep, exactly as every other system capability's is.
@@ -1083,6 +1177,7 @@ mod tests {
         CreateWorld {
             lens_weights: crate::tests::stock_weights(),
             grammar: None,
+            era: None,
             id,
             owner: PrincipalId::new("owner"),
             title: title.into(),
@@ -1523,6 +1618,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )

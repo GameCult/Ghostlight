@@ -57,6 +57,7 @@ impl World {
                     // An external crate has no library fixture; it states its
                     // own weights, as every consumer must.
                     lens_weights: LensWeights::new(BTreeMap::from([(Lens::Patina, 1)])),
+                    era: None,
                 },
                 &principal,
             )

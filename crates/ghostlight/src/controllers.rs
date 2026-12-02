@@ -42,9 +42,9 @@ use cultcache_rs::{CacheBackingStore, CultCacheEnvelope, OwnedRedbMessagePackBac
 use ghostlight_persona_projection::{
     CaptureToolFeedback, GroupedAgentPrompt, InterpretationAccumulator, InterpretationFinalization,
     InterpretationReport, InterpreterPrompt, LabeledView, OperationalAgentPrompt, PersonaPrompt,
-    PersonaTurn, PersonaTurnBinding, ProjectorPrompt, RecordGapToolCall, SourceSpan, TranslationGapKind,
+    NarratorPrompt, PersonaTurn, PersonaTurnBinding, ProjectorPrompt, RecordGapToolCall, SourceSpan, TranslationGapKind,
     build_grouped_agent_prompt, build_interpreter_prompt, build_operational_agent_prompt,
-    build_persona_prompt, build_projector_prompt, sha256,
+    build_narrator_prompt, build_persona_prompt, build_projector_prompt, sha256,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -603,12 +603,41 @@ impl ConnectorInferencePort {
                 "persisted inference caller does not match the configured runtime identity",
             ));
         }
-        lift_result(
-            self.client
-                .execute(&request.invocation)
-                .map_err(client_fault)?,
-        )
+        let invocation = renewed_invocation(request.invocation, unix_ms()?)?;
+        lift_result(self.client.execute(&invocation).map_err(client_fault)?)
     }
+}
+
+/// How close to its expiry an invocation is renewed rather than sent.
+const RENEWAL_MARGIN: Duration = Duration::from_secs(30);
+
+/// The invocation this port sends. A prepared invocation is valid for
+/// `REQUEST_EXPIRY`, but a generation may take `RESPONSE_TIMEOUT` and a flow
+/// resumes its persisted invocation whenever it is next ticked, so a retry
+/// after a timeout would otherwise meet `Expired`, which is terminal. The
+/// connector checks expiry before it looks a request up and binds a request id
+/// to the exact invocation bytes, expiry included, so an expired invocation can
+/// no longer reach its own replay record: renewing it is a new request under a
+/// new id and a new expiry, and loses nothing. The persisted invocation is
+/// never rewritten, so the owners' identity checks still hold, and an
+/// invocation that is still live is sent as it is and replays by its own id.
+fn renewed_invocation(
+    invocation: TransportInvocation,
+    now_unix_ms: u64,
+) -> Result<TransportInvocation, InferenceFault> {
+    let margin = RENEWAL_MARGIN.as_millis() as u64;
+    if invocation.expires_at_unix_ms > now_unix_ms.saturating_add(margin) {
+        return Ok(invocation);
+    }
+    let mut request = invocation.request;
+    request.request_id = format!("{}-renewed-{now_unix_ms}", request.request_id);
+    TransportInvocation::new(
+        invocation.caller_runtime_id,
+        now_unix_ms.saturating_add(REQUEST_EXPIRY.as_millis() as u64),
+        invocation.native_request_sha256,
+        request,
+    )
+    .map_err(|_| InferenceFault::new("an expired inference invocation could not be renewed"))
 }
 
 /// What a connector result becomes: events and reported usage, or the typed
@@ -3202,14 +3231,15 @@ impl ControllerRunner {
         })
     }
 
-    /// The authoring lane, built from the same ports the decision lanes use.
-    /// `NullEvidenceSource` is what production supplies until a retrieval organ
-    /// lands; the bound that buys is stated where the source is defined.
-    pub fn elaborator(&self) -> ElaborationRunner {
+    /// The authoring lane, built from the same ports the decision lanes use,
+    /// reading the evidence the caller's timeline is bound to. A world with no
+    /// vault passes `NullEvidenceSource`, whose bound is stated where it is
+    /// defined; there is no mode flag choosing between them.
+    pub fn elaborator(&self, evidence: Arc<dyn EvidenceSource>) -> ElaborationRunner {
         ElaborationRunner::new(
             self.elaboration.clone(),
             Arc::clone(&self.inference),
-            Arc::new(NullEvidenceSource),
+            evidence,
             Arc::clone(&self.work),
             self.models.elaborator.clone(),
         )
@@ -3219,8 +3249,7 @@ impl ControllerRunner {
     /// same work store. The port is not one this runner holds: it carries the
     /// owner's verified evidence and therefore belongs to the request that
     /// asked for the work, and the evidence source is supplied by that request
-    /// too. `NullEvidenceSource` stays the elaborator's; there is no mode flag
-    /// choosing between them.
+    /// too.
     pub fn seeder(
         &self,
         port: SeedPort,
@@ -3378,7 +3407,7 @@ impl ControllerRunner {
             typed_view: &typed_view,
             available_tools: &catalog_signatures("", &selected.granted),
             decision_pressure: "Choose whether this decision owner should speak now.",
-            domain_guidance: &selected.snapshot.brief,
+            domain_guidance: &selected.snapshot.guidance(),
             step_budget: TOOL_STEP_BUDGET,
         });
         let initial_conversation =
@@ -3684,12 +3713,11 @@ impl ControllerRunner {
                 tool_signatures: &view.tool_signatures,
             })
             .collect();
+        let guidance = selected.first().map(|first| first.snapshot.guidance()).unwrap_or_default();
         let agent_prompt = build_grouped_agent_prompt(&GroupedAgentPrompt {
             views: &labeled,
             decision_pressure: "Choose whether each decision owner should act now.",
-            domain_guidance: selected
-                .first()
-                .map_or("", |first| first.snapshot.brief.as_str()),
+            domain_guidance: &guidance,
             step_budget: CELL_TOOL_STEP_BUDGET,
         });
         let initial_conversation = match evaluate_grouped_loop(&agent_prompt, &constituents, &[])? {
@@ -4766,9 +4794,9 @@ impl PersonaLane {
         )
     }
 
-    /// The player's own view: the same Projector `turn` runs, over the
-    /// player's own selected slice, with no Persona stage after it (Q11,
-    /// P6.3).
+    /// The player's own view: the storyteller over the player's own selected
+    /// slice, in second person. Not the Persona lane's Projector, whose
+    /// lived stream is written from inside a person (Q11, P6.3).
     pub async fn narrate(
         &self,
         command_id: CommandId,
@@ -4780,16 +4808,15 @@ impl PersonaLane {
             });
         }
         let selected = self.select(opportunity).await?;
-        let projector = build_projector_invocation(
+        let narrator = build_narrator_invocation(
             |request| self.prepare(request),
             command_id,
             &self.projector_model,
             &selected,
         )?;
-        let projector_output = self.infer(projector.invocation).await?;
-        let (lived_stream, _projector_receipt) =
-            projector_output.prose_only(InferencePurpose::Projector)?;
-        Ok(lived_stream)
+        let narrator_output = self.infer(narrator).await?;
+        let (narration, _receipt) = narrator_output.prose_only(InferencePurpose::Projector)?;
+        Ok(narration)
     }
 }
 
@@ -4836,6 +4863,54 @@ impl SelectedDecision {
             "pressures": self.projector_pressures(),
         }))
         .map_err(|error| ControllerError::Serialization(error.to_string()))
+    }
+
+    /// What the storyteller may know of the player's surroundings, all from
+    /// this subject's own slice: the place, who stands in it, and each open way
+    /// out of it with the place it leads to. Who stands beyond an exit is
+    /// another subject's position and stays out.
+    fn narrator_context(&self) -> Result<String, ControllerError> {
+        serde_json::to_string_pretty(&json!({
+            "world": self.snapshot.title,
+            "player": self.subject.label,
+            "place": self.place_label(self.subject.position),
+            "now": self.snapshot.now,
+            "permission": catalog_permissions(&self.granted),
+            "present": self.present_labels(),
+            "exits": self.narrator_exits(),
+            "material": self.projector_material(),
+            "holdings": self.projector_holdings(),
+            "dependencies": self.projector_dependencies(),
+            "authority": self.projector_authority(),
+            "offices_held": self.projector_offices(&self.subject.offices_held),
+            "offices_granted": self.projector_offices(&self.subject.offices_granted),
+            "redress": self.projector_redress(),
+            "commitments": self.projector_commitments(),
+            "pressures": self.projector_pressures(),
+        }))
+        .map_err(|error| ControllerError::Serialization(error.to_string()))
+    }
+
+    /// The open routes that leave the subject's place, with where each leads.
+    fn narrator_exits(&self) -> Vec<Value> {
+        let Some(here) = self.subject.position else {
+            return Vec::new();
+        };
+        self.subject
+            .components
+            .routes
+            .keys()
+            .filter_map(|edge_id| self.snapshot.routes.iter().find(|route| route.id == *edge_id))
+            .filter(|route| route.from == here && route.open)
+            .map(|route| {
+                json!({
+                    "label": route.label,
+                    "leads_to": self.place_label(Some(route.to)),
+                    "access": route.access,
+                    "cost": route.cost,
+                })
+            })
+            .collect()
     }
 
     /// Who else stands in this subject's own place, by label. The same reach
@@ -6687,7 +6762,7 @@ fn build_projector_invocation(
     let typed_view = selected.typed_view()?;
     let projector_context = selected.projector_context()?;
     let visible_stimulus = selected.visible_stimulus()?;
-    let guidance = selected.snapshot.brief.clone();
+    let guidance = selected.snapshot.guidance();
     let projector_prompt = build_projector_prompt(&ProjectorPrompt {
         identity: &identity,
         typed_context: &projector_context,
@@ -6702,6 +6777,30 @@ fn build_projector_invocation(
         guidance,
         invocation,
     })
+}
+
+/// The one builder of the storyteller's request for a human player's view.
+fn build_narrator_invocation(
+    prepare: impl Fn(InferenceRequest) -> Result<PreparedInference, ControllerError>,
+    command_id: CommandId,
+    model: &str,
+    selected: &SelectedDecision,
+) -> Result<PreparedInference, ControllerError> {
+    let prompt = build_narrator_prompt(&NarratorPrompt {
+        player: &selected.subject.label,
+        typed_context: &selected.narrator_context()?,
+        visible_stimulus: &selected.visible_stimulus()?,
+        domain_guidance: &selected.snapshot.guidance(),
+        word_budget: PERSONA_WORD_BUDGET,
+    });
+    prepare(text_request(
+        command_id,
+        InferencePurpose::Projector,
+        model,
+        "Narrate the player's present moment to the player, in second person, from the private view in the user message. Return only that narration.",
+        prompt,
+        1_200,
+    )?)
 }
 
 /// The Persona request these inputs build, unprepared. Its only input is the
@@ -7526,6 +7625,36 @@ mod tests {
         }
     }
 
+    /// A retry after a timeout resumes an invocation older than its expiry.
+    /// The connector refuses that as `Expired`; the port renews it, and sends a
+    /// live one untouched.
+    #[test]
+    fn a_stale_invocation_is_renewed_and_a_live_one_is_sent_as_it_is() {
+        let skew = REQUEST_EXPIRY.as_millis() as u64;
+        let request = persona_request(CommandId::new(), "claude-haiku-5-5", "Speak.".into()).unwrap();
+        let prepared = PreparedInference::prepare("runtime", 1_000_000 + skew, request).unwrap();
+        let live = prepared.invocation.clone();
+        let sent = renewed_invocation(live.clone(), 1_000_000).unwrap();
+        assert_eq!(sent, live, "a live invocation replays by its own id");
+
+        let now = 1_000_000 + skew + 600_000;
+        assert!(live.validate(now, skew).is_err(), "the persisted invocation is expired");
+        let renewed = renewed_invocation(live.clone(), now).unwrap();
+        renewed.validate(now, skew).expect("the renewed invocation is admissible");
+        assert_ne!(renewed.request_id(), live.request_id());
+        assert!(renewed.request_id().starts_with(live.request_id()));
+        assert_eq!(renewed.native_request_sha256, live.native_request_sha256);
+        assert_eq!(
+            renewed.request.input, live.request.input,
+            "a renewal changes the identity and the expiry, never the request"
+        );
+        assert_eq!(
+            renewed_invocation(live.clone(), now).unwrap(),
+            renewed,
+            "renewing the same persisted invocation at one instant is one request"
+        );
+    }
+
     /// The whole port against a peer that accepts and hangs up: the closed
     /// connection is the retryable, named fault, not an integrity breach.
     #[tokio::test]
@@ -8202,6 +8331,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -8326,6 +8456,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -8595,6 +8726,11 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: Some(crate::WorldEra {
+                        id: "late-sol".into(),
+                        label: "Late Sol".into(),
+                        description: "The collapse of the old institutions.".into(),
+                    }),
                 },
                 &authenticated,
             )
@@ -8753,6 +8889,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -9150,6 +9287,13 @@ mod tests {
         let persona_request = &prepared[1];
         assert_eq!(persona_request.provider.input.len(), 1);
         let persona_text = request_text(persona_request);
+        for lane in [&prepared[0], persona_request] {
+            let text = request_text(lane);
+            assert!(
+                text.contains("Era: Late Sol. The collapse of the old institutions.\nSpeak plainly."),
+                "a lane's domain guidance starts with the world's era, then its brief"
+            );
+        }
 
         let selected = select_one(&snapshot, &opportunity).unwrap();
         let subject_id = encoded_id(&mara).unwrap();
@@ -9180,7 +9324,7 @@ mod tests {
         let expected = build_persona_prompt(&PersonaPrompt {
             identity: &selected.persona_identity(),
             lived_stream: projector_prose,
-            domain_guidance: &selected.snapshot.brief,
+            domain_guidance: &selected.snapshot.guidance(),
             word_budget: PERSONA_WORD_BUDGET,
         });
         assert_eq!(persona_text, expected);
@@ -9996,6 +10140,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -10161,6 +10306,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -10665,6 +10811,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -11707,6 +11854,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -12334,6 +12482,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &owner_caller,
             )
@@ -12858,6 +13007,7 @@ mod tests {
                         },
                     },
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -13884,7 +14034,11 @@ mod tests {
                 );
                 assert_eq!(session.lens, lens);
                 assert_eq!(session.instructions, lens.instructions());
-                prompts.insert(agent_prompt.clone());
+                // The world structure prints this world's ids and their order,
+                // which differ between the eight worlds; the rest must not.
+                let before = agent_prompt.split("Standing structure").next().unwrap();
+                let after = agent_prompt.rsplit("Tools:").next().unwrap();
+                prompts.insert(format!("{before}{after}"));
                 texts.insert(session.instructions.clone());
             }
             let second = elaboration_runner(&mailbox, script.clone(), store.clone());
@@ -14091,6 +14245,16 @@ mod tests {
         }
     }
 
+    /// The prompt's `Answer:` line alone: the world structure the prompt also
+    /// prints names every road, so a script choosing by road reads this line.
+    fn answer_of(request: &PreparedInference) -> String {
+        prompt_of(request)
+            .lines()
+            .find(|line| line.starts_with("Answer:"))
+            .expect("the prompt carries its answer")
+            .to_owned()
+    }
+
     fn wire_of(request: &PreparedInference) -> String {
         serde_json::to_string(&request.invocation.request.input).unwrap()
     }
@@ -14133,7 +14297,7 @@ mod tests {
         roads: Vec<(&'static str, EntityId)>,
     ) -> impl Fn(usize, &PreparedInference) -> Result<InferenceOutput, InferenceFault> {
         move |call, request| {
-            let prompt = prompt_of(request);
+            let prompt = answer_of(request);
             let (label, road) = roads
                 .iter()
                 .find(|(label, _)| prompt.contains(label))
@@ -14213,7 +14377,7 @@ mod tests {
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
 
         port.entered.acquire_many(2).await.unwrap().forget();
@@ -14249,6 +14413,245 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// The caller's session bound: two entries and a pool that could run both,
+    /// but a sweep asked for one session starts one, and the next sweep answers
+    /// the other.
+    #[tokio::test]
+    async fn a_sweep_starts_no_more_sessions_than_it_was_given() {
+        let (_directory, mailbox, task, _commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let port = Arc::new(SweepPort::new(shed_on_the_named_road(vec![
+            ("The Unwalked Road", roads[0]),
+            ("The Far Road", roads[1]),
+        ])));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        runner.sweep(pool(2), 1).await.unwrap();
+        assert_eq!(port.calls(), 1, "a bound of one started more than one session");
+        runner.sweep(pool(2), 1).await.unwrap();
+        assert_eq!(port.calls(), 2, "the second sweep answers the entry the first left");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// Fair claims: whichever entry a bound of one starts first is refused, and
+    /// so is its repair. The second sweep starts the entry nobody has tried, not
+    /// the refused one again, and commits it.
+    #[tokio::test]
+    async fn a_refused_entry_is_not_retried_ahead_of_an_untried_one() {
+        let (_directory, mailbox, task, _commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let good = shed_on_the_named_road(vec![
+            ("The Unwalked Road", roads[0]),
+            ("The Far Road", roads[1]),
+        ]);
+        let port = Arc::new(SweepPort::new(move |call, request| {
+            if call == 0 || wire_of(request).contains(REFUSAL_TURN) {
+                refused_round(call)
+            } else {
+                good(call, request)
+            }
+        }));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let first = runner.sweep(pool(2), 1).await.unwrap();
+        assert_eq!((first.started, first.rejected), (1, 1));
+        let second = runner.sweep(pool(2), 1).await.unwrap();
+        assert_eq!((second.started, second.committed), (1, 1), "{second:?}");
+        let snapshot = mailbox.snapshot().await.unwrap();
+        assert_eq!(snapshot.boundaries.len(), 1, "one entry answered, one still refused");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// A patch the resolver admits but that leaves its boundary standing is
+    /// refused with no site. The session is repaired like any refusal, and the
+    /// repair turn says what the answer needs; it does not fail the session.
+    #[tokio::test]
+    async fn a_patch_that_leaves_its_boundary_standing_is_repaired_with_what_it_needs() {
+        let (_directory, mailbox, task, commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let good = shed_on_the_named_road(vec![("The Unwalked Road", roads[0])]);
+        let port = Arc::new(SweepPort::new(move |call, request| {
+            if call == 0 {
+                // Admissible, and nowhere near the dead end.
+                shed_round(
+                    json!({"ref": "existing", "value": serde_json::to_value(commons).unwrap()}),
+                    "The Shed Elsewhere",
+                    "elsewhere",
+                )
+            } else {
+                good(call, request)
+            }
+        }));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let first = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!((first.rejected, first.failed.len()), (1, 0), "{first:?}");
+        let second = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!(second.committed, 1, "{second:?}");
+        let repair = wire_of(&port.seen.lock().unwrap()[1]);
+        assert!(repair.contains(REFUSAL_TURN) && repair.contains("dead end"), "{repair}");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// The one elaboration row a store holds, whatever its stage.
+    fn store_row(store: &Arc<RecordingWorkStore>) -> ElaborationCheckpoint {
+        let stored = store.work.lock().unwrap();
+        let ControllerWork::Elaboration(checkpoint) = stored.values().next().unwrap().clone() else {
+            panic!("not an elaboration row");
+        };
+        checkpoint
+    }
+
+    /// A missing-structure session's first prompt names the promise, who holds
+    /// it, who it is owed to, and what answers it.
+    #[tokio::test]
+    async fn a_missing_structure_prompt_names_the_promise_and_what_answers_it() {
+        let (_directory, mailbox, task, snapshot) =
+            unpositioned_debtor_world(WorldScaleIntentRef::default()).await;
+        let debtor = snapshot.subjects.iter().find_map(|subject| {
+            subject.commitments.iter().find(|held| held.counterparty.is_some()).map(|held| (subject, held))
+        });
+        let (holder, held) = debtor.expect("the fixture's debtor holds a promise");
+        let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        let prompt = prompt_of(&port.seen.lock().unwrap()[0]);
+        let promise = prompt.lines().find(|line| line.starts_with("Promise:")).expect("a Promise line");
+        assert!(promise.contains(&holder.label), "{promise}");
+        assert!(promise.contains(held.statement.as_str()), "{promise}");
+        assert!(promise.contains("grant_authority") && promise.contains("open_forum"), "{promise}");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// The same ending in the seed lane: the third refusal stores the session
+    /// as a valid row without a patch, and a further step runs no inference.
+    #[tokio::test]
+    async fn a_seed_session_the_world_keeps_refusing_is_abandoned() {
+        let forged = |receipt: &str| {
+            tool_round(
+                vec![
+                    (
+                        "declare_fact",
+                        json!({
+                            "handle": "dry",
+                            "label": "The Dry Season",
+                            "statement": "The sere runs dry nine months a year.",
+                            "standing": {"standing": "canonical", "evidence": "Public/Places/Nowhere.md"},
+                        }),
+                    ),
+                    ("submit", json!({})),
+                ],
+                receipt,
+            )
+        };
+        let fixture = seed_mailbox(6).await;
+        let store = fresh_store();
+        let script = seed_script(vec![forged("r0"), forged("r1"), forged("r2")]);
+        let runner = seed_runner(&fixture, script.clone(), store.clone(), Arc::new(NullEvidenceSource));
+        for _ in 0..crate::elaboration::MAX_REFUSALS {
+            assert_eq!(runner.step().await.unwrap(), SeedOutcome::Rejected);
+        }
+        assert_eq!(runner.step().await.unwrap(), SeedOutcome::NoPatch);
+        let seen = script.seen.lock().unwrap().len();
+        let stored = store.work.lock().unwrap();
+        let ControllerWork::Seed(row @ SeedCheckpoint::NoPatch { refusals, .. }) =
+            stored.values().next().unwrap()
+        else {
+            panic!("an abandoned seed session is not stored as NoPatch");
+        };
+        assert_eq!(refusals.len(), crate::elaboration::MAX_REFUSALS + 1);
+        assert!(row.integrity_is_valid());
+        let mut cut = row.clone();
+        if let SeedCheckpoint::NoPatch { refusals, .. } = &mut cut {
+            refusals.remove(0);
+        }
+        assert!(!cut.integrity_is_valid(), "a seed session cut short of its limit read as ended");
+        drop(stored);
+        assert_eq!(runner.step().await.unwrap(), SeedOutcome::NoPatch);
+        assert_eq!(script.seen.lock().unwrap().len(), seen, "an abandoned seed session ran inference again");
+        drop(runner);
+        drop(fixture.mailbox);
+        fixture.task.await.unwrap();
+    }
+
+    /// A session the world keeps refusing ends after `MAX_REFUSALS` repairs, is
+    /// stored without a patch, counted in the report, and takes no slot after.
+    #[tokio::test]
+    async fn a_session_the_world_keeps_refusing_is_abandoned_and_no_longer_claimed() {
+        let (_directory, mailbox, task, _commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let _ = roads;
+        let port = Arc::new(SweepPort::new(|call, _| {
+            shed_round(
+                json!({"ref": "draft", "value": "nowhere"}),
+                "The Shed on The Unwalked Road",
+                &format!("refused-{call}"),
+            )
+        }));
+        let store = fresh_store();
+        let runner = sweep_runner(&mailbox, port.clone(), store.clone());
+        for _ in 0..crate::elaboration::MAX_REFUSALS {
+            let report = runner.sweep(pool(1), 1).await.unwrap();
+            assert_eq!(report.rejected, 1, "{report:?}");
+        }
+        let last = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!(last.abandoned, 1, "{last:?}");
+        // The stored end is a valid row; the same row with its ending refusal
+        // moved or removed is not.
+        let ended = store_row(&store);
+        assert!(ended.integrity_is_valid());
+        let ElaborationCheckpoint::NoPatch { refusals, .. } = &ended else {
+            panic!("an abandoned session is not stored as NoPatch");
+        };
+        assert_eq!(refusals.len(), crate::elaboration::MAX_REFUSALS + 1);
+        let tamper = |edit: &dyn Fn(&mut Vec<crate::elaboration::Refusal>)| {
+            let mut row = ended.clone();
+            let ElaborationCheckpoint::NoPatch { refusals, .. } = &mut row else { unreachable!() };
+            edit(refusals);
+            row.integrity_is_valid()
+        };
+        assert!(!tamper(&|refusals| {
+            refusals.pop();
+        }));
+        assert!(!tamper(&|refusals| refusals.last_mut().unwrap().after_round = 1));
+        // At exactly the repair limit the session was still repairable.
+        assert!(!tamper(&|refusals| {
+            refusals.remove(0);
+        }));
+        let calls = port.calls();
+        let after = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!((after.claimed, after.started), (0, 0), "{after:?}");
+        assert_eq!(port.calls(), calls, "an abandoned session ran inference again");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
     /// The same two entries under a pool of one: the first session is held
     /// inside the provider boundary with no permit free, and the second starts
     /// only after the first has finished.
@@ -14272,7 +14675,7 @@ mod tests {
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
 
         for _ in 0..2 {
@@ -14312,7 +14715,7 @@ mod tests {
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
 
         store.listed.acquire().await.unwrap().forget();
@@ -14352,7 +14755,7 @@ mod tests {
         let port = Arc::new(port);
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(permits).await.unwrap();
+        runner.sweep(permits, usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1);
         assert_eq!(*port.free_while_inferring.lock().unwrap(), vec![1]);
         assert_eq!(elaboration_commands(store.custody_probe().await.unwrap()), 1);
@@ -14388,7 +14791,7 @@ mod tests {
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(2)).await.unwrap();
+        runner.sweep(pool(2), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1, "the nested boundary was claimed more than once");
         assert_eq!(store.work.lock().unwrap().len(), 1);
         drop(runner);
@@ -14414,7 +14817,7 @@ mod tests {
         }));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(2)).await.unwrap();
+        runner.sweep(pool(2), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1, "one deficit, one session");
         let first: Vec<CommandId> = store.work.lock().unwrap().keys().copied().collect();
         assert_eq!(first.len(), 1);
@@ -14422,7 +14825,7 @@ mod tests {
         assert!(snapshot.subjects.iter().any(|subject| subject.label == "Sere p1"));
         assert!(snapshot.boundaries.is_empty());
 
-        runner.sweep(pool(2)).await.unwrap();
+        runner.sweep(pool(2), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2, "the second ancestry ran no new session");
         let stored = store.work.lock().unwrap();
         assert_eq!(stored.len(), 2, "the committed row was adopted");
@@ -14464,7 +14867,7 @@ mod tests {
         let recording = fresh_store();
         let store = ListingProbe::over(recording.clone());
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(permits.clone()).await.unwrap();
+        runner.sweep(permits.clone(), usize::MAX).await.unwrap();
         assert_eq!(store.listings.load(Ordering::SeqCst), 0, "a Draft world's listing was read");
         assert_eq!(port.calls(), 0, "a Draft world reached the provider");
         assert!(recording.work.lock().unwrap().is_empty(), "a Draft world gained a row");
@@ -14538,6 +14941,7 @@ mod tests {
                     },
                     scale_intent,
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -14585,7 +14989,7 @@ mod tests {
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1, "the uncovered boundary ran no session");
         let stored = store.work.lock().unwrap();
         assert_eq!(stored.len(), 1);
@@ -14611,14 +15015,14 @@ mod tests {
         .await;
         let far = shed_on_the_named_road(vec![("The Far Road", roads[1])]);
         let port = Arc::new(SweepPort::new(move |call, request| {
-            if prompt_of(request).contains("The Unwalked Road") {
+            if answer_of(request).contains("The Unwalked Road") {
                 Err(InferenceFault::retryable("the fixture connector is at capacity"))
             } else {
                 far(call, request)
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(2)).await.expect("a retryable fault ended the sweep");
+        runner.sweep(pool(2), usize::MAX).await.expect("a retryable fault ended the sweep");
         assert_eq!(port.calls(), 2);
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(place_labelled(&snapshot, "The Shed on The Far Road").is_some());
@@ -14652,7 +15056,7 @@ mod tests {
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2, "the deficit and the uncovered boundary are two sessions");
         let stored = store.work.lock().unwrap();
         let sessions: Vec<ElaboratorSession> = stored.values().map(recorded_session).collect();
@@ -14698,7 +15102,7 @@ mod tests {
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(1)).await.expect("a retryable fault ended the sweep");
+        runner.sweep(pool(1), usize::MAX).await.expect("a retryable fault ended the sweep");
         assert_eq!(port.calls(), 2, "no session started after a retryable fault");
         let snapshot = mailbox.snapshot().await.unwrap();
         assert_eq!(snapshot.boundaries.len(), 1, "the second session did not commit");
@@ -14730,7 +15134,7 @@ mod tests {
         ) -> Result<InferenceOutput, InferenceFault> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             self.both.wait().await;
-            if prompt_of(&request).contains("The Unwalked Road") {
+            if answer_of(&request).contains("The Unwalked Road") {
                 self.faulted.add_permits(1);
                 return Err(InferenceFault::integrity_violation(
                     "the fixture port disputes this receipt",
@@ -14761,7 +15165,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let sweep = tokio::spawn(async move { runner.sweep(pool(2)).await });
+        let sweep = tokio::spawn(async move { runner.sweep(pool(2), usize::MAX).await });
         port.faulted.acquire().await.unwrap().forget();
         port.release.add_permits(1);
         let result = sweep.await.unwrap();
@@ -14797,7 +15201,7 @@ mod tests {
             ))
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let Err(error) = runner.sweep(pool(1)).await else {
+        let Err(error) = runner.sweep(pool(1), usize::MAX).await else {
             panic!("a quarantine-class fault did not end the sweep with an error");
         };
         assert!(error.requires_quarantine(), "{error:?}");
@@ -14832,7 +15236,7 @@ mod tests {
             request: PreparedInference,
         ) -> Result<InferenceOutput, InferenceFault> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if prompt_of(&request).contains("The Unwalked Road") {
+            if answer_of(&request).contains("The Unwalked Road") {
                 if self.first_unwalked.swap(false, Ordering::SeqCst) {
                     self.both.wait().await;
                     self.panicking.add_permits(1);
@@ -14879,7 +15283,7 @@ mod tests {
         let sweep = tokio::spawn({
             let runner = runner.clone();
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
         port.panicking.acquire().await.unwrap().forget();
         port.release.add_permits(1);
@@ -14897,7 +15301,7 @@ mod tests {
         assert_eq!(port.calls.load(Ordering::SeqCst), 2);
         assert_eq!(permits.available_permits(), 2, "a permit outlived its session");
 
-        runner.sweep(permits.clone()).await.expect("the sweep after a panic did not run");
+        runner.sweep(permits.clone(), usize::MAX).await.expect("the sweep after a panic did not run");
         assert_eq!(port.calls.load(Ordering::SeqCst), 3);
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(snapshot.boundaries.is_empty());
@@ -14926,7 +15330,7 @@ mod tests {
         }));
         let permits = pool(1);
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let Err(error) = runner.sweep(permits.clone()).await else {
+        let Err(error) = runner.sweep(permits.clone(), usize::MAX).await else {
             panic!("a panicking session did not end the sweep with an error");
         };
         assert!(error.requires_quarantine(), "{error:?}");
@@ -14959,7 +15363,7 @@ mod tests {
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         let (first_id, refused) = {
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 1);
@@ -14980,7 +15384,7 @@ mod tests {
             "the tick did not move the ancestry"
         );
 
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2, "the refused round was repeated or skipped");
         {
             let journal = store.journal.lock().unwrap();
@@ -15036,7 +15440,7 @@ mod tests {
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         let command_id = {
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 1);
@@ -15064,7 +15468,7 @@ mod tests {
         assert_eq!(after.revision, before.revision + 2);
         assert_eq!(after.boundaries, before.boundaries, "the commits moved the boundary");
 
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2);
         {
             let journal = store.journal.lock().unwrap();
@@ -15101,7 +15505,7 @@ mod tests {
         );
         let refusing = Arc::new(SweepPort::new(|call, _| refused_round(call)));
         let runner = sweep_runner(&mailbox, refusing.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         drop(runner);
         let ControllerWork::Elaboration(ElaborationCheckpoint::ElaboratorInFlight {
             command_id,
@@ -15144,7 +15548,7 @@ mod tests {
 
         let idle = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let runner = sweep_runner(&mailbox, idle.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(idle.calls(), 0, "the ready row ran a new inference");
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(snapshot.boundaries.is_empty(), "the ready row was not submitted");
@@ -15239,19 +15643,28 @@ mod tests {
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        let mut results = vec![runner.sweep(pool(1)).await];
+        let mut results = vec![runner.sweep(pool(1), usize::MAX).await];
         for tick in 1..=5 {
             mailbox
                 .submit_clock(CommandId::new(), TickMinutes::new(60).unwrap())
                 .await
                 .unwrap();
-            results.push(runner.sweep(pool(1)).await);
+            results.push(runner.sweep(pool(1), usize::MAX).await);
             assert_eq!(port.calls(), tick + 1, "tick {tick}: one inference per sweep");
-            assert_eq!(
-                store.journal.lock().unwrap().work.len(),
-                1,
-                "tick {tick}: the store gained a row"
+            // Past `MAX_REFUSALS` the session ends and its deficit id, which
+            // moves with the ancestry, starts a new one; rows may grow then,
+            // but only one session is ever in flight.
+            assert!(
+                store.elaboration_in_flight().await.unwrap().len() <= 1,
+                "tick {tick}: an orphan session is in flight"
             );
+            if tick < crate::elaboration::MAX_REFUSALS {
+                assert_eq!(
+                    store.journal.lock().unwrap().work.len(),
+                    1,
+                    "tick {tick}: the store gained a row"
+                );
+            }
         }
         // The sixth round is the last the budget allows; how that round ends
         // is not this test's subject.
@@ -15289,7 +15702,7 @@ mod tests {
                 .find(|jurisdiction| *jurisdiction != claimed)
                 .unwrap();
             let port = Arc::new(SweepPort::new(|call, request| {
-                if prompt_of(request).contains("The Unwalked Road") && call == 0 {
+                if answer_of(request).contains("The Unwalked Road") && call == 0 {
                     refused_round(call)
                 } else {
                     idle_round(call)
@@ -15307,7 +15720,7 @@ mod tests {
             let other_id = *store.journal.lock().unwrap().work.keys().next().unwrap();
             let other_bytes = row_payload(&store, other_id).unwrap();
 
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             assert_eq!(port.calls(), 2, "the entry built no fresh session");
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 2, "the other jurisdiction's row was adopted");
@@ -15340,7 +15753,7 @@ mod tests {
                 Arc::new(SweepPort::new(|call, _| refused_round(call))),
                 scratch.clone(),
             );
-            foreign_runner.sweep(pool(1)).await.unwrap();
+            foreign_runner.sweep(pool(1), usize::MAX).await.unwrap();
             drop(foreign_runner);
             drop(foreign_mailbox);
             foreign_task.await.unwrap();
@@ -15398,7 +15811,7 @@ mod tests {
             let foreign_bytes = row_payload(&store, command_id).unwrap();
             let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
             let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             assert_eq!(port.calls(), 1, "the entry built no fresh session");
             assert_eq!(store.journal.lock().unwrap().work.len(), 2, "the foreign row was adopted");
             assert_eq!(
@@ -15421,7 +15834,7 @@ mod tests {
                     .unwrap(),
             );
             let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             let finished = {
                 let journal = store.journal.lock().unwrap();
                 let (id, work) = journal.work.iter().next().unwrap();
@@ -15436,7 +15849,7 @@ mod tests {
                 .submit_clock(CommandId::new(), TickMinutes::new(60).unwrap())
                 .await
                 .unwrap();
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             assert_eq!(port.calls(), 2, "the finished row was adopted in place of a fresh session");
             assert_eq!(store.journal.lock().unwrap().work.len(), 2);
             assert_eq!(row_payload(&store, finished).unwrap(), finished_bytes);
@@ -15526,6 +15939,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -16310,6 +16724,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -16782,6 +17197,7 @@ mod tests {
                         jurisdictions: BTreeMap::from([(DraftHandle::new("sere"), 1000)]),
                     },
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -17499,6 +17915,7 @@ mod tests {
             .create(
                 CreateWorldIntent {
                     lens_weights: crate::tests::stock_weights(),
+                    era: None,
                     id: CommandId::new(),
                     title: "The Whole Road".into(),
                     brief: String::new(),
@@ -17626,7 +18043,7 @@ mod tests {
             models().elaborator,
         );
         elaborator
-            .sweep(Arc::new(tokio::sync::Semaphore::new(1)))
+            .sweep(Arc::new(tokio::sync::Semaphore::new(1)), usize::MAX)
             .await
             .unwrap();
         drop(elaborator);
@@ -17699,6 +18116,7 @@ mod tests {
             },
             scale_intent: intent,
             grammar: None,
+            era: None,
         };
 
         let (mailbox, task) = WorldMailbox::open(directory.path().join("two-roots.cc")).unwrap();
@@ -19218,6 +19636,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -19748,6 +20167,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )

@@ -54,6 +54,17 @@ pub struct ProjectorPrompt<'a> {
     pub word_budget: usize,
 }
 
+/// What the storyteller is given to narrate a human player's own view. The
+/// player is not a Persona: nothing here is lived from inside them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarratorPrompt<'a> {
+    pub player: &'a str,
+    pub typed_context: &'a str,
+    pub visible_stimulus: &'a str,
+    pub domain_guidance: &'a str,
+    pub word_budget: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonaPrompt<'a> {
     pub identity: &'a str,
@@ -86,6 +97,31 @@ pub fn build_projector_prompt(input: &ProjectorPrompt<'_>) -> String {
     format!(
         "<!-- membrane:{MEMBRANE_SCHEMA}:projector -->\nYou are a private Projector. Render only what the permitted typed context and visible stimulus establish, as one plain lived stream in this person's own present: where they are, what they hold and owe and to whom, what they know and were told and by whom and saw others do, what presses on them, and what they may do. Anything absent from the context is unavailable: render suspicion or speculation as uncertainty, never as remembered or perceived fact. This person has no temperament, history, mood, fears, wants, or inner voice beyond what the context carries; if it carries none, render none, and say plainly what is unknown rather than filling it. Do not choose actions, emit schemas, expose field names, or claim world effects. No metaphor, no atmosphere, no recap. Say only what changes the decision.\n\nDomain guidance:\n{guidance}\n\nIdentity:\n{identity}\n\nPermitted typed context:\n{context}\n\nVisible stimulus:\n{stimulus}\n\nUse at most {word_budget} words; fewer is better, and a thin moment gets a thin stream. Return only the lived stream.",
         identity = input.identity,
+        guidance = input.domain_guidance,
+        context = input.typed_context,
+        stimulus = input.visible_stimulus,
+        word_budget = input.word_budget,
+    )
+}
+
+/// The storyteller's contract: it narrates to the player, in second person, and
+/// is never the player or anyone else in the story.
+pub fn build_narrator_prompt(input: &NarratorPrompt<'_>) -> String {
+    format!(
+        "<!-- membrane:{MEMBRANE_SCHEMA}:narrator -->
+You are the storyteller of a world, narrating the player's present moment to the player. The player's character is {player}. Always speak to the player in the second person, present tense (\"You stand in...\"); never in the first person, and never as {player} or any other character. Anything the player said or did is the player's own, never yours: if you refer to it, quote it as theirs (\"You said...\"). Render only what the permitted context and visible stimulus establish, as a short scene: the place you stand in, who is here with you by name, each way out and where it leads, anything pressing on you, and what you could do now. Name only the people, places, and routes the context names; invent none, and do not claim what lies beyond an exit. Anything absent from the context is unknown: say so once, plainly, rather than repeating status you do not have. Do not choose actions for the player, expose field names, or claim world effects.
+
+Domain guidance:
+{guidance}
+
+Permitted typed context:
+{context}
+
+Visible stimulus:
+{stimulus}
+
+Use at most {word_budget} words; fewer is better. Return only the narration.",
+        player = input.player,
         guidance = input.domain_guidance,
         context = input.typed_context,
         stimulus = input.visible_stimulus,

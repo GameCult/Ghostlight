@@ -1,0 +1,22 @@
+{
+  "horizontalOverflowAt360": false,
+  "eraRadiosForOneEraVault": 0,
+  "requestSent": {
+    "key": "12b052f6-ac87-4c0a-95a7-b4b873cfe644",
+    "title": "Ashfall",
+    "name": "Deru",
+    "brief": null,
+    "vault": "aetheria",
+    "era": "post-elysium",
+    "lenses": {
+      "patina": 1,
+      "charter": 3,
+      "ledger": 1,
+      "hearth": 1,
+      "tangle": 1,
+      "veil": 0,
+      "ember": 1,
+      "numen": 1
+    }
+  }
+}

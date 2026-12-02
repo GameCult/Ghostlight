@@ -75,8 +75,8 @@ pub enum VaultError {
 /// machinery is never lore: a file named `AGENTS.md`, `CLAUDE.md` or `README.md`
 /// (any case, any depth) is always skipped.
 ///
-/// Production profiles are the table in the ignored `real_vaults_build` test at
-/// the foot of this file; a profile is data and nothing else owns one.
+/// Production profiles are `PRODUCTION_VAULTS` below; a profile is data and
+/// nothing else owns one.
 ///
 /// `root` is machine-local: it locates the files and is deliberately not part of
 /// the snapshot id nor carried into the snapshot, so one vault imported on two
@@ -100,6 +100,163 @@ pub struct VaultProfile {
     pub scope: String,
 }
 
+/// A vault production serves: its name, its root under the host's vault base,
+/// and what is never lore. The one place a production profile is written; the
+/// base directory is the host's own, so the same table builds on a workstation
+/// and on a server.
+struct ProductionVault {
+    name: &'static str,
+    root: &'static str,
+    exclude: &'static [&'static str],
+    /// The periods of its lore a world may be set in, and which one a Begin
+    /// that names none gets. Not part of the profile, so a snapshot id does
+    /// not depend on it.
+    eras: &'static [VaultEra],
+    default_era: &'static str,
+}
+
+/// One period of a vault's lore. `withhold` lists vault-relative paths whose
+/// notes are not evidence for a world set in this era.
+#[derive(Debug)]
+pub struct VaultEra {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub withhold: &'static [&'static str],
+}
+
+const fn era(id: &'static str, label: &'static str, description: &'static str) -> VaultEra {
+    VaultEra { id, label, description, withhold: &[] }
+}
+
+const PRODUCTION_VAULTS: [ProductionVault; 4] = [
+    ProductionVault {
+        name: "aetheria",
+        root: "AetheriaLore/Aetheria",
+        exclude: &[
+            "Brainstorming",
+            "Game Design",
+            "Spoilers.md",
+            "static",
+            "Stories/How Branching Stories Are Made.md",
+            "Stories/*/Coordinator Strategy.md",
+            "Stories/*/Branch Map.md",
+        ],
+        // The vault splits its own lore by folder. Pre-Elysium is the default
+        // (question aetheria-pre-elysium-pin: late Sol); the pin is this one
+        // string.
+        default_era: "pre-elysium",
+        eras: &[
+            VaultEra {
+                id: "pre-elysium",
+                label: "Pre-Elysium",
+                description: "Late Sol, the Existential Collapse (2750-3025): aging infrastructure and institutions fail, wireheading is an industry, uploaded and uplifted minds hold unequal standing, powers fight over who survives; no FTL, no Elysium, no aether.",
+                withhold: &["Worldbuilding/Post-Elysium"],
+            },
+            era(
+                "post-elysium",
+                "Post-Elysium",
+                "After the Rupture: Sol's civilization displaced into Elysium, a sealed hostile domain; aether, espers, pseudospace, necrotech and spirits exist; old political habits survive with sharper tools.",
+            ),
+        ],
+    },
+    // Eusocial Interbeing is the Zyphos setting (ruling vault-profile-zyphos);
+    // the Zyphos repository around it is machinery.
+    ProductionVault {
+        name: "zyphos",
+        root: "Zyphos/Eusocial Interbeing",
+        exclude: &["Game Design", "Inspirations"],
+        // The vault states no timeline: one present-day era.
+        default_era: "imperial-present",
+        eras: &[era(
+            "imperial-present",
+            "The Airawa Empire",
+            "The Airawa Empire rules a quarter of a continent through the Biological Memetic Engine; native nations resist; the Sa'ueia are nomads on another continent.",
+        )],
+    },
+    ProductionVault {
+        name: "delvehold",
+        root: "Delvehold/Delvehold",
+        exclude: &["Game Design", "Documentation"],
+        // The vault states no timeline: one present-day era.
+        default_era: "present",
+        eras: &[era(
+            "present",
+            "The Greathold now",
+            "The Greathold now: dwarven Holds in the Vaults of a mountain-range dungeon, at the start of a magical industrial revolution; delvers work dungeon contracts.",
+        )],
+    },
+    ProductionVault {
+        name: "avatar",
+        root: "Avatar",
+        exclude: &[],
+        // Humanity's waves are the spine. The vault does not partition notes
+        // by era, so no era withholds a path.
+        default_era: "rda-return",
+        eras: &[
+            era(
+                "contact",
+                "Contact (2130s-2140s)",
+                "The first wave: RDA mining, the Avatar Program, TAP, and the contact disease.",
+            ),
+            era(
+                "first-war",
+                "The First War (2154)",
+                "Hometree falls, Toruk Makto unites the clans, and the RDA is expelled from Pandora.",
+            ),
+            era(
+                "aftermath",
+                "Aftermath (2154-2168)",
+                "No RDA on Pandora; defectors live at Hell's Gate and Jake prepares for the return.",
+            ),
+            era(
+                "rda-return",
+                "The RDA returns (2168-2169)",
+                "The second wave: the colonization mandate, the Bridgehead, and Ardmore.",
+            ),
+            era(
+                "western-frontier-war",
+                "Western Frontier War (2169)",
+                "The western frontier war of 2169, in the second wave's colonization.",
+            ),
+            era(
+                "reef-war",
+                "The Reef War (2169-2170)",
+                "The Metkayina reef clan, tulkun hunting, and the amrita the hunters want.",
+            ),
+            era(
+                "fire-and-ash",
+                "Fire and Ash (2170 on)",
+                "Mangkwan, Varang, and a Na'vi-on-Na'vi war.",
+            ),
+        ],
+    },
+];
+
+/// The eras `name` offers and the default among them, or `None` for a name
+/// production does not serve.
+pub fn production_eras(name: &str) -> Option<(&'static [VaultEra], &'static str)> {
+    let vault = PRODUCTION_VAULTS.iter().find(|vault| vault.name == name)?;
+    Some((vault.eras, vault.default_era))
+}
+
+/// The names of the vaults production serves.
+pub fn production_vault_names() -> impl Iterator<Item = &'static str> {
+    PRODUCTION_VAULTS.iter().map(|vault| vault.name)
+}
+
+/// The production profile of `name`, rooted under `base`, or `None` for a name
+/// production does not serve.
+pub fn production_profile(name: &str, base: &Path) -> Option<VaultProfile> {
+    let vault = PRODUCTION_VAULTS.iter().find(|vault| vault.name == name)?;
+    Some(VaultProfile {
+        name: vault.name.into(),
+        root: base.join(vault.root),
+        exclude: vault.exclude.iter().map(|text| (*text).to_owned()).collect(),
+        ..VaultProfile::default()
+    })
+}
+
 /// The sha256, as lowercase hex, of the canonical encoding of the profile and
 /// the sorted `(path, sha256)` pairs of its admitted notes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,6 +266,16 @@ pub struct SnapshotId(String);
 impl SnapshotId {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The id a stored name spells: sixty-four lowercase hex digits, nothing
+    /// that could name another path.
+    pub fn parse(text: &str) -> Result<Self, VaultError> {
+        if text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(VaultError::Corrupt)
+        }
     }
 }
 
@@ -335,6 +502,52 @@ impl VaultSnapshot {
         read
     }
 
+    /// Records this snapshot as the one `profile`'s last import produced: the
+    /// file `<profile>.current` in the store holds its id. The server reads
+    /// this pointer and never a vault directory; only an importer writes it.
+    pub fn record_current(&self, directory: &Path) -> Result<(), VaultError> {
+        let path = current_path(directory, &self.profile.name)?;
+        let partial = directory.join(format!("{}.current.{}.partial", self.profile.name, unique_suffix()));
+        let written = std::fs::write(&partial, self.id.as_str())
+            .and_then(|()| std::fs::rename(&partial, &path).or_else(|_| {
+                let _ = std::fs::remove_file(&path);
+                std::fs::rename(&partial, &path)
+            }))
+            .map_err(|_| VaultError::Store);
+        let _ = std::fs::remove_file(&partial);
+        written
+    }
+
+    /// The id the last import of `profile` recorded in `directory`.
+    pub fn current_id(directory: &Path, profile: &str) -> Result<SnapshotId, VaultError> {
+        let text = std::fs::read_to_string(current_path(directory, profile)?)
+            .map_err(|_| VaultError::NotImported)?;
+        SnapshotId::parse(text.trim())
+    }
+
+    /// A deterministic premise for a seed given no brief: the first
+    /// `MAX_EXCERPT_CHARS` of the vault's entry note. The entry note is the
+    /// shallowest `index` note, else the shallowest note named for the
+    /// vault's scope or title, else the first note by path; a vault of no
+    /// notes has none.
+    pub fn premise(&self) -> Option<String> {
+        let depth = |note: &&SnapshotNote| note.reference.matches('/').count();
+        let stem = |note: &SnapshotNote| {
+            Path::new(&note.reference)
+                .file_stem()
+                .map(|value| value.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        let entry = self
+            .notes
+            .iter()
+            .filter(|note| stem(note) == "index")
+            .min_by_key(|note| depth(note))
+            .or_else(|| self.notes.iter().min_by_key(|note| depth(note)))?;
+        let text: String = entry.body.trim().chars().take(MAX_EXCERPT_CHARS).collect();
+        (!text.is_empty()).then_some(text)
+    }
+
     fn read_row(copy: &Path, id: &SnapshotId) -> Result<Self, VaultError> {
         let store = OwnedRedbMessagePackBackingStore::new(copy).map_err(|_| VaultError::Corrupt)?;
         let rows = store.pull_all().map_err(|_| VaultError::Corrupt)?;
@@ -363,6 +576,17 @@ fn unique_suffix() -> String {
 }
 
 /// The lock file the store leaves beside the file it opened.
+/// `<profile>.current` in a store directory. A profile name is lowercase
+/// ASCII letters, digits and hyphens: it is a file name and never a path.
+fn current_path(directory: &Path, profile: &str) -> Result<PathBuf, VaultError> {
+    if profile.is_empty()
+        || !profile.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        return Err(VaultError::NotImported);
+    }
+    Ok(directory.join(format!("{profile}.current")))
+}
+
 fn sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
@@ -536,12 +760,17 @@ impl VaultEvidenceSource {
     /// tier is a directory in every vault that has one, so it is expressed as a
     /// scope and there is no tier field anywhere in this file. `..`, an
     /// absolute scope, and a scope that holds no note are refused.
-    pub fn from_snapshot(snapshot: &VaultSnapshot, scope: &str) -> Result<Self, VaultError> {
+    ///
+    /// A note under any vault-relative path in `withhold` is not admitted, so
+    /// retrieval cannot return it; a world set in an era passes that era's
+    /// withheld lore here and every other caller passes none.
+    pub fn from_snapshot(snapshot: &VaultSnapshot, scope: &str, withhold: &[&str]) -> Result<Self, VaultError> {
         let scope = relative_dir(scope).ok_or_else(|| VaultError::Scope(scope.to_owned()))?;
         let notes: Vec<SnapshotNote> = snapshot
             .notes
             .iter()
             .filter(|note| scope.is_empty() || is_under(&note.reference, &scope))
+            .filter(|note| !withhold.iter().any(|path| is_under(&note.reference, path)))
             .cloned()
             .collect();
         if notes.is_empty() && !scope.is_empty() {
@@ -841,7 +1070,7 @@ mod tests {
     }
 
     fn open(root: &Path, scope: &str) -> Result<VaultEvidenceSource, VaultError> {
-        VaultEvidenceSource::from_snapshot(&VaultSnapshot::build(&profile(root))?, scope)
+        VaultEvidenceSource::from_snapshot(&VaultSnapshot::build(&profile(root))?, scope, &[])
     }
 
     fn fixture() -> tempfile::TempDir {
@@ -1280,7 +1509,7 @@ mod tests {
     async fn live_edits_do_not_reach_a_snapshot() {
         let vault = fixture();
         let built = snapshot(vault.path());
-        let source = VaultEvidenceSource::from_snapshot(&built, "").unwrap();
+        let source = VaultEvidenceSource::from_snapshot(&built, "", &[]).unwrap();
         let ask = || query(&["Rain Gate#Tolls", "Low Sere", "Provenance"]);
         let before = source.retrieve(&ask()).await.unwrap();
 
@@ -1293,7 +1522,7 @@ mod tests {
         for (b, a) in before.iter().zip(&after) {
             assert_eq!((&b.reference, &b.excerpt, &b.source), (&a.reference, &a.excerpt, &a.source));
         }
-        let rebuilt = VaultEvidenceSource::from_snapshot(&built, "").unwrap();
+        let rebuilt = VaultEvidenceSource::from_snapshot(&built, "", &[]).unwrap();
         assert!(rebuilt.retrieve(&query(&["New"])).await.unwrap().is_empty());
         assert_ne!(snapshot(vault.path()).id(), built.id());
     }
@@ -1530,12 +1759,12 @@ mod tests {
             ));
         }
         let built = snapshot(vault.path());
-        assert!(matches!(VaultEvidenceSource::from_snapshot(&built, "Nowhere"), Err(VaultError::Scope(_))));
-        assert!(VaultEvidenceSource::from_snapshot(&built, "Spoilers").is_ok());
+        assert!(matches!(VaultEvidenceSource::from_snapshot(&built, "Nowhere", &[]), Err(VaultError::Scope(_))));
+        assert!(VaultEvidenceSource::from_snapshot(&built, "Spoilers", &[]).is_ok());
         let empty = tempfile::tempdir().unwrap();
-        assert!(VaultEvidenceSource::from_snapshot(&snapshot(empty.path()), "").is_ok());
+        assert!(VaultEvidenceSource::from_snapshot(&snapshot(empty.path()), "", &[]).is_ok());
         assert!(matches!(
-            VaultEvidenceSource::from_snapshot(&snapshot(empty.path()), "Spoilers"),
+            VaultEvidenceSource::from_snapshot(&snapshot(empty.path()), "Spoilers", &[]),
             Err(VaultError::Scope(_))
         ));
     }
@@ -1683,37 +1912,76 @@ mod tests {
         ));
     }
 
+    /// The import records which snapshot a profile last produced; the server
+    /// reads that record and nothing else. A name that is not a file name, or a
+    /// record that is not an id, is refused.
+    #[test]
+    fn an_import_records_its_snapshot_as_the_profiles_current_one() {
+        let vault = fixture();
+        let built = snapshot(vault.path());
+        let store = tempfile::tempdir().unwrap();
+        built.import_into(store.path()).unwrap();
+        assert!(matches!(
+            VaultSnapshot::current_id(store.path(), "fixture"),
+            Err(VaultError::NotImported)
+        ));
+        built.record_current(store.path()).unwrap();
+        built.record_current(store.path()).unwrap();
+        assert_eq!(&VaultSnapshot::current_id(store.path(), "fixture").unwrap(), built.id());
+        for name in ["", "../fixture", "Fixture", "a/b"] {
+            assert!(
+                matches!(VaultSnapshot::current_id(store.path(), name), Err(VaultError::NotImported)),
+                "{name:?}"
+            );
+        }
+        std::fs::write(store.path().join("fixture.current"), "../../etc/passwd").unwrap();
+        assert!(matches!(
+            VaultSnapshot::current_id(store.path(), "fixture"),
+            Err(VaultError::Corrupt)
+        ));
+    }
+
+    /// The seed's premise is the shallowest index note's opening, bounded.
+    #[test]
+    fn the_premise_is_the_entry_notes_opening() {
+        let vault = fixture();
+        assert_eq!(snapshot(vault.path()).premise().as_deref(), Some("Public index."));
+        let long = tempfile::tempdir().unwrap();
+        write(long.path(), "Zed.md", &"x".repeat(MAX_EXCERPT_CHARS + 50));
+        assert_eq!(snapshot(long.path()).premise().unwrap().chars().count(), MAX_EXCERPT_CHARS);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(snapshot(empty.path()).premise(), None);
+    }
+
+    /// The production table is the one place a profile is written: Zyphos is
+    /// Eusocial Interbeing without its design and inspiration folders, and
+    /// every name is a valid pointer name.
+    #[test]
+    fn the_production_table_names_four_vaults_rooted_under_the_hosts_base() {
+        let base = Path::new("/vaults");
+        assert_eq!(
+            production_vault_names().collect::<Vec<_>>(),
+            ["aetheria", "zyphos", "delvehold", "avatar"]
+        );
+        let zyphos = production_profile("zyphos", base).unwrap();
+        assert_eq!(zyphos.root, base.join("Zyphos/Eusocial Interbeing"));
+        assert_eq!(zyphos.exclude, ["Game Design", "Inspirations"]);
+        assert!(production_profile("nowhere", base).is_none());
+        let store = Path::new("/store");
+        for name in production_vault_names() {
+            assert!(current_path(store, name).is_ok(), "{name}");
+        }
+    }
+
     /// Real vaults, read-only. `GHOSTLIGHT_VAULT_SMOKE` names a directory that
-    /// holds byte-for-byte copies of `AetheriaLore`, `Zyphos` and `Delvehold`.
+    /// holds byte-for-byte copies of `AetheriaLore`, `Zyphos`, `Delvehold` and
+    /// `Avatar`, laid out as the production table's roots expect.
     #[test]
     #[ignore = "needs the real vaults"]
     fn real_vaults_build() {
         let base = PathBuf::from(std::env::var("GHOSTLIGHT_VAULT_SMOKE").unwrap());
-        let cases = [
-            (
-                "aetheria",
-                "AetheriaLore/Aetheria",
-                vec![
-                    "Brainstorming",
-                    "Game Design",
-                    "Spoilers.md",
-                    "static",
-                    "Stories/How Branching Stories Are Made.md",
-                    "Stories/*/Coordinator Strategy.md",
-                    "Stories/*/Branch Map.md",
-                ],
-            ),
-            ("zyphos", "Zyphos/Eusocial Interbeing", vec!["Game Design", "Inspirations"]),
-            ("delvehold", "Delvehold/Delvehold", vec!["Game Design", "Documentation"]),
-            ("avatar", "Avatar", vec![]),
-        ];
-        for (name, relative, exclude) in cases {
-            let profile = VaultProfile {
-                name: name.into(),
-                root: base.join(relative),
-                exclude: exclude.into_iter().map(str::to_owned).collect(),
-                ..VaultProfile::default()
-            };
+        for name in production_vault_names() {
+            let profile = production_profile(name, &base).unwrap();
             let built = VaultSnapshot::build(&profile).unwrap();
             let again = VaultSnapshot::build(&profile).unwrap();
             assert_eq!(built.id(), again.id());
@@ -1727,4 +1995,50 @@ mod tests {
             println!("SMOKE {name} notes={} id={}", built.note_count(), built.id());
         }
     }
+
+    /// Spec test: a note under a withheld path is not admitted to the source,
+    /// so retrieval for it returns nothing; with nothing withheld it returns
+    /// the note. A link into withheld lore is not followed either.
+    #[tokio::test]
+    async fn withheld_lore_is_not_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        write(root, "Worldbuilding/Post-Elysium/Aether.md", "The aether answers espers.\n");
+        write(root, "Worldbuilding/Pre-Elysium/Collapse.md", "The grid fails.\n");
+        let built = snapshot(root);
+
+        let withheld = VaultEvidenceSource::from_snapshot(&built, "", &["Worldbuilding/Post-Elysium"]).unwrap();
+        assert!(withheld.retrieve(&query(&["Aether"])).await.unwrap().is_empty());
+        let collapse = withheld.retrieve(&query(&["Collapse"])).await.unwrap();
+        assert!(collapse.iter().all(|receipt| !format!("{:?}", receipt.reference).contains("Post-Elysium")));
+
+        let open = VaultEvidenceSource::from_snapshot(&built, "", &[]).unwrap();
+        assert_eq!(
+            open.retrieve(&query(&["Aether"])).await.unwrap()[0].reference,
+            EvidenceRef::new("Worldbuilding/Post-Elysium/Aether.md")
+        );
+    }
+
+    /// Spec test: every production vault offers at least one era, with unique
+    /// kebab ids, a default that names one of them, and a description each.
+    #[test]
+    fn every_production_vault_has_a_coherent_era_table() {
+        for name in production_vault_names() {
+            let (eras, default) = production_eras(name).expect("a served vault has an era table");
+            assert!(!eras.is_empty(), "{name}");
+            assert!(eras.iter().any(|era| era.id == default), "{name} default {default}");
+            let mut seen = std::collections::BTreeSet::new();
+            for era in eras {
+                assert!(seen.insert(era.id), "{name}: duplicate era {}", era.id);
+                assert!(
+                    !era.id.is_empty() && era.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                    "{name}: {} is not kebab",
+                    era.id
+                );
+                assert!(!era.label.is_empty() && !era.description.is_empty(), "{name}/{}", era.id);
+            }
+        }
+        assert!(production_eras("nowhere").is_none());
+    }
 }
+

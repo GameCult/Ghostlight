@@ -1,0 +1,120 @@
+schema = "gamecult.idunn.target_declaration.v1"
+target = "ghostlight"
+source_stamp_environment = "GHOSTLIGHT_BUILD_COMMIT"
+
+# The Dungeon is one binary: the page is compiled into it, so there is no
+# adjacent artifact. The connector key is not declared here: the operator
+# binding's [workload.secret_files] entry GHOSTLIGHT_CONNECTOR_KEY_FILE is what
+# Idunn loads as a systemd credential, and the recipe only names the variable
+# that then holds the credential's path.
+
+[[steps]]
+id = "test-dungeon"
+phase = "test"
+runner = "rust-build"
+required_environment = ["CARGO_HOME", "HOME"]
+argv = ["cargo", "test", "--locked", "-p", "ghostlight-dungeon", "--bin", "ghostlight-dungeon"]
+
+[[steps]]
+id = "build-daemon"
+phase = "build"
+runner = "rust-build"
+required_environment = ["CARGO_HOME", "HOME"]
+argv = ["cargo", "build", "--locked", "--release", "-p", "ghostlight-dungeon", "--bin", "ghostlight-dungeon"]
+
+[[artifacts]]
+id = "ghostlight-dungeon"
+source_kind = "runner-output"
+runner = "rust-build"
+source = "target/release/ghostlight-dungeon"
+destination = "ghostlight-dungeon"
+executable = true
+
+[service]
+executable_artifact = "ghostlight-dungeon"
+arguments = [
+  { kind = "literal", value = "--state-root" },
+  { kind = "binding", name = "state_root" },
+]
+transport = "http"
+route_required = true
+required_environment = [
+  "GAMECULT_IDUNN_CANDIDATE_BIND",
+  "GAMECULT_IDUNN_PROCESS_WRITE_LEASE",
+  "GAMECULT_IDUNN_RUNTIME_BUNDLE",
+  "GHOSTLIGHT_CONNECTOR_ADDR",
+  "GHOSTLIGHT_CONNECTOR_KEY_FILE",
+  "GHOSTLIGHT_HEIMDALL_APP_SECRET_FILE",
+  "GHOSTLIGHT_HEIMDALL_BASE_URL",
+  "GHOSTLIGHT_PUBLIC_APP_URL",
+  "GHOSTLIGHT_SESSION_WRAPPING_KEY_FILE",
+]
+optional_environment = [
+  "GHOSTLIGHT_AUTH_PROVIDERS",
+  "GHOSTLIGHT_CONTROLLER_ELABORATOR_MODEL",
+  "GHOSTLIGHT_CONTROLLER_INTERPRETER_MODEL",
+  "GHOSTLIGHT_CONTROLLER_MAX_CONCURRENT",
+  "GHOSTLIGHT_CONTROLLER_OPERATIONAL_MODEL",
+  "GHOSTLIGHT_CONTROLLER_PERSONA_MODEL",
+  "GHOSTLIGHT_CONTROLLER_PROJECTOR_MODEL",
+  "GHOSTLIGHT_PLAY_MODEL",
+  "RUST_LOG",
+]
+
+[service.health]
+contract = "ghostlight.cultnet-rudp-service-health"
+
+# Idunn's state kinds are files. The snapshots and timelines slots are
+# directories the daemon owns; they are declared as opaque process-owned paths
+# (external-file), which Idunn preserves and never interprets.
+[state]
+schema_generation = "dungeon-v1"
+
+[[state.slots]]
+id = "catalog"
+relative_path = "catalog.cc"
+kind = "cultcache-file"
+schema = "ghostlight.dungeon_catalog.v1"
+writer = "process-bound-single-writer"
+recovery = "preserve"
+startup = "create-or-open-after-write-lease"
+
+[[state.slots]]
+id = "app-sessions"
+relative_path = "service/app-sessions-v2.cc"
+kind = "cultcache-file"
+schema = "ghostlight.app_session_store.v2"
+writer = "process-bound-single-writer"
+recovery = "preserve"
+startup = "create-or-open-after-write-lease"
+
+[[state.slots]]
+id = "snapshots"
+relative_path = "snapshots"
+kind = "external-file"
+schema = "ghostlight.vault_snapshot.v1"
+writer = "process-bound-single-writer"
+recovery = "rebuildable"
+startup = "create-or-open-after-write-lease"
+
+[[state.slots]]
+id = "timelines"
+relative_path = "timelines"
+kind = "external-file"
+schema = "ghostlight.world_state.consumer.v6"
+writer = "process-bound-single-writer"
+recovery = "preserve"
+startup = "create-or-open-after-write-lease"
+
+[[provides]]
+capability = "ghostlight.world-service"
+schema = "ghostlight.world_state.consumer.v6"
+compatibility = "consumer-v6"
+
+# Heimdall is found through Odin at use, not declared as an Idunn dependency.
+[[dependencies]]
+kind = "shared-infrastructure"
+capability = "odin.verse-rendezvous"
+schema = "odin.verse-topology.v1"
+compatibility = "v1"
+startup = "before-promotion"
