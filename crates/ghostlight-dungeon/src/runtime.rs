@@ -129,7 +129,7 @@ fn lane_models_from(read: impl Fn(&str) -> Option<String>) -> (ControllerModels,
 }
 
 /// The one routed inference port every timeline and lane shares.
-fn open_shared() -> anyhow::Result<Shared> {
+pub(crate) fn open_shared() -> anyhow::Result<Shared> {
     let (models, play_model) = lane_models();
     let mut all: Vec<&str> = models.each().to_vec();
     all.push(&play_model);
@@ -599,37 +599,6 @@ fn require_no_runtime_custody_failure(
 mod tests {
     use super::*;
 
-    /// Counts every call and the usage the connector reports, around the real
-    /// port, for the live check.
-    struct CountingPort {
-        inner: Arc<dyn InferencePort>,
-        calls: std::sync::atomic::AtomicU64,
-        usage: std::sync::Mutex<(u64, u64)>,
-    }
-
-    #[async_trait::async_trait]
-    impl InferencePort for CountingPort {
-        fn prepare(
-            &self,
-            request: ghostlight::InferenceRequest,
-        ) -> Result<ghostlight::PreparedInference, ghostlight::InferenceFault> {
-            self.inner.prepare(request)
-        }
-
-        async fn infer(
-            &self,
-            request: ghostlight::PreparedInference,
-        ) -> Result<ghostlight::InferenceOutput, ghostlight::InferenceFault> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let output = self.inner.infer(request).await?;
-            let seen = serde_json::to_value(&output).unwrap_or_default();
-            let mut usage = self.usage.lock().unwrap();
-            usage.0 += seen["usage"]["prompt"].as_u64().unwrap_or(0);
-            usage.1 += seen["usage"]["completion"].as_u64().unwrap_or(0);
-            Ok(output)
-        }
-    }
-
     /// Live: Begin on an imported snapshot through the real connector.
     /// `GHOSTLIGHT_LIVE_STATE_ROOT` holds `snapshots/` from `import-vault`,
     /// `GHOSTLIGHT_LIVE_PROFILE` names the profile, and the connector address
@@ -648,11 +617,7 @@ mod tests {
         let profile = std::env::var("GHOSTLIGHT_LIVE_PROFILE").unwrap();
         prepare_admitted_state_layout(&root).unwrap();
         let shared = open_shared().unwrap();
-        let counting = Arc::new(CountingPort {
-            inner: shared.inference.clone(),
-            calls: Default::default(),
-            usage: Default::default(),
-        });
+        let counting = crate::test_support::CountingPort::new(shared.inference.clone());
         let shared = Shared { inference: counting.clone(), ..shared };
         let (fatal, _fatal_events) = mpsc::unbounded_channel();
         let timelines = Timelines::new(root.clone(), shared, fatal);
@@ -691,8 +656,8 @@ mod tests {
                 Some(SeedStatus::Seeding) => tokio::time::sleep(Duration::from_secs(2)).await,
             }
         };
-        let (calls, usage) = (counting.calls.load(std::sync::atomic::Ordering::SeqCst), *counting.usage.lock().unwrap());
-        println!("LIVE ready after {ready:?}; calls={calls} prompt_tokens={} completion_tokens={}", usage.0, usage.1);
+        let used = counting.totals();
+        println!("LIVE ready after {ready:?}; calls={} prompt_tokens={} completion_tokens={}", used.calls, used.prompt, used.completion);
         let host = timelines.host(&begun.timeline).await.unwrap();
         // A position is not public on the snapshot; the Debug text names it by
         // the same entity id a place carries.
@@ -726,13 +691,8 @@ mod tests {
         while host.sweeping.try_lock().is_err() && sweep_started.elapsed() < Duration::from_secs(1800) {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        let (calls, usage) = (counting.calls.load(std::sync::atomic::Ordering::SeqCst), *counting.usage.lock().unwrap());
-        println!(
-            "LIVE after run-ahead at {:?}: calls={calls} prompt_tokens={} completion_tokens={}",
-            started.elapsed(),
-            usage.0,
-            usage.1
-        );
+        let used = counting.totals();
+        println!("LIVE after run-ahead at {:?}: calls={} prompt_tokens={} completion_tokens={}", started.elapsed(), used.calls, used.prompt, used.completion);
         report("after run-ahead", &host.world.snapshot().await.unwrap());
     }
 
