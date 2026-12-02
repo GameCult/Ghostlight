@@ -14034,7 +14034,11 @@ mod tests {
                 );
                 assert_eq!(session.lens, lens);
                 assert_eq!(session.instructions, lens.instructions());
-                prompts.insert(agent_prompt.clone());
+                // The world structure prints this world's ids and their order,
+                // which differ between the eight worlds; the rest must not.
+                let before = agent_prompt.split("Standing structure").next().unwrap();
+                let after = agent_prompt.rsplit("Tools:").next().unwrap();
+                prompts.insert(format!("{before}{after}"));
                 texts.insert(session.instructions.clone());
             }
             let second = elaboration_runner(&mailbox, script.clone(), store.clone());
@@ -14241,6 +14245,16 @@ mod tests {
         }
     }
 
+    /// The prompt's `Answer:` line alone: the world structure the prompt also
+    /// prints names every road, so a script choosing by road reads this line.
+    fn answer_of(request: &PreparedInference) -> String {
+        prompt_of(request)
+            .lines()
+            .find(|line| line.starts_with("Answer:"))
+            .expect("the prompt carries its answer")
+            .to_owned()
+    }
+
     fn wire_of(request: &PreparedInference) -> String {
         serde_json::to_string(&request.invocation.request.input).unwrap()
     }
@@ -14283,7 +14297,7 @@ mod tests {
         roads: Vec<(&'static str, EntityId)>,
     ) -> impl Fn(usize, &PreparedInference) -> Result<InferenceOutput, InferenceFault> {
         move |call, request| {
-            let prompt = prompt_of(request);
+            let prompt = answer_of(request);
             let (label, road) = roads
                 .iter()
                 .find(|(label, _)| prompt.contains(label))
@@ -14420,6 +14434,219 @@ mod tests {
         assert_eq!(port.calls(), 1, "a bound of one started more than one session");
         runner.sweep(pool(2), 1).await.unwrap();
         assert_eq!(port.calls(), 2, "the second sweep answers the entry the first left");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// Fair claims: whichever entry a bound of one starts first is refused, and
+    /// so is its repair. The second sweep starts the entry nobody has tried, not
+    /// the refused one again, and commits it.
+    #[tokio::test]
+    async fn a_refused_entry_is_not_retried_ahead_of_an_untried_one() {
+        let (_directory, mailbox, task, _commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let good = shed_on_the_named_road(vec![
+            ("The Unwalked Road", roads[0]),
+            ("The Far Road", roads[1]),
+        ]);
+        let port = Arc::new(SweepPort::new(move |call, request| {
+            if call == 0 || wire_of(request).contains(REFUSAL_TURN) {
+                refused_round(call)
+            } else {
+                good(call, request)
+            }
+        }));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let first = runner.sweep(pool(2), 1).await.unwrap();
+        assert_eq!((first.started, first.rejected), (1, 1));
+        let second = runner.sweep(pool(2), 1).await.unwrap();
+        assert_eq!((second.started, second.committed), (1, 1), "{second:?}");
+        let snapshot = mailbox.snapshot().await.unwrap();
+        assert_eq!(snapshot.boundaries.len(), 1, "one entry answered, one still refused");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// A patch the resolver admits but that leaves its boundary standing is
+    /// refused with no site. The session is repaired like any refusal, and the
+    /// repair turn says what the answer needs; it does not fail the session.
+    #[tokio::test]
+    async fn a_patch_that_leaves_its_boundary_standing_is_repaired_with_what_it_needs() {
+        let (_directory, mailbox, task, commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let good = shed_on_the_named_road(vec![("The Unwalked Road", roads[0])]);
+        let port = Arc::new(SweepPort::new(move |call, request| {
+            if call == 0 {
+                // Admissible, and nowhere near the dead end.
+                shed_round(
+                    json!({"ref": "existing", "value": serde_json::to_value(commons).unwrap()}),
+                    "The Shed Elsewhere",
+                    "elsewhere",
+                )
+            } else {
+                good(call, request)
+            }
+        }));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let first = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!((first.rejected, first.failed.len()), (1, 0), "{first:?}");
+        let second = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!(second.committed, 1, "{second:?}");
+        let repair = wire_of(&port.seen.lock().unwrap()[1]);
+        assert!(repair.contains(REFUSAL_TURN) && repair.contains("dead end"), "{repair}");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// The one elaboration row a store holds, whatever its stage.
+    fn store_row(store: &Arc<RecordingWorkStore>) -> ElaborationCheckpoint {
+        let stored = store.work.lock().unwrap();
+        let ControllerWork::Elaboration(checkpoint) = stored.values().next().unwrap().clone() else {
+            panic!("not an elaboration row");
+        };
+        checkpoint
+    }
+
+    /// A missing-structure session's first prompt names the promise, who holds
+    /// it, who it is owed to, and what answers it.
+    #[tokio::test]
+    async fn a_missing_structure_prompt_names_the_promise_and_what_answers_it() {
+        let (_directory, mailbox, task, snapshot) =
+            unpositioned_debtor_world(WorldScaleIntentRef::default()).await;
+        let debtor = snapshot.subjects.iter().find_map(|subject| {
+            subject.commitments.iter().find(|held| held.counterparty.is_some()).map(|held| (subject, held))
+        });
+        let (holder, held) = debtor.expect("the fixture's debtor holds a promise");
+        let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        let prompt = prompt_of(&port.seen.lock().unwrap()[0]);
+        let promise = prompt.lines().find(|line| line.starts_with("Promise:")).expect("a Promise line");
+        assert!(promise.contains(&holder.label), "{promise}");
+        assert!(promise.contains(held.statement.as_str()), "{promise}");
+        assert!(promise.contains("grant_authority") && promise.contains("open_forum"), "{promise}");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// The same ending in the seed lane: the third refusal stores the session
+    /// as a valid row without a patch, and a further step runs no inference.
+    #[tokio::test]
+    async fn a_seed_session_the_world_keeps_refusing_is_abandoned() {
+        let forged = |receipt: &str| {
+            tool_round(
+                vec![
+                    (
+                        "declare_fact",
+                        json!({
+                            "handle": "dry",
+                            "label": "The Dry Season",
+                            "statement": "The sere runs dry nine months a year.",
+                            "standing": {"standing": "canonical", "evidence": "Public/Places/Nowhere.md"},
+                        }),
+                    ),
+                    ("submit", json!({})),
+                ],
+                receipt,
+            )
+        };
+        let fixture = seed_mailbox(6).await;
+        let store = fresh_store();
+        let script = seed_script(vec![forged("r0"), forged("r1"), forged("r2")]);
+        let runner = seed_runner(&fixture, script.clone(), store.clone(), Arc::new(NullEvidenceSource));
+        for _ in 0..crate::elaboration::MAX_REFUSALS {
+            assert_eq!(runner.step().await.unwrap(), SeedOutcome::Rejected);
+        }
+        assert_eq!(runner.step().await.unwrap(), SeedOutcome::NoPatch);
+        let seen = script.seen.lock().unwrap().len();
+        let stored = store.work.lock().unwrap();
+        let ControllerWork::Seed(row @ SeedCheckpoint::NoPatch { refusals, .. }) =
+            stored.values().next().unwrap()
+        else {
+            panic!("an abandoned seed session is not stored as NoPatch");
+        };
+        assert_eq!(refusals.len(), crate::elaboration::MAX_REFUSALS + 1);
+        assert!(row.integrity_is_valid());
+        let mut cut = row.clone();
+        if let SeedCheckpoint::NoPatch { refusals, .. } = &mut cut {
+            refusals.remove(0);
+        }
+        assert!(!cut.integrity_is_valid(), "a seed session cut short of its limit read as ended");
+        drop(stored);
+        assert_eq!(runner.step().await.unwrap(), SeedOutcome::NoPatch);
+        assert_eq!(script.seen.lock().unwrap().len(), seen, "an abandoned seed session ran inference again");
+        drop(runner);
+        drop(fixture.mailbox);
+        fixture.task.await.unwrap();
+    }
+
+    /// A session the world keeps refusing ends after `MAX_REFUSALS` repairs, is
+    /// stored without a patch, counted in the report, and takes no slot after.
+    #[tokio::test]
+    async fn a_session_the_world_keeps_refusing_is_abandoned_and_no_longer_claimed() {
+        let (_directory, mailbox, task, _commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let _ = roads;
+        let port = Arc::new(SweepPort::new(|call, _| {
+            shed_round(
+                json!({"ref": "draft", "value": "nowhere"}),
+                "The Shed on The Unwalked Road",
+                &format!("refused-{call}"),
+            )
+        }));
+        let store = fresh_store();
+        let runner = sweep_runner(&mailbox, port.clone(), store.clone());
+        for _ in 0..crate::elaboration::MAX_REFUSALS {
+            let report = runner.sweep(pool(1), 1).await.unwrap();
+            assert_eq!(report.rejected, 1, "{report:?}");
+        }
+        let last = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!(last.abandoned, 1, "{last:?}");
+        // The stored end is a valid row; the same row with its ending refusal
+        // moved or removed is not.
+        let ended = store_row(&store);
+        assert!(ended.integrity_is_valid());
+        let ElaborationCheckpoint::NoPatch { refusals, .. } = &ended else {
+            panic!("an abandoned session is not stored as NoPatch");
+        };
+        assert_eq!(refusals.len(), crate::elaboration::MAX_REFUSALS + 1);
+        let tamper = |edit: &dyn Fn(&mut Vec<crate::elaboration::Refusal>)| {
+            let mut row = ended.clone();
+            let ElaborationCheckpoint::NoPatch { refusals, .. } = &mut row else { unreachable!() };
+            edit(refusals);
+            row.integrity_is_valid()
+        };
+        assert!(!tamper(&|refusals| {
+            refusals.pop();
+        }));
+        assert!(!tamper(&|refusals| refusals.last_mut().unwrap().after_round = 1));
+        // At exactly the repair limit the session was still repairable.
+        assert!(!tamper(&|refusals| {
+            refusals.remove(0);
+        }));
+        let calls = port.calls();
+        let after = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!((after.claimed, after.started), (0, 0), "{after:?}");
+        assert_eq!(port.calls(), calls, "an abandoned session ran inference again");
         drop(runner);
         drop(mailbox);
         task.await.unwrap();
@@ -14788,7 +15015,7 @@ mod tests {
         .await;
         let far = shed_on_the_named_road(vec![("The Far Road", roads[1])]);
         let port = Arc::new(SweepPort::new(move |call, request| {
-            if prompt_of(request).contains("The Unwalked Road") {
+            if answer_of(request).contains("The Unwalked Road") {
                 Err(InferenceFault::retryable("the fixture connector is at capacity"))
             } else {
                 far(call, request)
@@ -14907,7 +15134,7 @@ mod tests {
         ) -> Result<InferenceOutput, InferenceFault> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             self.both.wait().await;
-            if prompt_of(&request).contains("The Unwalked Road") {
+            if answer_of(&request).contains("The Unwalked Road") {
                 self.faulted.add_permits(1);
                 return Err(InferenceFault::integrity_violation(
                     "the fixture port disputes this receipt",
@@ -15009,7 +15236,7 @@ mod tests {
             request: PreparedInference,
         ) -> Result<InferenceOutput, InferenceFault> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if prompt_of(&request).contains("The Unwalked Road") {
+            if answer_of(&request).contains("The Unwalked Road") {
                 if self.first_unwalked.swap(false, Ordering::SeqCst) {
                     self.both.wait().await;
                     self.panicking.add_permits(1);
@@ -15424,11 +15651,20 @@ mod tests {
                 .unwrap();
             results.push(runner.sweep(pool(1), usize::MAX).await);
             assert_eq!(port.calls(), tick + 1, "tick {tick}: one inference per sweep");
-            assert_eq!(
-                store.journal.lock().unwrap().work.len(),
-                1,
-                "tick {tick}: the store gained a row"
+            // Past `MAX_REFUSALS` the session ends and its deficit id, which
+            // moves with the ancestry, starts a new one; rows may grow then,
+            // but only one session is ever in flight.
+            assert!(
+                store.elaboration_in_flight().await.unwrap().len() <= 1,
+                "tick {tick}: an orphan session is in flight"
             );
+            if tick < crate::elaboration::MAX_REFUSALS {
+                assert_eq!(
+                    store.journal.lock().unwrap().work.len(),
+                    1,
+                    "tick {tick}: the store gained a row"
+                );
+            }
         }
         // The sixth round is the last the budget allows; how that round ends
         // is not this test's subject.
@@ -15466,7 +15702,7 @@ mod tests {
                 .find(|jurisdiction| *jurisdiction != claimed)
                 .unwrap();
             let port = Arc::new(SweepPort::new(|call, request| {
-                if prompt_of(request).contains("The Unwalked Road") && call == 0 {
+                if answer_of(request).contains("The Unwalked Road") && call == 0 {
                     refused_round(call)
                 } else {
                     idle_round(call)

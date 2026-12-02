@@ -1444,6 +1444,15 @@ pub(crate) fn check_patch_caps(patch: &WorldPatch) -> Result<(), PatchDecodeErro
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "mismatch", rename_all = "snake_case")]
 pub enum Mismatch {
+    /// The patch resolved cleanly and was admitted, and the boundary or deficit
+    /// it answered still stands, so the world refused it with
+    /// `KernelError::AnswerNotSatisfied`. That refusal names no site, so the
+    /// elaboration runner states what the answer needs here, and the repair
+    /// round has something to author against.
+    AnswerNotSatisfied {
+        answered: String,
+        needs: String,
+    },
     EmptyHandle {
         position: usize,
     },
@@ -1578,6 +1587,9 @@ pub enum Mismatch {
     /// tool catalog would have two tools with one name.
     DuplicateAffordanceKind {
         handle: DraftHandle,
+        /// The kind name already taken, by the kernel's own speak entry or by
+        /// a standing or earlier declared entry: grant that entry instead.
+        kind: AffordanceKindName,
     },
     DuplicateRole {
         handle: DraftHandle,
@@ -3327,6 +3339,7 @@ pub(super) fn resolve_patch(
             if !kind_names.insert(affordance.kind.clone()) {
                 mismatches.push(Mismatch::DuplicateAffordanceKind {
                     handle: affordance.handle.clone(),
+                    kind: affordance.kind.clone(),
                 });
             }
         }
@@ -8386,7 +8399,8 @@ mod tests {
         assert_eq!(
             rejected,
             vec![Mismatch::DuplicateAffordanceKind {
-                handle: DraftHandle::new("second")
+                handle: DraftHandle::new("second"),
+                kind: AffordanceKindName("haul".into()),
             }]
         );
 

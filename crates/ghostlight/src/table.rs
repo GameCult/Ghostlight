@@ -1108,7 +1108,7 @@ pub fn id_text_matches(id: impl std::fmt::Debug, text: &str) -> bool {
 /// The world the seed session is authoring into, rendered from snapshot
 /// fields that already exist. Moved from the elaboration lane, byte-for-byte:
 /// the seed prompt calls it here now, and its text does not change with the
-/// move. Seed-only; `table_view` below is the play agent's own, richer
+/// move. Read by the seed and the Active elaboration prompts; `table_view` below is the play agent's own, richer
 /// renderer over the same snapshot and does not build on this one, so a
 /// change to one never reaches the other's bytes.
 pub(super) fn render_world_structure(snapshot: &WorldSnapshot) -> String {
