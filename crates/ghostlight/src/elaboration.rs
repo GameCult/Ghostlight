@@ -280,6 +280,32 @@ pub(super) fn valid_elaboration_progression(
                 ..
             },
         ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
+        // The refusal that ends the session: the same reopening, stored as the
+        // end instead of another repair.
+        (
+            ElaborationCheckpoint::ReadyToSubmit {
+                completed: existing,
+                refusals: existing_refusals,
+                ..
+            },
+            ElaborationCheckpoint::NoPatch {
+                completed: next,
+                refusals: next_refusals,
+                ..
+            },
+        ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
+        (
+            SeedCheckpoint::ReadyToSubmit {
+                completed: existing,
+                refusals: existing_refusals,
+                ..
+            },
+            SeedCheckpoint::NoPatch {
+                completed: next,
+                refusals: next_refusals,
+                ..
+            },
+        ) => refusal_reopens(existing, existing_refusals, next, next_refusals),
         _ => false,
     }
 }
