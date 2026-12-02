@@ -54,3 +54,48 @@ pub(crate) async fn evidence_of(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        begin::tests::{NoVaults, one_vault},
+        catalog::{Timeline, WorldRecord, timeline_id},
+    };
+    use chrono::Utc;
+    use uuid::Uuid;
+
+    async fn catalog_with(snapshot_id: Option<&str>) -> (tempfile::TempDir, Mutex<Catalog>, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::open(directory.path().join("catalog.cc")).unwrap();
+        let timeline = timeline_id(Uuid::new_v4());
+        catalog
+            .mint_timeline(
+                Some(WorldRecord {
+                    world_id: "w1".into(),
+                    title: "Ashfall".into(),
+                    owner: "alice".into(),
+                    snapshot_id: snapshot_id.map(str::to_owned),
+                    created_at: Utc::now(),
+                }),
+                Timeline { id: timeline.clone(), world_id: "w1".into(), parent: None },
+            )
+            .unwrap();
+        (directory, Mutex::new(catalog), timeline)
+    }
+
+    /// A timeline's elaborator reads what its world was bound to: nothing
+    /// for an unseeded world, the snapshot for a seeded one, and no evidence
+    /// (so no sweep) for a snapshot that cannot be reopened or a timeline the
+    /// catalog does not know.
+    #[tokio::test]
+    async fn the_evidence_of_a_timeline_is_its_bound_snapshots() {
+        let vaults = one_vault();
+        let (_a, unseeded, timeline) = catalog_with(None).await;
+        assert!(evidence_of(&unseeded, &NoVaults, &timeline).await.is_some(), "an unseeded world reads none, and still sweeps");
+        let (_b, seeded, timeline) = catalog_with(Some("feedface")).await;
+        assert!(evidence_of(&seeded, vaults.as_ref(), &timeline).await.is_some());
+        assert!(evidence_of(&seeded, &NoVaults, &timeline).await.is_none(), "an unreadable snapshot is never swept blind");
+        assert!(evidence_of(&seeded, vaults.as_ref(), "timeline:00000000-0000-4000-8000-000000000000").await.is_none());
+    }
+}

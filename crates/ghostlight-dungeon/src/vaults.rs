@@ -140,6 +140,18 @@ mod tests {
         (state, vaults, id)
     }
 
+    /// The id gate keeps a stored id from naming another path: a short hex
+    /// string and a long non-hex one are both refused before any path is built.
+    #[test]
+    fn a_stored_snapshot_id_that_is_not_an_id_is_refused_before_a_path_is_built() {
+        let (_state, vaults, id) = imported_avatar();
+        for bad in ["abc".to_owned(), format!("../{}", &id[3..]), id.to_uppercase()] {
+            let error = vaults.evidence(&bad).err().expect("refused").to_string();
+            assert!(error.contains("not an id"), "{bad}: {error}");
+        }
+        assert!(vaults.evidence(&id).is_ok());
+    }
+
     #[test]
     fn it_lists_the_imported_profiles_and_opens_the_recorded_snapshot() {
         let (_state, vaults, id) = imported_avatar();

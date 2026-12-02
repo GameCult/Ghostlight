@@ -5,7 +5,7 @@ use crate::{
     api,
     app_session::AppSessionOwner,
     auth_guard::AuthGuard,
-    begin::{Scale, Seeding, Vaults},
+    begin::{Scale, Vaults},
     catalog::Catalog,
     heimdall::{HeimdallClient, HeimdallPort},
     idunn_health::{
@@ -70,7 +70,7 @@ pub(crate) struct AppState {
     pub(crate) catalog: Arc<Mutex<Catalog>>,
     pub(crate) timelines: Arc<Timelines>,
     pub(crate) vaults: Arc<dyn Vaults>,
-    pub(crate) seeding: Arc<Seeding>,
+    pub(crate) scale: Arc<Scale>,
     pub(crate) sessions: Arc<Mutex<AppSessionOwner>>,
     pub(crate) heimdall: Arc<dyn HeimdallPort>,
     pub(crate) auth: Arc<AuthGuard>,
@@ -211,7 +211,12 @@ pub(crate) async fn run(state_root_binding: Option<PathBuf>) -> anyhow::Result<(
     }
     prepare_admitted_state_layout(&runtime_root)?;
     require_current_write_lease(write_lease_guard.as_ref())?;
-    let catalog = Catalog::open(runtime_root.join("catalog.cc"))?;
+    let mut catalog = Catalog::open(runtime_root.join("catalog.cc"))?;
+    // A seed runs only in the process that claimed it; any still Seeding was cut off.
+    let interrupted = catalog.fail_interrupted_seeds()?;
+    if interrupted > 0 {
+        tracing::warn!(interrupted, "seeds interrupted by the last shutdown were marked failed");
+    }
     let shared = open_shared()?;
     require_no_runtime_custody_failure(&mut fatal_events)?;
     let wrapping_key = std::env::var_os("GHOSTLIGHT_SESSION_WRAPPING_KEY_FILE")
@@ -232,7 +237,7 @@ pub(crate) async fn run(state_root_binding: Option<PathBuf>) -> anyhow::Result<(
         catalog: Arc::new(Mutex::new(catalog)),
         timelines: Arc::new(Timelines::new(runtime_root.clone(), shared, fatal.clone())),
         vaults: Arc::new(crate::vaults::SnapshotVaults::new(&runtime_root)),
-        seeding: Arc::new(Seeding::new(Scale::from_env())),
+        scale: Arc::new(Scale::from_env()),
         sessions: Arc::new(Mutex::new(sessions)),
         heimdall,
         auth: Arc::default(),
@@ -634,7 +639,7 @@ mod tests {
     #[ignore = "live: spends connector credit; run on Yggdrasil under a unit that loads the connector key"]
     async fn live_seeded_begin_reaches_ready_with_a_place_and_people() {
         use crate::{
-            begin::{BeginRequest, Scale, SeedStatus, Seeding, begin, tests::principal},
+            begin::{BeginRequest, Scale, begin, tests::principal}, catalog::SeedStatus,
             catalog::Catalog,
             state_layout::prepare_admitted_state_layout,
             timelines::{Shared, Timelines},
@@ -651,16 +656,16 @@ mod tests {
         let shared = Shared { inference: counting.clone(), ..shared };
         let (fatal, _fatal_events) = mpsc::unbounded_channel();
         let timelines = Timelines::new(root.clone(), shared, fatal);
-        let catalog = Mutex::new(Catalog::open(root.join("catalog.cc")).unwrap());
+        let catalog = Arc::new(Mutex::new(Catalog::open(root.join("catalog.cc")).unwrap()));
         let vaults = crate::vaults::SnapshotVaults::new(&root);
-        let seeding = Arc::new(Seeding::new(Scale::from_env()));
+        let scale = Arc::new(Scale::from_env());
 
         let started = Instant::now();
         let begun = begin(
             &catalog,
             &timelines,
             &vaults,
-            &seeding,
+            &scale,
             &principal("live"),
             BeginRequest {
                 key: uuid::Uuid::new_v4().to_string(),
@@ -674,7 +679,8 @@ mod tests {
         .unwrap();
         println!("LIVE begin returned after {:?}: {}", started.elapsed(), begun.reached);
         let ready = loop {
-            match seeding.status(&begun.timeline) {
+            let status = catalog.lock().await.seed_status(&begun.timeline).cloned();
+            match status {
                 None => break started.elapsed(),
                 Some(SeedStatus::Failed(reason)) => panic!("the seed failed: {reason}"),
                 Some(SeedStatus::Seeding) if started.elapsed() > Duration::from_secs(1800) => {
@@ -686,10 +692,16 @@ mod tests {
         let (calls, usage) = (counting.calls.load(std::sync::atomic::Ordering::SeqCst), *counting.usage.lock().unwrap());
         println!("LIVE ready after {ready:?}; calls={calls} prompt_tokens={} completion_tokens={}", usage.0, usage.1);
         let host = timelines.host(&begun.timeline).await.unwrap();
+        // A position is not public on the snapshot; the Debug text names it by
+        // the same entity id a place carries.
+        let standing = |world: &ghostlight::WorldSnapshot, place: &ghostlight::PlaceSnapshot| -> Vec<String> {
+            let at = format!("position: Some({:?})", place.id);
+            world.subjects.iter().filter(|subject| format!("{subject:?}").contains(&at)).map(|subject| subject.label.clone()).collect()
+        };
         let report = |label: &str, world: &ghostlight::WorldSnapshot| {
             println!("LIVE {label}: phase={:?}", world.phase);
             for place in &world.places {
-                println!("LIVE   place {}", place.label);
+                println!("LIVE   place {} <- {:?}", place.label, standing(world, place));
             }
             for subject in &world.subjects {
                 println!("LIVE   subject {:?} {} qualified={}", subject.kind, subject.label, subject.qualified);
@@ -701,7 +713,8 @@ mod tests {
         let world = host.world.snapshot().await.unwrap();
         report("after seed", &world);
         assert_eq!(world.phase, ghostlight::WorldPhase::Active);
-        assert!(world.places.len() >= 2, "the root and at least one place under it");
+        let authored = world.places.iter().filter(|place| place.label != "The Commons" && place.label != "Ghostlight Live").count();
+        assert!(authored >= 2, "the seed authored places beyond the root and The Commons, got {authored}");
         let person = world.scale_deficit.iter().find(|row| row.kind == ghostlight::SubjectKind::Person).unwrap();
         assert!(person.qualified >= 2, "at least two qualifying people");
 
