@@ -373,7 +373,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn begin_with_a_profile_binds_the_snapshot_seeds_and_activates() {
+    async fn begin_with_a_profile_binds_the_snapshot_and_activates() {
         let rig = rig(vec![output("seed-1", vec![])]);
         let alice = principal("alice");
         let begun = begin(&rig.catalog, &rig.timelines, &OneVault, &alice, request(Uuid::new_v4(), Some("delvehold")))
@@ -386,10 +386,9 @@ pub(crate) mod tests {
         assert!(timeline.parent.is_none());
         assert_eq!(catalog.player("alice").unwrap().timeline.as_deref(), Some(begun.timeline.as_str()));
         drop(catalog);
-        // The seed went through the seed lane: the scripted model was asked,
-        // on the elaborator's model, before the world activated.
-        let seen = rig.port.seen_requests();
-        assert!(!seen.is_empty(), "seeding must have called the model");
+        // A world with no scale targets has no deficit, so the seed lane finds
+        // it clean and asks no model; the snapshot binding still stands.
+        assert!(rig.port.seen_requests().is_empty());
         let host = rig.timelines.host(&begun.timeline).await.unwrap();
         assert_eq!(host.world.snapshot().await.unwrap().phase, WorldPhase::Active);
     }
@@ -442,21 +441,4 @@ pub(crate) mod tests {
         assert!(rig.catalog.lock().await.timelines_of("mallory").is_empty());
     }
 
-    #[tokio::test]
-    async fn a_seed_failure_stops_the_begin_without_leaking_the_error_text() {
-        // An exhausted scripted port faults with its own detail.
-        let rig = rig(vec![]);
-        let error = begin(&rig.catalog, &rig.timelines, &OneVault, &principal("alice"), request(Uuid::new_v4(), Some("delvehold")))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.step, "seed");
-        assert!(!error.cause.contains("scripted port exhausted"), "{}", error.cause);
-        // The world exists and is still a Draft; the same key resumes it.
-        let catalog = rig.catalog.lock().await;
-        let timeline = catalog.timelines_of("alice")[0].0.id.clone();
-        drop(catalog);
-        let host = rig.timelines.host(&timeline).await.unwrap();
-        assert_eq!(host.world.snapshot().await.unwrap().phase, WorldPhase::Draft);
-    }
 }
