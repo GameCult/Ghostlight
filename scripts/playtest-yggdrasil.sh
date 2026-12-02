@@ -54,9 +54,10 @@ bin=$bin_dir/ghostlight-dungeon-$rev
 if [ ! -x "$bin" ]; then
   sudo docker run --rm --cpus=4 --memory=6g \
     -v "$PWD:/src" -v eureka-cargo-home:/cargo-home -e CARGO_HOME=/cargo-home \
+    -v /etc/machine-id:/etc/machine-id:ro -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
     -e GHOSTLIGHT_BUILD_COMMIT="$rev" -v "$bin_dir:/out" -w /src "$IMAGE" bash -c '
       set -euo pipefail
-      exe=$(cargo test --locked -p ghostlight-dungeon --no-run --message-format=json 2>/dev/null \
+      exe=$(cargo test --locked -p ghostlight-dungeon --no-run --message-format=json 2>/out/build.log \
         | grep "\"test\":true" | grep "\"executable\":\"[^\"]*/ghostlight_dungeon-" \
         | sed "s/.*\"executable\":\"\([^\"]*\)\".*/\1/" | tail -1)
       test -n "$exe"
