@@ -1107,7 +1107,7 @@ mod tests {
             names
         };
         let names = listing();
-        assert_eq!(names.len(), 1, "an import leaves exactly one file");
+        assert_eq!(names.len(), 1, "an import leaves exactly one file: {names:?}");
 
         let again = snapshot(vault.path());
         assert_eq!(
