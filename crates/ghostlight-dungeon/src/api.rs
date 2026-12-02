@@ -7,7 +7,8 @@
 use crate::{
     auth_guard::{BEGIN_COOKIE, BEGIN_TTL_SECONDS},
     heimdall::AuthBeginReceipt,
-    begin::{BeginRequest, begin},
+    begin::{BeginRequest, SeedStatus, begin},
+    run_ahead::{evidence_of, run_ahead},
     play::{Admission, OpenQuestion, PlayError, PlayRequest, PlayTurnState, PlayTurnView},
     runtime::AppState,
 };
@@ -178,8 +179,15 @@ async fn timelines(headers: HeaderMap, State(state): State<AppState>) -> Respons
         .timelines_of(account)
         .into_iter()
         .map(|(timeline, world)| {
+            let (status, reason) = match state.seeding.status(&timeline.id) {
+                None => ("ready", None),
+                Some(SeedStatus::Seeding) => ("seeding", None),
+                Some(SeedStatus::Failed(reason)) => ("failed", Some(reason)),
+            };
             json!({
                 "timeline": timeline.id,
+                "status": status,
+                "reason": reason,
                 "worldId": world.world_id,
                 "title": world.title,
                 "parent": timeline.parent,
@@ -223,6 +231,7 @@ async fn begin_world(
         &state.catalog,
         &state.timelines,
         state.vaults.as_ref(),
+        &state.seeding,
         &principal,
         BeginRequest {
             key: body.key,
@@ -284,6 +293,7 @@ async fn play(
             tracing::warn!(%error, "the player's pointer could not move");
         }
     }
+    let timeline = body.timeline.clone();
     let host = match state.timelines.host(&body.timeline).await {
         Ok(host) => host,
         Err(error) => {
@@ -343,12 +353,26 @@ async fn play(
     };
     let _ = host.changes.send(());
     let spawned = host.clone();
+    let state = state.clone();
     tokio::spawn(async move {
-        if let Err(error) = spawned.play.execute(admitted, &principal).await {
+        let ran = spawned.play.execute(admitted, &principal).await;
+        if let Err(error) = &ran {
             let turn_id = spawned.play.current_turn_view().await.map(|view| view.turn_id);
             tracing::warn!(%error, ?turn_id, "a play turn ended in error");
         }
         let _ = spawned.changes.send(());
+        // The turn is closed: answer some of the world's deficit ahead of play.
+        let closed = ran.is_ok()
+            && spawned
+                .play
+                .current_turn_view()
+                .await
+                .is_some_and(|view| view.state == PlayTurnState::Closed);
+        if closed
+            && let Some(evidence) = evidence_of(&state.catalog, state.vaults.as_ref(), &timeline).await
+        {
+            run_ahead(&spawned, evidence, &state.seeding.scale).await;
+        }
     });
     reply(StatusCode::ACCEPTED, json!({"outcome": "accepted"}))
 }
@@ -669,7 +693,7 @@ mod tests {
     use super::*;
     use crate::{
         app_session::AppSessionOwner,
-        begin::tests::{Rig, one_vault, principal, rig},
+        begin::tests::{Rig, author, deferred_rig, eventually, one_vault, principal, rig},
         heimdall::{
             AccountSummary, AuthBeginReceipt, AuthCompletionReceipt, AuthNavigation, AuthProvider,
             HeimdallPort, SessionRefresher, VerifiedSessionAdmission, VerifiedSessionRefresh,
@@ -802,7 +826,10 @@ mod tests {
     /// An app over a scripted model with one signed-in session per entry of
     /// `accounts` (the same account twice is the same player on two devices).
     async fn app(script: Vec<ghostlight::InferenceOutput>, accounts: &[&str]) -> App {
-        let rig = rig(script);
+        app_over(rig(script), accounts).await
+    }
+
+    async fn app_over(rig: Rig, accounts: &[&str]) -> App {
         let key = rig.directory.path().join("session.key");
         std::fs::write(&key, [17_u8; 32]).unwrap();
         let mut sessions =
@@ -830,6 +857,7 @@ mod tests {
             catalog: rig.catalog.clone(),
             timelines: rig.timelines.clone(),
             vaults: one_vault(),
+            seeding: rig.seeding.clone(),
             sessions: Arc::new(Mutex::new(sessions)),
             heimdall: heimdall.clone(),
             auth: Arc::default(),
@@ -950,6 +978,50 @@ mod tests {
         };
         let (status, _, _) = call(&app, Method::GET, "/api/timelines", Some(&cookie), None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Spec test: POST /api/begin on a vault returns the timeline before the
+    /// seed has finished; the timeline list reads Seeding, then Ready; and a
+    /// failed seed reads Failed with a reason that names no endpoint.
+    #[tokio::test]
+    async fn a_vault_begin_returns_at_once_and_the_timeline_reads_seeding_then_ready_or_failed() {
+        let app = app_over(deferred_rig(), &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let begin = |key: Uuid| json!({"key": key, "title": "Ashfall", "name": "Deru", "vault": "delvehold"});
+        let status_of = async |timeline: &str| {
+            let (status, _, body) = call(&app, Method::GET, "/api/timelines", Some(&cookie), None).await;
+            assert_eq!(status, StatusCode::OK);
+            body["timelines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["timeline"] == timeline)
+                .map(|row| (row["status"].as_str().unwrap().to_owned(), row["reason"].clone()))
+        };
+
+        let (code, _, body) = call(&app, Method::POST, "/api/begin", Some(&cookie), Some(begin(Uuid::new_v4()))).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["reached"], "seeding");
+        let timeline = body["timeline"].as_str().unwrap().to_owned();
+        assert_eq!(status_of(&timeline).await.unwrap().0, "seeding");
+
+        let host = app.state.timelines.host(&timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        app.rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
+        app.rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
+        eventually(async || (status_of(&timeline).await.unwrap().0 == "ready").then_some(())).await;
+
+        let (code, _, body) = call(&app, Method::POST, "/api/begin", Some(&cookie), Some(begin(Uuid::new_v4()))).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let failing = body["timeline"].as_str().unwrap().to_owned();
+        app.rig.port.push(Err("http://10.0.0.7:9/secret endpoint down"));
+        let (state, reason) = eventually(async || {
+            status_of(&failing).await.filter(|(state, _)| state == "failed")
+        })
+        .await;
+        assert_eq!(state, "failed");
+        let reason = reason.as_str().unwrap();
+        assert!(reason.contains("seed") && !reason.contains("10.0.0.7"), "{reason}");
     }
 
     #[tokio::test]

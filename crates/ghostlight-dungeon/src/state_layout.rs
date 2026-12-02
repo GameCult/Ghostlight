@@ -71,6 +71,10 @@ pub(crate) fn prepare_admitted_state_layout(runtime_root: &Path) -> anyhow::Resu
     let service_root = runtime_root.join("service");
     ensure_direct_directory(&service_root, "service state directory")?;
     ensure_direct_directory(&runtime_root.join("timelines"), "timelines directory")?;
+    ensure_direct_directory(
+        &runtime_root.join(crate::vaults::SNAPSHOT_DIRECTORY),
+        "vault snapshot directory",
+    )?;
     for path in [
         runtime_root.join("catalog.cc"),
         service_root.join("app-sessions-v2.cc"),

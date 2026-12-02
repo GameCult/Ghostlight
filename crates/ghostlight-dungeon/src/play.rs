@@ -3329,6 +3329,11 @@ pub(crate) mod tests {
     pub(crate) struct ScriptedPort {
         queue: StdMutex<VecDeque<Result<InferenceOutput, &'static str>>>,
         seen: StdMutex<Vec<InferenceRequest>>,
+        /// A deferred port waits for its next scripted answer instead of
+        /// refusing: a test writes the answer once it has read the world the
+        /// request is about.
+        deferred: bool,
+        pushed: tokio::sync::Notify,
     }
 
     impl ScriptedPort {
@@ -3336,7 +3341,24 @@ pub(crate) mod tests {
             Arc::new(Self {
                 queue: StdMutex::new(outputs.into_iter().map(Ok).collect()),
                 seen: StdMutex::new(Vec::new()),
+                deferred: false,
+                pushed: tokio::sync::Notify::new(),
             })
+        }
+
+        pub(crate) fn deferred() -> Arc<Self> {
+            Arc::new(Self {
+                queue: StdMutex::new(VecDeque::new()),
+                seen: StdMutex::new(Vec::new()),
+                deferred: true,
+                pushed: tokio::sync::Notify::new(),
+            })
+        }
+
+        pub(crate) fn push(&self, answer: Result<InferenceOutput, &'static str>) {
+            self.queue.lock().unwrap().push_back(answer);
+            self.pushed.notify_waiters();
+            self.pushed.notify_one();
         }
 
         pub(crate) fn seen_requests(&self) -> Vec<InferenceRequest> {
@@ -3352,10 +3374,17 @@ pub(crate) mod tests {
         }
 
         async fn infer(&self, _request: PreparedInference) -> Result<InferenceOutput, InferenceFault> {
-            match self.queue.lock().unwrap().pop_front() {
-                Some(Ok(output)) => Ok(output),
-                Some(Err(detail)) => Err(InferenceFault::recovery_required(detail)),
-                None => Err(InferenceFault::recovery_required("scripted port exhausted")),
+            loop {
+                let waiting = self.pushed.notified();
+                match self.queue.lock().unwrap().pop_front() {
+                    Some(Ok(output)) => return Ok(output),
+                    Some(Err(detail)) => return Err(InferenceFault::recovery_required(detail)),
+                    None if !self.deferred => {
+                        return Err(InferenceFault::recovery_required("scripted port exhausted"));
+                    }
+                    None => {}
+                }
+                waiting.await;
             }
         }
     }

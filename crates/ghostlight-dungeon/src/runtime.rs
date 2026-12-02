@@ -5,7 +5,7 @@ use crate::{
     api,
     app_session::AppSessionOwner,
     auth_guard::AuthGuard,
-    begin::{NoVaults, Vaults},
+    begin::{Scale, Seeding, Vaults},
     catalog::Catalog,
     heimdall::{HeimdallClient, HeimdallPort},
     idunn_health::{
@@ -60,6 +60,7 @@ pub(crate) struct AppState {
     pub(crate) catalog: Arc<Mutex<Catalog>>,
     pub(crate) timelines: Arc<Timelines>,
     pub(crate) vaults: Arc<dyn Vaults>,
+    pub(crate) seeding: Arc<Seeding>,
     pub(crate) sessions: Arc<Mutex<AppSessionOwner>>,
     pub(crate) heimdall: Arc<dyn HeimdallPort>,
     pub(crate) auth: Arc<AuthGuard>,
@@ -214,7 +215,8 @@ pub(crate) async fn run(state_root_binding: Option<PathBuf>) -> anyhow::Result<(
     let mut state = AppState {
         catalog: Arc::new(Mutex::new(catalog)),
         timelines: Arc::new(Timelines::new(runtime_root.clone(), shared, fatal.clone())),
-        vaults: Arc::new(NoVaults),
+        vaults: Arc::new(crate::vaults::SnapshotVaults::new(&runtime_root)),
+        seeding: Arc::new(Seeding::new(Scale::from_env())),
         sessions: Arc::new(Mutex::new(sessions)),
         heimdall,
         auth: Arc::default(),

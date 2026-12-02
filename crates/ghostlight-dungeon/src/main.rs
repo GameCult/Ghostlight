@@ -7,10 +7,12 @@ mod heimdall;
 mod idunn_health;
 mod invite;
 mod play;
+mod run_ahead;
 mod runtime;
 mod session_refresh;
 mod state_layout;
 mod timelines;
+mod vaults;
 
 use anyhow::bail;
 use std::path::PathBuf;
@@ -24,9 +26,13 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", invite::request(&PathBuf::from(path), hours)?);
             return Ok(());
         }
+        [command, flag, path, profile] if command == "import-vault" && flag == "--state-root" => {
+            println!("{}", vaults::import(&PathBuf::from(path), &profile.to_string_lossy())?);
+            return Ok(());
+        }
         [flag, path] if flag == "--state-root" => Some(PathBuf::from(path)),
         [] => None,
-        _ => bail!("usage: ghostlight-dungeon [--state-root PATH] | ghostlight-dungeon invite --state-root PATH HOURS"),
+        _ => bail!("usage: ghostlight-dungeon [--state-root PATH] | ghostlight-dungeon invite --state-root PATH HOURS | ghostlight-dungeon import-vault --state-root PATH PROFILE"),
     };
     runtime::run(state_root).await
 }

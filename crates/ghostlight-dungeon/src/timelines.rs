@@ -34,6 +34,8 @@ pub(crate) struct TimelineHost {
     pub(crate) play: Arc<PlayTable>,
     /// Pulsed whenever this timeline's turn changes; the stream wakes on it.
     pub(crate) changes: broadcast::Sender<()>,
+    /// Held while a run-ahead sweep runs: one at a time per timeline.
+    pub(crate) sweeping: Mutex<()>,
 }
 
 pub(crate) struct Timelines {
@@ -100,6 +102,7 @@ impl Timelines {
             controllers,
             play: Arc::new(play),
             changes,
+            sweeping: Mutex::new(()),
         });
         hosts.insert(id.to_owned(), host.clone());
         Ok(host)

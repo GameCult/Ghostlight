@@ -2,57 +2,154 @@
 //!
 //! The player gives a title, a name, an optional brief and an optional vault
 //! profile. Begin creates the world through the kernel, records the world and
-//! its root timeline in the catalog, seeds from the vault snapshot when a
-//! profile was chosen, then approves and activates. With no profile the world
-//! activates unseeded. Every kernel command is a separate command with a
-//! derived id, so replaying the same key resumes where the last attempt
-//! stopped and never repeats what the kernel already committed.
+//! its root timeline in the catalog, then approves and activates. With no
+//! profile the world activates unseeded and empty. With one it states a scale
+//! intent (one `start` jurisdiction and per-kind targets) so the kernel derives
+//! a deficit, and the seed lane answers a first piece of it in the background
+//! before the world activates: Begin returns the timeline at once and the
+//! timeline's status reads Seeding, Ready or Failed. Every kernel command is a
+//! separate command with a derived id, so replaying the same key resumes where
+//! the last attempt stopped and never repeats what the kernel already
+//! committed.
 
 use crate::{
     catalog::{Catalog, Timeline, WorldRecord, timeline_id},
+    run_ahead::run_ahead,
     timelines::{TimelineHost, Timelines},
 };
 use chrono::Utc;
 use ghostlight::{
-    CommandBody, CommandId, ControllerError, CreateWorldIntent, EvidenceSource, Lens, LensWeights,
-    MailboxError, PrincipalCommandIntent, SeedPort, VerifiedPrincipalEvidence, WorldPhase,
-    WorldSnapshot,
+    CommandBody, CommandId, ControllerError, CreateJurisdictionIntent, CreateWorldIntent,
+    EvidenceSource, Lens, LensWeights, MailboxError, PrincipalCommandIntent, SeedPort, SubjectKind,
+    VerifiedPrincipalEvidence, WorldPhase, WorldSnapshot,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-/// Seeding sessions Begin may spend before approving. Each session is one
-/// model round trip, so this is the credit bound of a Begin.
-const BEGIN_SEED_SESSIONS: usize = 8;
+/// The handle of the one jurisdiction root a vault-seeded world declares. Every
+/// derived boundary the world later grows sits under it.
+const START_HANDLE: &str = "start";
 
-/// A vault snapshot ready to seed from: its content id and the evidence
-/// source that reads only that snapshot.
+/// What a vault-seeded Begin asks of the world, and how much it spends before
+/// returning. Two seed sessions author the first place cluster and its first
+/// people so Begin is back in about a minute; the rest of the deficit, and
+/// every boundary derived from it, is answered by Active elaboration after
+/// play starts. An unseeded Begin states no targets at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Scale {
+    /// World-wide target of goal-bearing subjects per kind.
+    pub(crate) targets: BTreeMap<SubjectKind, u32>,
+    /// Seed sessions Begin may spend before approving: the credit bound of a
+    /// Begin, one model round trip each.
+    pub(crate) seed_sessions: usize,
+    /// Elaboration sessions one run-ahead trigger may start.
+    pub(crate) sweep_sessions: usize,
+    /// Permits one run-ahead sweep may hold at once.
+    pub(crate) sweep_permits: usize,
+}
+
+const DEFAULT_PERSON_TARGET: u32 = 8;
+const DEFAULT_INSTITUTION_TARGET: u32 = 2;
+const DEFAULT_POPULATION_TARGET: u32 = 1;
+const DEFAULT_SEED_SESSIONS: usize = 2;
+const DEFAULT_SWEEP_SESSIONS: usize = 4;
+const DEFAULT_SWEEP_PERMITS: usize = 2;
+
+impl Scale {
+    pub(crate) fn from_env() -> Self {
+        Self::from_reader(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_reader(read: impl Fn(&str) -> Option<String>) -> Self {
+        fn number<T: std::str::FromStr>(read: &impl Fn(&str) -> Option<String>, name: &str, default: T) -> T {
+            read(name).and_then(|value| value.trim().parse().ok()).unwrap_or(default)
+        }
+        Self {
+            targets: BTreeMap::from([
+                (SubjectKind::Person, number(&read, "GHOSTLIGHT_BEGIN_PERSON_TARGET", DEFAULT_PERSON_TARGET)),
+                (
+                    SubjectKind::Institution,
+                    number(&read, "GHOSTLIGHT_BEGIN_INSTITUTION_TARGET", DEFAULT_INSTITUTION_TARGET),
+                ),
+                (
+                    SubjectKind::Population,
+                    number(&read, "GHOSTLIGHT_BEGIN_POPULATION_TARGET", DEFAULT_POPULATION_TARGET),
+                ),
+            ]),
+            seed_sessions: number(&read, "GHOSTLIGHT_BEGIN_SEED_SESSIONS", DEFAULT_SEED_SESSIONS),
+            sweep_sessions: number(&read, "GHOSTLIGHT_SWEEP_SESSIONS", DEFAULT_SWEEP_SESSIONS),
+            sweep_permits: number(&read, "GHOSTLIGHT_SWEEP_PERMITS", DEFAULT_SWEEP_PERMITS).max(1),
+        }
+    }
+}
+
+/// Where a timeline stands, as the page shows it. Display-only: nothing reads
+/// it back to decide anything, and a timeline with no entry reads as Ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SeedStatus {
+    Seeding,
+    Failed(String),
+}
+
+/// The scale a Begin states and the status of the seeds in flight.
+pub(crate) struct Seeding {
+    pub(crate) scale: Scale,
+    status: std::sync::Mutex<BTreeMap<String, SeedStatus>>,
+}
+
+impl Seeding {
+    pub(crate) fn new(scale: Scale) -> Self {
+        Self {
+            scale,
+            status: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn status(&self, timeline: &str) -> Option<SeedStatus> {
+        self.status.lock().unwrap().get(timeline).cloned()
+    }
+
+    /// Claims the seed of `timeline`; false when one is already running.
+    fn claim(&self, timeline: &str) -> bool {
+        let mut status = self.status.lock().unwrap();
+        if status.get(timeline) == Some(&SeedStatus::Seeding) {
+            return false;
+        }
+        status.insert(timeline.to_owned(), SeedStatus::Seeding);
+        true
+    }
+
+    fn settle(&self, timeline: &str, outcome: Result<(), &BeginError>) {
+        let mut status = self.status.lock().unwrap();
+        match outcome {
+            Ok(()) => {
+                status.remove(timeline);
+            }
+            Err(error) => {
+                status.insert(timeline.to_owned(), SeedStatus::Failed(error.to_string()));
+            }
+        }
+    }
+}
+
+/// A vault snapshot ready to seed from: its content id, the evidence source
+/// that reads only that snapshot, and the deterministic premise a seed falls
+/// back on when the player gave no brief.
 pub(crate) struct VaultSeed {
     pub(crate) snapshot_id: String,
     pub(crate) evidence: Arc<dyn EvidenceSource>,
+    pub(crate) premise: Option<String>,
 }
 
 /// The vault profiles a player may choose at Begin. Opening one yields the
-/// snapshot to seed from.
+/// snapshot to seed from; `evidence` reopens a snapshot a world was already
+/// bound to.
 pub(crate) trait Vaults: Send + Sync {
     fn names(&self) -> Vec<String>;
     fn open(&self, profile: &str) -> anyhow::Result<VaultSeed>;
-}
-
-/// No profile is configured: every Begin activates unseeded. Cut 1c replaces
-/// this with the snapshot-backed profile catalog once vault import lands.
-pub(crate) struct NoVaults;
-
-impl Vaults for NoVaults {
-    fn names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn open(&self, profile: &str) -> anyhow::Result<VaultSeed> {
-        anyhow::bail!("vault profile `{profile}` is not configured")
-    }
+    fn evidence(&self, snapshot_id: &str) -> anyhow::Result<Arc<dyn EvidenceSource>>;
 }
 
 pub(crate) struct BeginRequest {
@@ -138,6 +235,7 @@ pub(crate) async fn begin(
     catalog: &Mutex<Catalog>,
     timelines: &Timelines,
     vaults: &dyn Vaults,
+    seeding: &Arc<Seeding>,
     principal: &VerifiedPrincipalEvidence,
     request: BeginRequest,
 ) -> Result<Begun, BeginError> {
@@ -167,6 +265,17 @@ pub(crate) async fn begin(
         .map_err(|error| stopped("open", error))?;
 
     let brief = request.brief.unwrap_or_default();
+    let (targets, jurisdictions) = match &vault {
+        Some(_) => (
+            seeding.scale.targets.clone(),
+            vec![CreateJurisdictionIntent {
+                handle: START_HANDLE.into(),
+                label: request.title.clone(),
+                permille: 1000,
+            }],
+        ),
+        None => (BTreeMap::new(), Vec::new()),
+    };
     let world_id = match current(&host).await.map_err(|error| from_mailbox("create", error))? {
         Some(world) => world.world_id,
         None => {
@@ -179,8 +288,8 @@ pub(crate) async fn begin(
                         human_subject_label: request.name,
                         narrative_persona_label: None,
                         operational_agent_label: None,
-                        targets: BTreeMap::new(),
-                        jurisdictions: Vec::new(),
+                        targets,
+                        jurisdictions,
                         lens_weights: uniform_lens_weights(),
                     },
                     principal,
@@ -216,48 +325,119 @@ pub(crate) async fn begin(
         }
     }
 
-    let mut reached = "created";
-    if let Some(world) = current(&host).await.map_err(|error| from_mailbox("seed", error))?
-        && world.phase == WorldPhase::Draft
-    {
-        if let Some(vault) = vault {
-            let runner = host.controllers.seeder(
-                SeedPort::new(host.world.clone(), principal.clone()),
-                vault.evidence,
-                (!brief.is_empty()).then_some(brief),
-            );
-            runner.sweep(BEGIN_SEED_SESSIONS).await.map_err(|error| {
+    let draft = current(&host)
+        .await
+        .map_err(|error| from_mailbox("seed", error))?
+        .is_some_and(|world| world.phase == WorldPhase::Draft);
+    let reached = match (draft, vault) {
+        (false, _) => "activated",
+        (true, None) => {
+            finish(&host, principal, key, world_id).await?;
+            "activated"
+        }
+        (true, Some(vault)) => {
+            if seeding.claim(&timeline) {
+                let seed_brief = (!brief.is_empty())
+                    .then_some(brief)
+                    .or_else(|| vault.premise.clone());
+                let seed = Seed {
+                    timeline: timeline.clone(),
+                    host,
+                    principal: principal.clone(),
+                    key,
+                    world_id,
+                    evidence: vault.evidence,
+                    brief: seed_brief,
+                    seeding: seeding.clone(),
+                };
+                tokio::spawn(seed.run());
+            }
+            "seeding"
+        }
+    };
+    Ok(Begun { timeline, reached })
+}
+
+/// Approves and activates a Draft world, each a separate derived command.
+async fn finish(
+    host: &TimelineHost,
+    principal: &VerifiedPrincipalEvidence,
+    key: Uuid,
+    world_id: ghostlight::WorldId,
+) -> Result<(), BeginError> {
+    for (name, body) in [
+        ("approve", CommandBody::ApproveDraft),
+        ("activate", CommandBody::ActivateWorld),
+    ] {
+        let world = current(host)
+            .await
+            .map_err(|error| from_mailbox(name, error))?
+            .ok_or_else(|| stopped(name, "the world could not be read"))?;
+        host.world
+            .submit_principal(
+                PrincipalCommandIntent {
+                    id: derived_step_id(key, name)?,
+                    world_id,
+                    expected_revision: world.revision,
+                    body,
+                },
+                principal,
+            )
+            .await
+            .map_err(|error| from_mailbox(name, error))?;
+    }
+    Ok(())
+}
+
+/// A vault Begin's background half: the seed sessions, then approval and
+/// activation, then the first run-ahead sweep. Its outcome is the timeline's
+/// status.
+struct Seed {
+    timeline: String,
+    host: Arc<TimelineHost>,
+    principal: VerifiedPrincipalEvidence,
+    key: Uuid,
+    world_id: ghostlight::WorldId,
+    evidence: Arc<dyn EvidenceSource>,
+    brief: Option<String>,
+    seeding: Arc<Seeding>,
+}
+
+impl Seed {
+    async fn run(self) {
+        let outcome = self.seed_and_activate().await;
+        self.seeding.settle(&self.timeline, outcome.as_ref().map(|_| ()));
+        if let Err(error) = &outcome {
+            tracing::warn!(%error, timeline = %self.timeline, "a seeded begin stopped");
+            return;
+        }
+        run_ahead(&self.host, self.evidence.clone(), &self.seeding.scale).await;
+    }
+
+    async fn seed_and_activate(&self) -> Result<(), BeginError> {
+        let runner = self.host.controllers.seeder(
+            SeedPort::new(self.host.world.clone(), self.principal.clone()),
+            self.evidence.clone(),
+            self.brief.clone(),
+        );
+        runner
+            .sweep(self.seeding.scale.seed_sessions)
+            .await
+            .map_err(|error| {
                 tracing::warn!(%error, "seeding a world could not complete");
                 stopped("seed", describe_seed_failure(&error))
             })?;
-            reached = "seeded";
+        // A seed that answered nothing leaves the Draft as it was: the world
+        // is not activated empty, and the same key seeds it again.
+        let world = current(&self.host)
+            .await
+            .map_err(|error| from_mailbox("seed", error))?
+            .ok_or_else(|| stopped("seed", "the world could not be read"))?;
+        if !world.scale_deficit.is_empty() && world.scale_deficit.iter().all(|row| row.qualified == 0) {
+            return Err(stopped("seed", "seeding authored no one"));
         }
-        for (name, body, done) in [
-            ("approve", CommandBody::ApproveDraft, "approved"),
-            ("activate", CommandBody::ActivateWorld, "activated"),
-        ] {
-            let world = current(&host)
-                .await
-                .map_err(|error| from_mailbox(name, error))?
-                .ok_or_else(|| stopped(name, "the world could not be read"))?;
-            host.world
-                .submit_principal(
-                    PrincipalCommandIntent {
-                        id: derived_step_id(key, name)?,
-                        world_id,
-                        expected_revision: world.revision,
-                        body,
-                    },
-                    principal,
-                )
-                .await
-                .map_err(|error| from_mailbox(name, error))?;
-            reached = done;
-        }
-    } else {
-        reached = "activated";
+        finish(&self.host, &self.principal, self.key, self.world_id).await
     }
-    Ok(Begun { timeline, reached })
 }
 
 /// A seed failure reaches the player as a category, never as the error's own
@@ -291,15 +471,24 @@ pub(crate) mod tests {
         pub(crate) catalog: Arc<Mutex<Catalog>>,
         pub(crate) timelines: Arc<Timelines>,
         pub(crate) port: Arc<ScriptedPort>,
+        pub(crate) seeding: Arc<Seeding>,
         _fatal: mpsc::UnboundedReceiver<String>,
     }
 
     /// One catalog and one timeline registry over a scripted inference port.
     pub(crate) fn rig(script: Vec<ghostlight::InferenceOutput>) -> Rig {
+        rig_over(ScriptedPort::new(script))
+    }
+
+    /// The same over a port that waits for the test to answer.
+    pub(crate) fn deferred_rig() -> Rig {
+        rig_over(ScriptedPort::deferred())
+    }
+
+    fn rig_over(port: Arc<ScriptedPort>) -> Rig {
         let directory = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(directory.path()).unwrap();
         crate::state_layout::prepare_admitted_state_layout(&root).unwrap();
-        let port = ScriptedPort::new(script);
         let (fatal, receiver) = mpsc::unbounded_channel();
         let timelines = Timelines::new(
             root.clone(),
@@ -321,6 +510,7 @@ pub(crate) mod tests {
             catalog: Arc::new(Mutex::new(Catalog::open(root.join("catalog.cc")).unwrap())),
             timelines: Arc::new(timelines),
             port,
+            seeding: Arc::new(Seeding::new(Scale::from_reader(|_| None))),
             directory,
             _fatal: receiver,
         }
@@ -340,17 +530,30 @@ pub(crate) mod tests {
         }
     }
 
-    struct OneVault;
+    /// A vault of one note, imported the way production imports one, so the
+    /// seed and the elaborator read real snapshot receipts.
+    pub(crate) struct OneVault {
+        evidence: Arc<dyn EvidenceSource>,
+        _vault: tempfile::TempDir,
+    }
 
-    struct EmptyEvidence;
+    pub(crate) const NOTE: &str = "The breakwater of Ashfall is haunted by gulls that remember every wreck.";
 
-    #[async_trait::async_trait]
-    impl EvidenceSource for EmptyEvidence {
-        async fn retrieve(
-            &self,
-            _query: &ghostlight::EvidenceQuery,
-        ) -> Result<Vec<ghostlight::EvidenceReceipt>, ghostlight::EvidenceError> {
-            Ok(Vec::new())
+    impl OneVault {
+        pub(crate) fn new() -> Self {
+            let vault = tempfile::tempdir().unwrap();
+            std::fs::write(vault.path().join("Ashfall.md"), format!("{NOTE}\n")).unwrap();
+            let snapshot = ghostlight::VaultSnapshot::build(&ghostlight::VaultProfile {
+                name: "delvehold".into(),
+                root: vault.path().to_path_buf(),
+                ..ghostlight::VaultProfile::default()
+            })
+            .unwrap();
+            let evidence = ghostlight::VaultEvidenceSource::from_snapshot(&snapshot, "").unwrap();
+            Self {
+                evidence: Arc::new(evidence),
+                _vault: vault,
+            }
         }
     }
 
@@ -362,45 +565,218 @@ pub(crate) mod tests {
         fn open(&self, profile: &str) -> anyhow::Result<VaultSeed> {
             anyhow::ensure!(profile == "delvehold", "unknown profile");
             Ok(VaultSeed {
-                snapshot_id: "vault-snapshot:feedface".into(),
-                evidence: Arc::new(EmptyEvidence),
+                snapshot_id: "feedface".into(),
+                evidence: self.evidence.clone(),
+                premise: Some("A cold harbor, from the vault.".into()),
             })
+        }
+
+        fn evidence(&self, snapshot_id: &str) -> anyhow::Result<Arc<dyn EvidenceSource>> {
+            anyhow::ensure!(snapshot_id == "feedface", "unknown snapshot");
+            Ok(self.evidence.clone())
+        }
+    }
+
+    /// An empty catalog: every Begin in a test that wants no vault.
+    pub(crate) struct NoVaults;
+
+    impl Vaults for NoVaults {
+        fn names(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn open(&self, profile: &str) -> anyhow::Result<VaultSeed> {
+            anyhow::bail!("vault profile `{profile}` is not configured")
+        }
+
+        fn evidence(&self, _: &str) -> anyhow::Result<Arc<dyn EvidenceSource>> {
+            anyhow::bail!("no snapshots")
         }
     }
 
     pub(crate) fn one_vault() -> Arc<dyn Vaults> {
-        Arc::new(OneVault)
+        Arc::new(OneVault::new())
     }
 
-    #[tokio::test]
-    async fn begin_with_a_profile_binds_the_snapshot_and_activates() {
-        let rig = rig(vec![output("seed-1", vec![])]);
-        let alice = principal("alice");
-        let begun = begin(&rig.catalog, &rig.timelines, &OneVault, &alice, request(Uuid::new_v4(), Some("delvehold")))
+    /// Calls the seed session answers with: a patch declaring `handles` as
+    /// people under the `start` root, each with a controller, the Speak entry,
+    /// a position and a goal.
+    pub(crate) fn author(receipt: &str, world: &WorldSnapshot, handles: &[&str]) -> ghostlight::InferenceOutput {
+        let root = world.places.iter().find(|place| place.label == "Ashfall").unwrap().id;
+        let speak = world.affordances.iter().find(|entry| entry.entry.kind.0 == "speak").unwrap().id;
+        let (root, speak) = (serde_json::to_value(root).unwrap(), serde_json::to_value(speak).unwrap());
+        let mut calls = Vec::new();
+        for handle in handles {
+            calls.push((
+                "declare_subject",
+                serde_json::json!({
+                    "handle": handle,
+                    "label": format!("Gull-keeper {handle}"),
+                    "kind": "person",
+                    "controller": {"type": "narrative_persona"},
+                    "affordances": [{"ref": "existing", "value": speak}],
+                    "position": {"ref": "existing", "value": root},
+                }),
+            ));
+            calls.push((
+                "create_commitment",
+                serde_json::json!({
+                    "subject": {"ref": "draft", "value": handle},
+                    "counterparty": null,
+                    "kind": "goal",
+                    "due": 600,
+                    "period": null,
+                    "checks": [],
+                    "statement": "Keep the harbor lamps lit through the winter.",
+                }),
+            ));
+        }
+        calls.push(("submit", serde_json::json!({})));
+        output(
+            receipt,
+            calls
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, arguments))| ghostlight::InferenceEvent::ToolCall {
+                    call_id: format!("call-{index}"),
+                    name: name.to_owned(),
+                    arguments: arguments.to_string(),
+                })
+                .collect(),
+        )
+    }
+
+    /// Everything the model was shown in one request.
+    fn prompt_text(request: &ghostlight::InferenceRequest) -> String {
+        let mut text = request.provider.instructions.clone();
+        for item in &request.provider.input {
+            if let model_connector::InputItem::UserText { text: more } = item {
+                text.push_str(more);
+            }
+        }
+        text
+    }
+
+    pub(crate) async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
+        for _ in 0..400 {
+            if let Some(found) = probe().await {
+                return found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the awaited state never came");
+    }
+
+    async fn begin_vault(rig: &Rig, key: Uuid) -> Begun {
+        begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request(key, Some("delvehold")))
             .await
-            .unwrap();
-        assert_eq!(begun.reached, "activated");
-        let catalog = rig.catalog.lock().await;
-        let (timeline, world) = catalog.owned_timeline("alice", &begun.timeline).unwrap();
-        assert_eq!(world.snapshot_id.as_deref(), Some("vault-snapshot:feedface"));
-        assert!(timeline.parent.is_none());
-        assert_eq!(catalog.player("alice").unwrap().timeline.as_deref(), Some(begun.timeline.as_str()));
-        drop(catalog);
-        // A world with no scale targets has no deficit, so the seed lane finds
-        // it clean and asks no model; the snapshot binding still stands.
-        assert!(rig.port.seen_requests().is_empty());
+            .unwrap()
+    }
+
+    /// Spec test: with the defaults a vault Begin has a deficit before it
+    /// seeds, a Person row under `start` of target 8, and returns before the
+    /// seed has asked the model anything.
+    #[tokio::test]
+    async fn a_vault_begin_returns_at_once_with_a_deficit_to_seed() {
+        let rig = deferred_rig();
+        let begun = begin_vault(&rig, Uuid::new_v4()).await;
+        assert_eq!(begun.reached, "seeding");
+        assert_eq!(rig.seeding.status(&begun.timeline), Some(SeedStatus::Seeding));
         let host = rig.timelines.host(&begun.timeline).await.unwrap();
-        assert_eq!(host.world.snapshot().await.unwrap().phase, WorldPhase::Active);
+        let world = host.world.snapshot().await.unwrap();
+        assert_eq!(world.phase, WorldPhase::Draft);
+        let person = world
+            .scale_deficit
+            .iter()
+            .find(|row| row.kind == SubjectKind::Person)
+            .expect("a Person row exists only under a declared jurisdiction");
+        assert_eq!((person.target, person.deficit), (8, 8));
+        assert!(world.scale_deficit.iter().any(|row| row.kind == SubjectKind::Institution && row.target == 2));
+        assert!(world.scale_deficit.iter().any(|row| row.kind == SubjectKind::Population && row.target == 1));
+        assert!(world.places.iter().any(|place| place.label == "Ashfall"), "the root is the title");
+        assert_eq!(
+            rig.catalog.lock().await.owned_timeline("alice", &begun.timeline).unwrap().1.snapshot_id.as_deref(),
+            Some("feedface")
+        );
+    }
+
+    /// Spec test: seeding calls the model with the vault's evidence behind it,
+    /// commits qualifying people, activates, and the status reads Ready; the
+    /// remaining deficit is then answered in Active under the run-ahead bound,
+    /// the elaborator reading the same snapshot.
+    #[tokio::test]
+    async fn a_seeded_begin_commits_people_activates_and_runs_ahead_on_the_snapshot() {
+        let rig = deferred_rig();
+        let begun = begin_vault(&rig, Uuid::new_v4()).await;
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
+        rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
+
+        let world = eventually(async || {
+            let world = host.world.snapshot().await.unwrap();
+            (world.phase == WorldPhase::Active && rig.seeding.status(&begun.timeline).is_none()).then_some(world)
+        })
+        .await;
+        let person = world.scale_deficit.iter().find(|row| row.kind == SubjectKind::Person).unwrap();
+        assert_eq!((person.target, person.qualified, person.deficit), (8, 4, 4));
+        let seed = rig.port.seen_requests();
+        assert!(
+            seed.iter().take(2).all(|request| request.purpose == ghostlight::InferencePurpose::Elaboration),
+            "two seed sessions asked the model"
+        );
+        assert!(
+            prompt_text(&seed[0]).contains("A cold harbor, from the vault."),
+            "the vault's premise stood in for the missing brief"
+        );
+
+        // Run-ahead: the Active world's elaborator sits on the nonzero `start`
+        // row, and what it is shown is the snapshot's own receipt.
+        eventually(async || {
+            rig.port
+                .seen_requests()
+                .into_iter()
+                .skip(2)
+                .find(|request| prompt_text(request).contains(NOTE))
+        })
+        .await;
+    }
+
+    /// Spec test: a seed fault reads Failed with a category and no endpoint
+    /// text, leaves the world a Draft, and the same key seeds it again.
+    #[tokio::test]
+    async fn a_seed_fault_reads_failed_and_the_same_key_seeds_again() {
+        let rig = deferred_rig();
+        let key = Uuid::new_v4();
+        let begun = begin_vault(&rig, key).await;
+        rig.port.push(Err("http://10.0.0.7:9/secret endpoint down"));
+        let status = eventually(async || match rig.seeding.status(&begun.timeline) {
+            Some(SeedStatus::Failed(reason)) => Some(reason),
+            _ => None,
+        })
+        .await;
+        assert!(!status.contains("10.0.0.7") && !status.contains("http"), "{status}");
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        assert_eq!(host.world.snapshot().await.unwrap().phase, WorldPhase::Draft);
+
+        let again = begin_vault(&rig, key).await;
+        assert_eq!((again.timeline.as_str(), again.reached), (begun.timeline.as_str(), "seeding"));
+        assert_eq!(rig.seeding.status(&begun.timeline), Some(SeedStatus::Seeding));
     }
 
     #[tokio::test]
     async fn begin_without_a_profile_activates_unseeded_and_asks_no_model() {
         let rig = rig(vec![]);
-        let begun = begin(&rig.catalog, &rig.timelines, &NoVaults, &principal("alice"), request(Uuid::new_v4(), None))
+        let begun = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &principal("alice"), request(Uuid::new_v4(), None))
             .await
             .unwrap();
         assert_eq!(begun.reached, "activated");
         assert!(rig.port.seen_requests().is_empty());
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let world = host.world.snapshot().await.unwrap();
+        assert_eq!(world.phase, WorldPhase::Active);
+        assert!(world.scale_deficit.is_empty(), "an unseeded Begin states no targets");
+        assert_eq!(rig.seeding.status(&begun.timeline), None);
         let catalog = rig.catalog.lock().await;
         assert_eq!(catalog.owned_timeline("alice", &begun.timeline).unwrap().1.snapshot_id, None);
     }
@@ -408,7 +784,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_unknown_profile_refuses_the_begin_before_anything_is_made() {
         let rig = rig(vec![]);
-        let error = begin(&rig.catalog, &rig.timelines, &OneVault, &principal("alice"), request(Uuid::new_v4(), Some("nowhere")))
+        let error = begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request(Uuid::new_v4(), Some("nowhere")))
             .await
             .err()
             .unwrap();
@@ -422,8 +798,8 @@ pub(crate) mod tests {
         let rig = rig(vec![]);
         let alice = principal("alice");
         let key = Uuid::new_v4();
-        let first = begin(&rig.catalog, &rig.timelines, &NoVaults, &alice, request(key, None)).await.unwrap();
-        let again = begin(&rig.catalog, &rig.timelines, &NoVaults, &alice, request(key, None)).await.unwrap();
+        let first = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &alice, request(key, None)).await.unwrap();
+        let again = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &alice, request(key, None)).await.unwrap();
         assert_eq!(first.timeline, again.timeline);
         assert_eq!(rig.catalog.lock().await.timelines_of("alice").len(), 1);
     }
@@ -432,8 +808,8 @@ pub(crate) mod tests {
     async fn another_players_replay_of_a_begin_key_is_refused() {
         let rig = rig(vec![]);
         let key = Uuid::new_v4();
-        begin(&rig.catalog, &rig.timelines, &NoVaults, &principal("alice"), request(key, None)).await.unwrap();
-        let error = begin(&rig.catalog, &rig.timelines, &NoVaults, &principal("mallory"), request(key, None))
+        begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &principal("alice"), request(key, None)).await.unwrap();
+        let error = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &principal("mallory"), request(key, None))
             .await
             .err()
             .unwrap();
@@ -441,4 +817,28 @@ pub(crate) mod tests {
         assert!(rig.catalog.lock().await.timelines_of("mallory").is_empty());
     }
 
+    /// The scale a Begin states and the bound a trigger spends under, with the
+    /// env override that moves each.
+    #[test]
+    fn the_scale_defaults_and_overrides() {
+        let scale = Scale::from_reader(|_| None);
+        assert_eq!(scale.targets[&SubjectKind::Person], 8);
+        assert_eq!(scale.targets[&SubjectKind::Institution], 2);
+        assert_eq!(scale.targets[&SubjectKind::Population], 1);
+        assert_eq!((scale.seed_sessions, scale.sweep_sessions, scale.sweep_permits), (2, 4, 2));
+        let moved = Scale::from_reader(|name| {
+            match name {
+                "GHOSTLIGHT_BEGIN_PERSON_TARGET" => Some("12"),
+                "GHOSTLIGHT_BEGIN_SEED_SESSIONS" => Some("3"),
+                "GHOSTLIGHT_SWEEP_SESSIONS" => Some("junk"),
+                "GHOSTLIGHT_SWEEP_PERMITS" => Some("0"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        });
+        assert_eq!(moved.targets[&SubjectKind::Person], 12);
+        assert_eq!(moved.seed_sessions, 3);
+        assert_eq!(moved.sweep_sessions, 4, "an unreadable override is the default");
+        assert_eq!(moved.sweep_permits, 1, "a sweep always holds at least one permit");
+    }
 }
