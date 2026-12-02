@@ -1296,6 +1296,13 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
+    /// The label of the place a subject stands in, for the owner's own
+    /// surfaces and tests; no subject-facing lane reads this.
+    pub fn standing_place(&self, subject: SubjectId) -> Option<&str> {
+        let position = self.subjects.iter().find(|candidate| candidate.id == subject)?.position?;
+        self.places.iter().find(|place| place.id == position).map(|place| place.label.as_str())
+    }
+
     /// What every lane reads as the world's guidance: the era line, then the
     /// owner's brief verbatim, either omitted when empty. Derived on every
     /// read; no prompt reads `brief` directly.

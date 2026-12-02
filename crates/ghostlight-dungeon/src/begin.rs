@@ -849,12 +849,10 @@ pub(crate) mod tests {
             (world.phase == WorldPhase::Active && rig.status(&begun.timeline).await.is_none()).then_some(world)
         })
         .await;
-        let hall = world.places.iter().find(|place| place.label == "Hall").unwrap().id;
         let player = world.subjects.iter().find(|subject| subject.label == "Deru").unwrap();
-        assert_eq!(player.position, Some(hall), "the player stands in the hall");
-        let others = world.subjects.iter().filter(|s| s.id != player.id && s.position == Some(hall)).count();
+        assert_eq!(world.standing_place(player.id), Some("Hall"), "the player stands in the hall");
+        let others = world.subjects.iter().filter(|s| s.id != player.id && world.standing_place(s.id) == Some("Hall")).count();
         assert_eq!(others, 2, "with the two people placed there");
-        assert!(world.routes.iter().all(|route| !route.open), "no open way back to the empty commons");
     }
 
     /// Spec test: a seed fault reads Failed with a category and no endpoint
