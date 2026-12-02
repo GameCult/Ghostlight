@@ -21,7 +21,7 @@ use chrono::Utc;
 use ghostlight::{
     CommandBody, CommandId, ControllerError, CreateJurisdictionIntent, CreateWorldIntent,
     EvidenceSource, Lens, LensWeights, MailboxError, PrincipalCommandIntent, SeedPort, SubjectKind,
-    VerifiedPrincipalEvidence, WorldPhase, WorldSnapshot,
+    VerifiedPrincipalEvidence, WorldEra, WorldPhase, WorldSnapshot,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
@@ -92,15 +92,25 @@ pub(crate) struct VaultSeed {
     pub(crate) snapshot_id: String,
     pub(crate) evidence: Arc<dyn EvidenceSource>,
     pub(crate) premise: Option<String>,
+    /// The era the evidence was read for, and the world will be pinned to.
+    pub(crate) era: WorldEra,
 }
 
-/// The vault profiles a player may choose at Begin. Opening one yields the
-/// snapshot to seed from; `evidence` reopens a snapshot a world was already
-/// bound to.
+/// A vault profile a player may choose at Begin, with the eras it offers.
+pub(crate) struct VaultOffer {
+    pub(crate) name: String,
+    pub(crate) default_era: String,
+    pub(crate) eras: Vec<WorldEra>,
+}
+
+/// The vault profiles a player may choose at Begin. Opening one for an era
+/// (the profile's default when none is named) yields the snapshot to seed
+/// from; `evidence` reopens a snapshot a world was already bound to, for the
+/// era the world was pinned to (a world with none withholds nothing).
 pub(crate) trait Vaults: Send + Sync {
-    fn names(&self) -> Vec<String>;
-    fn open(&self, profile: &str) -> anyhow::Result<VaultSeed>;
-    fn evidence(&self, snapshot_id: &str) -> anyhow::Result<Arc<dyn EvidenceSource>>;
+    fn offers(&self) -> Vec<VaultOffer>;
+    fn open(&self, profile: &str, era: Option<&str>) -> anyhow::Result<VaultSeed>;
+    fn evidence(&self, snapshot_id: &str, era: Option<&str>) -> anyhow::Result<Arc<dyn EvidenceSource>>;
 }
 
 pub(crate) struct BeginRequest {
@@ -111,6 +121,10 @@ pub(crate) struct BeginRequest {
     pub(crate) name: String,
     pub(crate) brief: Option<String>,
     pub(crate) vault: Option<String>,
+    /// The era id the world is set in; the profile's default when absent.
+    pub(crate) era: Option<String>,
+    /// What the player weighs the world's lenses at; uniform when absent.
+    pub(crate) lenses: Option<BTreeMap<Lens, u32>>,
 }
 
 pub(crate) struct Begun {
@@ -206,9 +220,10 @@ pub(crate) async fn begin(
     }
     // The vault is resolved before anything is created: an unknown profile
     // refuses the Begin whole.
-    let vault = match request.vault.as_deref() {
-        Some(profile) => Some(vaults.open(profile).map_err(|error| stopped("vault", error))?),
-        None => None,
+    let vault = match (request.vault.as_deref(), request.era.as_deref()) {
+        (Some(profile), era) => Some(vaults.open(profile, era).map_err(|error| stopped("vault", error))?),
+        (None, Some(_)) => return Err(stopped("request", "an era needs a vault")),
+        (None, None) => None,
     };
     let host = timelines
         .host(&timeline)
@@ -227,7 +242,16 @@ pub(crate) async fn begin(
         ),
         None => (BTreeMap::new(), Vec::new()),
     };
-    let world_id = match current(&host).await.map_err(|error| from_mailbox("create", error))? {
+    let existing = current(&host).await.map_err(|error| from_mailbox("create", error))?;
+    // A replayed Begin resumes the world it made: the evidence it seeds from
+    // is the world's era, whatever era the replay named.
+    let vault = match (vault, request.vault.as_deref(), existing.as_ref().and_then(|world| world.era.as_ref())) {
+        (Some(seed), Some(profile), Some(era)) if era.id != seed.era.id => {
+            Some(vaults.open(profile, Some(&era.id)).map_err(|error| stopped("vault", error))?)
+        }
+        (vault, _, _) => vault,
+    };
+    let world_id = match existing {
         Some(world) => world.world_id,
         None => {
             host.world
@@ -241,7 +265,8 @@ pub(crate) async fn begin(
                         operational_agent_label: None,
                         targets,
                         jurisdictions,
-                        lens_weights: uniform_lens_weights(),
+                        lens_weights: request.lenses.map_or_else(uniform_lens_weights, LensWeights::new),
+                        era: vault.as_ref().map(|seed| seed.era.clone()),
                     },
                     principal,
                 )
@@ -446,7 +471,7 @@ fn describe_seed_failure(error: &ControllerError) -> &'static str {
     }
 }
 
-/// Dungeon policy for a world created before Session Zero's sliders exist.
+/// The weights of a request that states none: every lens at one.
 fn uniform_lens_weights() -> LensWeights {
     LensWeights::new(Lens::ALL.into_iter().map(|lens| (lens, 1)).collect())
 }
@@ -529,6 +554,8 @@ pub(crate) mod tests {
             name: "Deru".into(),
             brief: Some("A cold harbor town.".into()),
             vault: vault.map(str::to_owned),
+            era: None,
+            lenses: None,
         }
     }
 
@@ -551,7 +578,7 @@ pub(crate) mod tests {
                 ..ghostlight::VaultProfile::default()
             })
             .unwrap();
-            let evidence = ghostlight::VaultEvidenceSource::from_snapshot(&snapshot, "").unwrap();
+            let evidence = ghostlight::VaultEvidenceSource::from_snapshot(&snapshot, "", &[]).unwrap();
             Self {
                 evidence: Arc::new(evidence),
                 _vault: vault,
@@ -559,21 +586,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// The two eras the scripted vault offers; `a` is its default.
+    pub(crate) fn scripted_eras() -> Vec<WorldEra> {
+        [
+            ("a", "The Thaw", "Ice still holds the harbor mouth shut."),
+            ("b", "The Drowning", "The sea has taken the lower town."),
+        ]
+        .map(|(id, label, description)| WorldEra {
+            id: id.into(),
+            label: label.into(),
+            description: description.into(),
+        })
+        .into()
+    }
+
     impl Vaults for OneVault {
-        fn names(&self) -> Vec<String> {
-            vec!["delvehold".into()]
+        fn offers(&self) -> Vec<VaultOffer> {
+            vec![VaultOffer { name: "delvehold".into(), default_era: "a".into(), eras: scripted_eras() }]
         }
 
-        fn open(&self, profile: &str) -> anyhow::Result<VaultSeed> {
+        fn open(&self, profile: &str, era: Option<&str>) -> anyhow::Result<VaultSeed> {
             anyhow::ensure!(profile == "delvehold", "unknown profile");
+            let era = era.unwrap_or("a");
+            let era = scripted_eras()
+                .into_iter()
+                .find(|candidate| candidate.id == era)
+                .ok_or_else(|| anyhow::anyhow!("no such era"))?;
             Ok(VaultSeed {
                 snapshot_id: "feedface".into(),
                 evidence: self.evidence.clone(),
                 premise: Some("A cold harbor, from the vault.".into()),
+                era,
             })
         }
 
-        fn evidence(&self, snapshot_id: &str) -> anyhow::Result<Arc<dyn EvidenceSource>> {
+        fn evidence(&self, snapshot_id: &str, _: Option<&str>) -> anyhow::Result<Arc<dyn EvidenceSource>> {
             anyhow::ensure!(snapshot_id == "feedface", "unknown snapshot");
             Ok(self.evidence.clone())
         }
@@ -583,15 +630,15 @@ pub(crate) mod tests {
     pub(crate) struct NoVaults;
 
     impl Vaults for NoVaults {
-        fn names(&self) -> Vec<String> {
+        fn offers(&self) -> Vec<VaultOffer> {
             Vec::new()
         }
 
-        fn open(&self, profile: &str) -> anyhow::Result<VaultSeed> {
+        fn open(&self, profile: &str, _: Option<&str>) -> anyhow::Result<VaultSeed> {
             anyhow::bail!("vault profile `{profile}` is not configured")
         }
 
-        fn evidence(&self, _: &str) -> anyhow::Result<Arc<dyn EvidenceSource>> {
+        fn evidence(&self, _: &str, _: Option<&str>) -> anyhow::Result<Arc<dyn EvidenceSource>> {
             anyhow::bail!("no snapshots")
         }
     }
@@ -928,5 +975,112 @@ pub(crate) mod tests {
         assert_eq!(moved.seed_sessions, 3);
         assert_eq!(moved.sweep_sessions, 4, "an unreadable override is the default");
         assert_eq!(moved.sweep_permits, 1, "a sweep always holds at least one permit");
+    }
+
+    async fn begin_with(rig: &Rig, request: BeginRequest) -> Result<Begun, BeginError> {
+        begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.scale, &principal("alice"), request).await
+    }
+
+    async fn world_of(rig: &Rig, timeline: &str) -> WorldSnapshot {
+        rig.timelines.host(timeline).await.unwrap().world.snapshot().await.unwrap()
+    }
+
+    /// Spec test: Begin on era `b` pins it in the world, and both the seed
+    /// request and a later Active elaboration request carry era b's label and
+    /// description and never era a's.
+    #[tokio::test]
+    async fn a_begin_pins_its_era_and_every_elaboration_lane_reads_it() {
+        let rig = deferred_rig();
+        let begun = begin_with(&rig, BeginRequest { era: Some("b".into()), ..request(Uuid::new_v4(), Some("delvehold")) })
+            .await
+            .unwrap();
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        assert_eq!(draft.era.as_ref().map(|era| era.id.as_str()), Some("b"));
+        rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
+        rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
+        eventually(async || {
+            let world = host.world.snapshot().await.unwrap();
+            (world.phase == WorldPhase::Active && rig.status(&begun.timeline).await.is_none()).then_some(())
+        })
+        .await;
+        let active = eventually(async || {
+            rig.port.seen_requests().into_iter().skip(2).find(|request| prompt_text(request).contains(NOTE))
+        })
+        .await;
+        let seed = rig.port.seen_requests().into_iter().next().unwrap();
+        for request in [seed, active] {
+            let text = prompt_text(&request);
+            assert!(text.contains("The Drowning") && text.contains("The sea has taken the lower town"), "{text}");
+            assert!(!text.contains("Ice still holds"), "era a's description reached a lane pinned to b");
+        }
+        assert_eq!(world_of(&rig, &begun.timeline).await.era.unwrap().id, "b");
+    }
+
+    /// Spec test: no era is the profile's default, and replaying the key with
+    /// another era resumes the same timeline with the era unchanged.
+    #[tokio::test]
+    async fn the_default_era_is_pinned_and_a_replay_cannot_change_it() {
+        let rig = deferred_rig();
+        let key = Uuid::new_v4();
+        let first = begin_vault(&rig, key).await;
+        assert_eq!(world_of(&rig, &first.timeline).await.era.unwrap().id, "a");
+        let again = begin_with(&rig, BeginRequest { era: Some("b".into()), ..request(key, Some("delvehold")) })
+            .await
+            .unwrap();
+        assert_eq!(again.timeline, first.timeline);
+        assert_eq!(world_of(&rig, &again.timeline).await.era.unwrap().id, "a", "write-once");
+    }
+
+    /// Spec test: an era the vault does not list refuses the whole Begin, and
+    /// so does an era with no vault.
+    #[tokio::test]
+    async fn an_unknown_era_refuses_whole() {
+        let rig = deferred_rig();
+        let unknown = begin_with(&rig, BeginRequest { era: Some("zz".into()), ..request(Uuid::new_v4(), Some("delvehold")) })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(unknown.step, "vault");
+        let eraless = begin(
+            &rig.catalog,
+            &rig.timelines,
+            &NoVaults,
+            &rig.scale,
+            &principal("alice"),
+            BeginRequest { era: Some("a".into()), ..request(Uuid::new_v4(), None) },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(eraless.step, "request");
+        assert!(rig.catalog.lock().await.timelines_of("alice").is_empty(), "nothing was made");
+        assert!(rig.port.seen_requests().is_empty(), "no model call");
+    }
+
+    /// Spec test: the lens weights a Begin states are the world's, omitted
+    /// lenses are one each, and weights that never draw refuse and make no
+    /// world.
+    #[tokio::test]
+    async fn the_lens_weights_a_begin_states_reach_the_world() {
+        let rig = deferred_rig();
+        let stated = BTreeMap::from([(Lens::Charter, 3), (Lens::Veil, 3), (Lens::Hearth, 3)]);
+        let begun = begin_with(&rig, BeginRequest { lenses: Some(stated), ..request(Uuid::new_v4(), Some("delvehold")) })
+            .await
+            .unwrap();
+        let weights = world_of(&rig, &begun.timeline).await.lens_weights;
+        for lens in Lens::ALL {
+            let expected = if matches!(lens, Lens::Charter | Lens::Veil | Lens::Hearth) { 3 } else { 0 };
+            assert_eq!(weights.get(lens), expected, "{lens:?}");
+        }
+        let omitted = begin_vault(&rig, Uuid::new_v4()).await;
+        let weights = world_of(&rig, &omitted.timeline).await.lens_weights;
+        assert!(Lens::ALL.into_iter().all(|lens| weights.get(lens) == 1));
+
+        let before = rig.catalog.lock().await.timelines_of("alice").len();
+        let never = BTreeMap::from(Lens::ALL.map(|lens| (lens, 0)));
+        let refused = begin_with(&rig, BeginRequest { lenses: Some(never), ..request(Uuid::new_v4(), Some("delvehold")) }).await;
+        assert!(refused.is_err());
+        assert_eq!(rig.catalog.lock().await.timelines_of("alice").len(), before, "no world was recorded");
     }
 }

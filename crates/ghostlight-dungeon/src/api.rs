@@ -24,7 +24,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use ghostlight::{CommandId, VerifiedPrincipalEvidence, WorldPhase};
+use ghostlight::{CommandId, Lens, VerifiedPrincipalEvidence, WorldPhase};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{convert::Infallible, time::Duration};
@@ -228,7 +228,17 @@ async fn vaults(headers: HeaderMap, State(state): State<AppState>) -> Response {
     if authenticated_principal(&headers, &state).await.is_none() {
         return unauthorized();
     }
-    reply(StatusCode::OK, json!({"vaults": state.vaults.names()}))
+    let vaults: Vec<_> = state
+        .vaults
+        .offers()
+        .into_iter()
+        .map(|offer| json!({"name": offer.name, "default_era": offer.default_era, "eras": offer.eras.iter().map(|era| json!({"id": era.id, "label": era.label, "description": era.description})).collect::<Vec<_>>()}))
+        .collect();
+    let lenses: Vec<_> = Lens::ALL
+        .into_iter()
+        .map(|lens| json!({"id": lens, "name": lens.name(), "reaches_for": lens.reaches_for()}))
+        .collect();
+    reply(StatusCode::OK, json!({"vaults": vaults, "lenses": lenses}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,6 +251,11 @@ struct BeginBody {
     brief: Option<String>,
     #[serde(default)]
     vault: Option<String>,
+    #[serde(default)]
+    era: Option<String>,
+    /// Lens id (snake_case) to weight; omitted is every lens at one.
+    #[serde(default)]
+    lenses: Option<std::collections::BTreeMap<Lens, u32>>,
 }
 
 async fn begin_world(
@@ -263,6 +278,8 @@ async fn begin_world(
             name: body.name,
             brief: body.brief,
             vault: body.vault,
+            era: body.era,
+            lenses: body.lenses,
         },
     )
     .await;
@@ -421,7 +438,7 @@ async fn play(
                 .await
                 .is_some_and(|view| view.state == PlayTurnState::Closed);
         if closed
-            && let Some(evidence) = evidence_of(&state.catalog, state.vaults.as_ref(), &timeline).await
+            && let Some(evidence) = evidence_of(&state.catalog, state.vaults.as_ref(), &spawned, &timeline).await
         {
             run_ahead(&spawned, evidence, &state.scale).await;
         }
@@ -1239,6 +1256,40 @@ mod tests {
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["reached"], "seeding");
         body["timeline"].as_str().unwrap().to_owned()
+    }
+
+    /// Spec test: GET /api/vaults lists each vault with its eras and default
+    /// and all eight lenses with their reach; POST /api/begin with an era and
+    /// lenses pins both in the world, and a field the body does not know is
+    /// refused.
+    #[tokio::test]
+    async fn the_vault_list_and_a_begin_with_era_and_lenses_over_http() {
+        let app = app_over(deferred_rig(), &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let (code, _, listed) = call(&app, Method::GET, "/api/vaults", Some(&cookie), None).await;
+        assert_eq!(code, StatusCode::OK, "{listed}");
+        let vault = &listed["vaults"][0];
+        assert_eq!((vault["name"].as_str(), vault["default_era"].as_str()), (Some("delvehold"), Some("a")));
+        assert_eq!(vault["eras"].as_array().unwrap().len(), 2);
+        assert_eq!(vault["eras"][1]["id"], "b");
+        assert!(vault["eras"][1]["description"].as_str().is_some_and(|text| !text.is_empty()));
+        let lenses = listed["lenses"].as_array().unwrap();
+        assert_eq!(lenses.len(), 8);
+        assert!(lenses.iter().all(|lens| lens["reaches_for"].as_str().is_some_and(|text| !text.is_empty())));
+        assert!(lenses.iter().any(|lens| lens["id"] == "charter"));
+
+        let body = json!({"key": Uuid::new_v4(), "title": "Ashfall", "name": "Deru", "vault": "delvehold",
+            "era": "b", "lenses": {"charter": 3, "veil": 3, "hearth": 3}});
+        let (code, _, begun) = call(&app, Method::POST, "/api/begin", Some(&cookie), Some(body)).await;
+        assert_eq!(code, StatusCode::OK, "{begun}");
+        let host = app.rig.timelines.host(begun["timeline"].as_str().unwrap()).await.unwrap();
+        let world = host.world.snapshot().await.unwrap();
+        assert_eq!(world.era.unwrap().id, "b");
+        assert_eq!((world.lens_weights.get(Lens::Charter), world.lens_weights.get(Lens::Ember)), (3, 0));
+
+        let unknown = json!({"key": Uuid::new_v4(), "title": "Ashfall", "name": "Deru", "tier": "x"});
+        let (code, _, _) = call(&app, Method::POST, "/api/begin", Some(&cookie), Some(unknown)).await;
+        assert!(code.is_client_error());
     }
 
     /// Spec test: POST /api/begin on a vault returns the timeline before the
@@ -2084,13 +2135,13 @@ mod tests {
     async fn serve_the_page_for_a_browser_probe() {
         struct NoVaults;
         impl crate::begin::Vaults for NoVaults {
-            fn names(&self) -> Vec<String> {
+            fn offers(&self) -> Vec<crate::begin::VaultOffer> {
                 vec![]
             }
-            fn open(&self, _: &str) -> anyhow::Result<crate::begin::VaultSeed> {
+            fn open(&self, _: &str, _: Option<&str>) -> anyhow::Result<crate::begin::VaultSeed> {
                 anyhow::bail!("no vault")
             }
-            fn evidence(&self, _: &str) -> anyhow::Result<Arc<dyn ghostlight::EvidenceSource>> {
+            fn evidence(&self, _: &str, _: Option<&str>) -> anyhow::Result<Arc<dyn ghostlight::EvidenceSource>> {
                 anyhow::bail!("no vault")
             }
         }

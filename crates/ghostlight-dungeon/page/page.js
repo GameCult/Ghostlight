@@ -178,9 +178,32 @@ async function beginView() {
   const vaults = status === 200 ? body.vaults || [] : [];
   const msg = el("div", {});
   if (status !== 200) msg.append(errorLine(body.error || "The lore list could not be read."));
-  let vault = vaults.length ? vaults[0] : "";
-  const choices = vaults.map((name, i) => el("label", { class: "choice" },
-    el("input", { type: "radio", name: "vault", value: name, checked: i === 0, onchange: () => { vault = name; } }), name));
+  const lenses = status === 200 ? body.lenses || [] : [];
+  let vault = vaults.length ? vaults[0].name : "";
+  let era = null;
+  // The era picker follows the vault choice; a vault with one era offers none.
+  const eraBox = el("div", {});
+  const drawEras = () => {
+    const chosen = vaults.find((v) => v.name === vault);
+    era = chosen ? chosen.default_era : null;
+    eraBox.replaceChildren(...(chosen && chosen.eras.length > 1 ? [el("label", {}, "Era"),
+      ...chosen.eras.map((e) => el("label", { class: "choice" },
+        el("input", { type: "radio", name: "era", value: e.id, checked: e.id === era, onchange: () => { era = e.id; } }),
+        el("span", {}, e.label, el("span", { class: "small blk" }, e.description))))] : []));
+  };
+  const choices = vaults.map((v, i) => el("label", { class: "choice" },
+    el("input", { type: "radio", name: "vault", value: v.name, checked: i === 0, onchange: () => { vault = v.name; drawEras(); } }), v.name));
+  drawEras();
+  // Each lens weighs what the world reaches for: 0 never, 5 most.
+  const weights = Object.fromEntries(lenses.map((l) => [l.id, 1]));
+  const lensRows = lenses.map((l) => {
+    const shown = el("span", { class: "n", "aria-live": "polite" }, "1");
+    const step = (by) => { weights[l.id] = Math.max(0, Math.min(5, weights[l.id] + by)); shown.textContent = String(weights[l.id]); };
+    return el("div", { class: "lens" },
+      el("span", { class: "what" }, el("b", {}, l.name), el("span", { class: "small blk" }, l.reaches_for)),
+      el("button", { class: "step", type: "button", "aria-label": "Less " + l.name, onclick: () => step(-1) }, "−"), shown,
+      el("button", { class: "step", type: "button", "aria-label": "More " + l.name, onclick: () => step(1) }, "+"));
+  });
   const title = el("input", { type: "text", id: "title", autocomplete: "off", value: LS.get("begin-title") || "" });
   const name = el("input", { type: "text", id: "name", autocomplete: "off", value: LS.get("begin-name") || "" });
   const brief = el("textarea", { id: "brief", rows: "3" });
@@ -188,7 +211,7 @@ async function beginView() {
   go.onclick = async () => {
     if (!title.value.trim() || !name.value.trim()) return msg.replaceChildren(errorLine("A world needs a title and your name in it."));
     go.disabled = true; msg.replaceChildren(el("p", { class: "note pulse" }, "Starting the world"));
-    const { status: s, body: b } = await post("begin", { key: beginKey, title: title.value.trim(), name: name.value.trim(), brief: brief.value.trim() || null, vault: vault || null });
+    const { status: s, body: b } = await post("begin", { key: beginKey, title: title.value.trim(), name: name.value.trim(), brief: brief.value.trim() || null, vault: vault || null, era: vault ? era : null, lenses: lenses.length ? weights : null });
     go.disabled = false;
     if (s === 200) { beginKey = null; LS.set("begin-title", title.value.trim()); LS.set("begin-name", name.value.trim()); return openTimeline(b.timeline); }
     const unknown = b.outcome === "unknown" || s === 0;
@@ -198,9 +221,11 @@ async function beginView() {
   show(el("h1", {}, "Begin a world"),
     el("label", {}, "1. Lore"),
     vaults.length ? choices : el("p", { class: "line info" }, "No vault has been imported on this server, so a world would start with no lore. Ask the host to import one."),
+    eraBox,
     el("label", { for: "title" }, "2. Name the world"), title,
     el("label", { for: "name" }, "3. What you are called in it"), name,
     el("label", { for: "brief" }, "4. Anything the storyteller should know (optional)"), brief,
+    lenses.length ? [el("label", {}, "5. What the world reaches for"), lensRows] : "",
     go, msg,
     el("p", { class: "small" }, "A world seeded from lore takes a few minutes. You can leave this page; it carries on."));
 }

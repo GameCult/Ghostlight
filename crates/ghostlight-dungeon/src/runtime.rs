@@ -673,6 +673,8 @@ mod tests {
                 name: "Deru".into(),
                 brief: None,
                 vault: Some(profile.clone()),
+                era: None,
+                lenses: None,
             },
         )
         .await

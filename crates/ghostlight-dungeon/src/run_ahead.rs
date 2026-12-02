@@ -30,12 +30,14 @@ pub(crate) async fn run_ahead(host: &TimelineHost, evidence: Arc<dyn EvidenceSou
     }
 }
 
-/// The evidence a timeline's elaborator reads: its bound snapshot's, or none
-/// for a world that began unseeded. A bound snapshot that cannot be reopened
-/// yields no evidence at all and no sweep, never a blind one.
+/// The evidence a timeline's elaborator reads: its bound snapshot's, for the
+/// era its world was pinned to, or none for a world that began unseeded. A
+/// bound snapshot that cannot be reopened, or a world that cannot be read,
+/// yields no evidence at all and no sweep, never a blind or era-blind one.
 pub(crate) async fn evidence_of(
     catalog: &Mutex<Catalog>,
     vaults: &dyn Vaults,
+    host: &TimelineHost,
     timeline: &str,
 ) -> Option<Arc<dyn EvidenceSource>> {
     let snapshot_id = {
@@ -43,15 +45,16 @@ pub(crate) async fn evidence_of(
         let world = catalog.world(&catalog.timeline(timeline)?.world_id)?;
         world.snapshot_id.clone()
     };
-    match snapshot_id {
-        None => Some(Arc::new(NullEvidenceSource)),
-        Some(id) => match vaults.evidence(&id) {
-            Ok(evidence) => Some(evidence),
-            Err(error) => {
-                tracing::warn!(%error, timeline, "a seeded timeline's snapshot could not be reopened");
-                None
-            }
-        },
+    let Some(id) = snapshot_id else {
+        return Some(Arc::new(NullEvidenceSource));
+    };
+    let era = host.world.snapshot().await.ok()?.era;
+    match vaults.evidence(&id, era.as_ref().map(|era| era.id.as_str())) {
+        Ok(evidence) => Some(evidence),
+        Err(error) => {
+            tracing::warn!(%error, timeline, "a seeded timeline's snapshot could not be reopened");
+            None
+        }
     }
 }
 
@@ -59,30 +62,12 @@ pub(crate) async fn evidence_of(
 mod tests {
     use super::*;
     use crate::{
-        begin::tests::{NoVaults, one_vault},
-        catalog::{Timeline, WorldRecord, timeline_id},
+        begin::{
+            BeginRequest, begin,
+            tests::{NoVaults, deferred_rig, one_vault, principal, request},
+        },
     };
-    use chrono::Utc;
     use uuid::Uuid;
-
-    async fn catalog_with(snapshot_id: Option<&str>) -> (tempfile::TempDir, Mutex<Catalog>, String) {
-        let directory = tempfile::tempdir().unwrap();
-        let mut catalog = Catalog::open(directory.path().join("catalog.cc")).unwrap();
-        let timeline = timeline_id(Uuid::new_v4());
-        catalog
-            .mint_timeline(
-                Some(WorldRecord {
-                    world_id: "w1".into(),
-                    title: "Ashfall".into(),
-                    owner: "alice".into(),
-                    snapshot_id: snapshot_id.map(str::to_owned),
-                    created_at: Utc::now(),
-                }),
-                Timeline { id: timeline.clone(), world_id: "w1".into(), parent: None },
-            )
-            .unwrap();
-        (directory, Mutex::new(catalog), timeline)
-    }
 
     /// A timeline's elaborator reads what its world was bound to: nothing
     /// for an unseeded world, the snapshot for a seeded one, and no evidence
@@ -91,11 +76,33 @@ mod tests {
     #[tokio::test]
     async fn the_evidence_of_a_timeline_is_its_bound_snapshots() {
         let vaults = one_vault();
-        let (_a, unseeded, timeline) = catalog_with(None).await;
-        assert!(evidence_of(&unseeded, &NoVaults, &timeline).await.is_some(), "an unseeded world reads none, and still sweeps");
-        let (_b, seeded, timeline) = catalog_with(Some("feedface")).await;
-        assert!(evidence_of(&seeded, vaults.as_ref(), &timeline).await.is_some());
-        assert!(evidence_of(&seeded, &NoVaults, &timeline).await.is_none(), "an unreadable snapshot is never swept blind");
-        assert!(evidence_of(&seeded, vaults.as_ref(), "timeline:00000000-0000-4000-8000-000000000000").await.is_none());
+        let rig = deferred_rig();
+        let alice = principal("alice");
+        let unseeded = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.scale, &alice, request(Uuid::new_v4(), None))
+            .await
+            .unwrap();
+        let host = rig.timelines.host(&unseeded.timeline).await.unwrap();
+        assert!(
+            evidence_of(&rig.catalog, &NoVaults, &host, &unseeded.timeline).await.is_some(),
+            "an unseeded world reads none, and still sweeps"
+        );
+        let seeded = begin(
+            &rig.catalog,
+            &rig.timelines,
+            vaults.as_ref(),
+            &rig.scale,
+            &alice,
+            BeginRequest { era: Some("b".into()), ..request(Uuid::new_v4(), Some("delvehold")) },
+        )
+        .await
+        .unwrap();
+        let host = rig.timelines.host(&seeded.timeline).await.unwrap();
+        assert!(evidence_of(&rig.catalog, vaults.as_ref(), &host, &seeded.timeline).await.is_some());
+        assert!(
+            evidence_of(&rig.catalog, &NoVaults, &host, &seeded.timeline).await.is_none(),
+            "an unreadable snapshot is never swept blind"
+        );
+        let stranger = "timeline:00000000-0000-4000-8000-000000000000";
+        assert!(evidence_of(&rig.catalog, vaults.as_ref(), &host, stranger).await.is_none());
     }
 }

@@ -67,3 +67,7 @@ textarea { resize: vertical; line-height: 1.5; }
 label.choice { text-transform: none; letter-spacing: 0; font: inherit; color: var(--text); margin: .4rem 0; }
 .older { text-align: center; }
 .older .btn { margin: .4rem 0; }
+.lens { display: flex; gap: .5rem; align-items: center; padding: .35rem 0; border-bottom: 1px solid var(--line); }
+.lens .what { flex: 1 1 auto; min-width: 0; }
+.lens .n { min-width: 1.5rem; text-align: center; font: 600 1.05rem var(--head); }
+.step { background: none; border: 1px solid var(--line); color: var(--text); border-radius: .5rem; min-width: 44px; min-height: 44px; font: 600 1.2rem var(--head); cursor: pointer; flex: none; }
