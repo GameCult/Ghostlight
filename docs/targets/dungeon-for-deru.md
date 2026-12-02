@@ -173,7 +173,8 @@ Playable first. Cuts 0, 1a and 1b touch disjoint files (connector lane;
 | `dungeon-connector-v4` (0) | Kernel connector lane on model-connector@edf2f8e, typed refusals and failures, usage reported, schema-limit check, live v4 call | none |
 | `dungeon-vault-snapshot` (1a) | Deterministic vault profiles and snapshots; evidence from snapshots only | none |
 | `dungeon-host-return` (1b) | Dungeon crate back without Eve: play table, Heimdall, catalog, timelines, Deru API | none |
-| `dungeon-deru-page` (1c) | Mobile-first page, Idunn recipe with LoadCredential, deploy, Deru plays one session on one vault | 0, 1a, 1b |
+| `dungeon-seeded-begin` (1b2) | Snapshots behind `Vaults`; vault Begin declares one root jurisdiction `start` and targets Person 8, Institution 2, Population 1 (the kernel splits targets only across declared roots, so none means no deficit and an empty world); 2 seed sessions, then Active elaboration with snapshot evidence fills the rest; rebased on the v4 lane | 0, 1a, 1b |
+| `dungeon-deru-page` (1c, r2) | Mobile-first page, Idunn recipe with LoadCredential, recomputed state contract and drift test, loopback invites, deploy, Deru plays one session on one vault | 1b2 |
 | `dungeon-spawn-destination` (2) | Spawn chooser at Begin, destination chooser in play | 1c |
 | `dungeon-run-ahead` (3) | Focus-ordered, budgeted elaboration sweep ahead of the player | 2 |
 | `dungeon-attitude-state` (4) | Typed opinion modifiers, prejudice keyed on believed traits, seeded at elaboration | 0 |
