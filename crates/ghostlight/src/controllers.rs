@@ -4967,14 +4967,14 @@ impl SelectedDecision {
             ("present", Value::Array(self.present_labels())),
             ("exits", Value::Array(self.narrator_exits())),
             ("material", self.projector_material()),
-            ("holdings", self.projector_holdings()),
-            ("dependencies", self.projector_dependencies()),
-            ("authority", self.projector_authority()),
-            ("offices_held", self.projector_offices(&self.subject.offices_held)),
-            ("offices_granted", self.projector_offices(&self.subject.offices_granted)),
-            ("redress", self.projector_redress()),
-            ("commitments", self.projector_commitments()),
-            ("pressures", self.projector_pressures()),
+            ("holdings", Value::Array(self.projector_holdings())),
+            ("dependencies", Value::Array(self.projector_dependencies())),
+            ("authority", Value::Array(self.projector_authority())),
+            ("offices_held", Value::Array(self.projector_offices(&self.subject.offices_held))),
+            ("offices_granted", Value::Array(self.projector_offices(&self.subject.offices_granted))),
+            ("redress", Value::Array(self.projector_redress())),
+            ("commitments", Value::Array(self.projector_commitments())),
+            ("pressures", Value::Array(self.projector_pressures())),
         ];
         let present: serde_json::Map<String, Value> = fields
             .into_iter()
