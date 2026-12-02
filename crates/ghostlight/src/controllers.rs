@@ -14517,7 +14517,8 @@ mod tests {
                 &format!("refused-{call}"),
             )
         }));
-        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let store = fresh_store();
+        let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         for _ in 0..crate::elaboration::MAX_REFUSALS {
             let report = runner.sweep(pool(1), 1).await.unwrap();
             assert_eq!(report.rejected, 1, "{report:?}");
