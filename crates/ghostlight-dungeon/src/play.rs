@@ -1368,7 +1368,8 @@ impl PlayTable {
         let play = PlayPort::new(world.clone());
         let store_path = store_path.as_ref().to_path_buf();
         let store = PlayTurnStore::open(&store_path)?;
-        let log = TurnLog::open(store_path.with_file_name("turn-log-v1.cc"))?;
+        // Beside the play row, named from it: one log per play store.
+        let log = TurnLog::open(store_path.with_extension("turn-log.cc"))?;
         Ok(Self {
             play,
             world,

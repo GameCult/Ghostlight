@@ -1915,6 +1915,19 @@ Smoke leans from the chimneys of the low town beyond it. A woman at the toll hut
             output("r2", vec![call_event("c2", END_TURN_TOOL, json!({}))]),
             output("proj-1", vec![text_event("You take the lower road, and the dogs do not bark.")]),
         ];
+        // "long": forty closed turns, enough to page the scrollback past one page.
+        let script = if std::env::var("GHOSTLIGHT_PROBE_MODE").as_deref() == Ok("long") {
+            (0..40)
+                .flat_map(|n| {
+                    [
+                        output(&format!("r{n}"), vec![call_event(&format!("c{n}"), END_TURN_TOOL, json!({}))]),
+                        output(&format!("p{n}"), vec![text_event(&format!("Narration {n}: the road goes on, and so do you."))]),
+                    ]
+                })
+                .collect()
+        } else {
+            script
+        };
         let mut app = if seeding { app_over(deferred_rig(), &["alice"]).await } else { app(script, &["alice"]).await };
         if !seeding {
             app.state.vaults = Arc::new(NoVaults);
