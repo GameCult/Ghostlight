@@ -75,8 +75,8 @@ pub enum VaultError {
 /// machinery is never lore: a file named `AGENTS.md`, `CLAUDE.md` or `README.md`
 /// (any case, any depth) is always skipped.
 ///
-/// Production profiles are the table in the ignored `real_vaults_build` test at
-/// the foot of this file; a profile is data and nothing else owns one.
+/// Production profiles are `PRODUCTION_VAULTS` below; a profile is data and
+/// nothing else owns one.
 ///
 /// `root` is machine-local: it locates the files and is deliberately not part of
 /// the snapshot id nor carried into the snapshot, so one vault imported on two
@@ -100,6 +100,66 @@ pub struct VaultProfile {
     pub scope: String,
 }
 
+/// A vault production serves: its name, its root under the host's vault base,
+/// and what is never lore. The one place a production profile is written; the
+/// base directory is the host's own, so the same table builds on a workstation
+/// and on a server.
+struct ProductionVault {
+    name: &'static str,
+    root: &'static str,
+    exclude: &'static [&'static str],
+}
+
+const PRODUCTION_VAULTS: [ProductionVault; 4] = [
+    ProductionVault {
+        name: "aetheria",
+        root: "AetheriaLore/Aetheria",
+        exclude: &[
+            "Brainstorming",
+            "Game Design",
+            "Spoilers.md",
+            "static",
+            "Stories/How Branching Stories Are Made.md",
+            "Stories/*/Coordinator Strategy.md",
+            "Stories/*/Branch Map.md",
+        ],
+    },
+    // Eusocial Interbeing is the Zyphos setting (ruling vault-profile-zyphos);
+    // the Zyphos repository around it is machinery.
+    ProductionVault {
+        name: "zyphos",
+        root: "Zyphos/Eusocial Interbeing",
+        exclude: &["Game Design", "Inspirations"],
+    },
+    ProductionVault {
+        name: "delvehold",
+        root: "Delvehold/Delvehold",
+        exclude: &["Game Design", "Documentation"],
+    },
+    ProductionVault {
+        name: "avatar",
+        root: "Avatar",
+        exclude: &[],
+    },
+];
+
+/// The names of the vaults production serves.
+pub fn production_vault_names() -> impl Iterator<Item = &'static str> {
+    PRODUCTION_VAULTS.iter().map(|vault| vault.name)
+}
+
+/// The production profile of `name`, rooted under `base`, or `None` for a name
+/// production does not serve.
+pub fn production_profile(name: &str, base: &Path) -> Option<VaultProfile> {
+    let vault = PRODUCTION_VAULTS.iter().find(|vault| vault.name == name)?;
+    Some(VaultProfile {
+        name: vault.name.into(),
+        root: base.join(vault.root),
+        exclude: vault.exclude.iter().map(|text| (*text).to_owned()).collect(),
+        ..VaultProfile::default()
+    })
+}
+
 /// The sha256, as lowercase hex, of the canonical encoding of the profile and
 /// the sorted `(path, sha256)` pairs of its admitted notes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,6 +169,16 @@ pub struct SnapshotId(String);
 impl SnapshotId {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The id a stored name spells: sixty-four lowercase hex digits, nothing
+    /// that could name another path.
+    pub fn parse(text: &str) -> Result<Self, VaultError> {
+        if text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(VaultError::Corrupt)
+        }
     }
 }
 
@@ -335,6 +405,52 @@ impl VaultSnapshot {
         read
     }
 
+    /// Records this snapshot as the one `profile`'s last import produced: the
+    /// file `<profile>.current` in the store holds its id. The server reads
+    /// this pointer and never a vault directory; only an importer writes it.
+    pub fn record_current(&self, directory: &Path) -> Result<(), VaultError> {
+        let path = current_path(directory, &self.profile.name)?;
+        let partial = directory.join(format!("{}.current.{}.partial", self.profile.name, unique_suffix()));
+        let written = std::fs::write(&partial, self.id.as_str())
+            .and_then(|()| std::fs::rename(&partial, &path).or_else(|_| {
+                let _ = std::fs::remove_file(&path);
+                std::fs::rename(&partial, &path)
+            }))
+            .map_err(|_| VaultError::Store);
+        let _ = std::fs::remove_file(&partial);
+        written
+    }
+
+    /// The id the last import of `profile` recorded in `directory`.
+    pub fn current_id(directory: &Path, profile: &str) -> Result<SnapshotId, VaultError> {
+        let text = std::fs::read_to_string(current_path(directory, profile)?)
+            .map_err(|_| VaultError::NotImported)?;
+        SnapshotId::parse(text.trim())
+    }
+
+    /// A deterministic premise for a seed given no brief: the first
+    /// `MAX_EXCERPT_CHARS` of the vault's entry note. The entry note is the
+    /// shallowest `index` note, else the shallowest note named for the
+    /// vault's scope or title, else the first note by path; a vault of no
+    /// notes has none.
+    pub fn premise(&self) -> Option<String> {
+        let depth = |note: &&SnapshotNote| note.reference.matches('/').count();
+        let stem = |note: &SnapshotNote| {
+            Path::new(&note.reference)
+                .file_stem()
+                .map(|value| value.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        let entry = self
+            .notes
+            .iter()
+            .filter(|note| stem(note) == "index")
+            .min_by_key(|note| depth(note))
+            .or_else(|| self.notes.iter().min_by_key(|note| depth(note)))?;
+        let text: String = entry.body.trim().chars().take(MAX_EXCERPT_CHARS).collect();
+        (!text.is_empty()).then_some(text)
+    }
+
     fn read_row(copy: &Path, id: &SnapshotId) -> Result<Self, VaultError> {
         let store = OwnedRedbMessagePackBackingStore::new(copy).map_err(|_| VaultError::Corrupt)?;
         let rows = store.pull_all().map_err(|_| VaultError::Corrupt)?;
@@ -363,6 +479,17 @@ fn unique_suffix() -> String {
 }
 
 /// The lock file the store leaves beside the file it opened.
+/// `<profile>.current` in a store directory. A profile name is lowercase
+/// ASCII letters, digits and hyphens: it is a file name and never a path.
+fn current_path(directory: &Path, profile: &str) -> Result<PathBuf, VaultError> {
+    if profile.is_empty()
+        || !profile.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        return Err(VaultError::NotImported);
+    }
+    Ok(directory.join(format!("{profile}.current")))
+}
+
 fn sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
@@ -1683,37 +1810,76 @@ mod tests {
         ));
     }
 
+    /// The import records which snapshot a profile last produced; the server
+    /// reads that record and nothing else. A name that is not a file name, or a
+    /// record that is not an id, is refused.
+    #[test]
+    fn an_import_records_its_snapshot_as_the_profiles_current_one() {
+        let vault = fixture();
+        let built = snapshot(vault.path());
+        let store = tempfile::tempdir().unwrap();
+        built.import_into(store.path()).unwrap();
+        assert!(matches!(
+            VaultSnapshot::current_id(store.path(), "fixture"),
+            Err(VaultError::NotImported)
+        ));
+        built.record_current(store.path()).unwrap();
+        built.record_current(store.path()).unwrap();
+        assert_eq!(&VaultSnapshot::current_id(store.path(), "fixture").unwrap(), built.id());
+        for name in ["", "../fixture", "Fixture", "a/b"] {
+            assert!(
+                matches!(VaultSnapshot::current_id(store.path(), name), Err(VaultError::NotImported)),
+                "{name:?}"
+            );
+        }
+        std::fs::write(store.path().join("fixture.current"), "../../etc/passwd").unwrap();
+        assert!(matches!(
+            VaultSnapshot::current_id(store.path(), "fixture"),
+            Err(VaultError::Corrupt)
+        ));
+    }
+
+    /// The seed's premise is the shallowest index note's opening, bounded.
+    #[test]
+    fn the_premise_is_the_entry_notes_opening() {
+        let vault = fixture();
+        assert_eq!(snapshot(vault.path()).premise().as_deref(), Some("Public index."));
+        let long = tempfile::tempdir().unwrap();
+        write(long.path(), "Zed.md", &"x".repeat(MAX_EXCERPT_CHARS + 50));
+        assert_eq!(snapshot(long.path()).premise().unwrap().chars().count(), MAX_EXCERPT_CHARS);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(snapshot(empty.path()).premise(), None);
+    }
+
+    /// The production table is the one place a profile is written: Zyphos is
+    /// Eusocial Interbeing without its design and inspiration folders, and
+    /// every name is a valid pointer name.
+    #[test]
+    fn the_production_table_names_four_vaults_rooted_under_the_hosts_base() {
+        let base = Path::new("/vaults");
+        assert_eq!(
+            production_vault_names().collect::<Vec<_>>(),
+            ["aetheria", "zyphos", "delvehold", "avatar"]
+        );
+        let zyphos = production_profile("zyphos", base).unwrap();
+        assert_eq!(zyphos.root, base.join("Zyphos/Eusocial Interbeing"));
+        assert_eq!(zyphos.exclude, ["Game Design", "Inspirations"]);
+        assert!(production_profile("nowhere", base).is_none());
+        let store = Path::new("/store");
+        for name in production_vault_names() {
+            assert!(current_path(store, name).is_ok(), "{name}");
+        }
+    }
+
     /// Real vaults, read-only. `GHOSTLIGHT_VAULT_SMOKE` names a directory that
-    /// holds byte-for-byte copies of `AetheriaLore`, `Zyphos` and `Delvehold`.
+    /// holds byte-for-byte copies of `AetheriaLore`, `Zyphos`, `Delvehold` and
+    /// `Avatar`, laid out as the production table's roots expect.
     #[test]
     #[ignore = "needs the real vaults"]
     fn real_vaults_build() {
         let base = PathBuf::from(std::env::var("GHOSTLIGHT_VAULT_SMOKE").unwrap());
-        let cases = [
-            (
-                "aetheria",
-                "AetheriaLore/Aetheria",
-                vec![
-                    "Brainstorming",
-                    "Game Design",
-                    "Spoilers.md",
-                    "static",
-                    "Stories/How Branching Stories Are Made.md",
-                    "Stories/*/Coordinator Strategy.md",
-                    "Stories/*/Branch Map.md",
-                ],
-            ),
-            ("zyphos", "Zyphos/Eusocial Interbeing", vec!["Game Design", "Inspirations"]),
-            ("delvehold", "Delvehold/Delvehold", vec!["Game Design", "Documentation"]),
-            ("avatar", "Avatar", vec![]),
-        ];
-        for (name, relative, exclude) in cases {
-            let profile = VaultProfile {
-                name: name.into(),
-                root: base.join(relative),
-                exclude: exclude.into_iter().map(str::to_owned).collect(),
-                ..VaultProfile::default()
-            };
+        for name in production_vault_names() {
+            let profile = production_profile(name, &base).unwrap();
             let built = VaultSnapshot::build(&profile).unwrap();
             let again = VaultSnapshot::build(&profile).unwrap();
             assert_eq!(built.id(), again.id());

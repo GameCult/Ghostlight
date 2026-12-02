@@ -328,7 +328,7 @@ pub trait EvidenceSource: Send + Sync {
 /// structure and operate on it, but cannot mint quantity, because `admit`
 /// requires a listed reference and there are none. Creation of quantity without
 /// provenance should be impossible, not merely discouraged.
-pub(crate) struct NullEvidenceSource;
+pub struct NullEvidenceSource;
 
 #[async_trait]
 impl EvidenceSource for NullEvidenceSource {
@@ -634,8 +634,9 @@ impl ElaborationRunner {
 
     /// One sweep: one snapshot, one read of the store's in-flight sessions, one
     /// claim set, and one session per entry. One permit per session for its
-    /// whole step, from the ceiling the caller owns. The library holds no
-    /// concurrency number of its own.
+    /// whole step, from the ceiling the caller owns, and at most `max_sessions`
+    /// sessions start, in claim order: the rest of the demand waits for the
+    /// next sweep. The library holds no concurrency or spend number of its own.
     ///
     /// The claim set is the only set of sessions alive only while one sweep
     /// runs at a time. The caller's loop awaits each sweep; nothing here guards
@@ -646,7 +647,11 @@ impl ElaborationRunner {
     /// returned such an error. A session that panics is that same error: its
     /// siblings finish, nothing starts after it, and it is returned. Any other
     /// error ends only its own session.
-    pub async fn sweep(&self, permits: Arc<Semaphore>) -> Result<(), ControllerError> {
+    pub async fn sweep(
+        &self,
+        permits: Arc<Semaphore>,
+        max_sessions: usize,
+    ) -> Result<(), ControllerError> {
         let snapshot = self.mailbox.snapshot().await.map_err(snapshot_error)?;
         if snapshot.phase != WorldPhase::Active {
             return Ok(());
@@ -658,7 +663,7 @@ impl ElaborationRunner {
         // it before it starts the session that permit admits.
         let stopped = Arc::new(AtomicBool::new(false));
         let mut running = JoinSet::new();
-        for (command_id, session) in entries {
+        for (command_id, session) in entries.into_iter().take(max_sessions) {
             if stopped.load(Ordering::SeqCst) {
                 break;
             }

@@ -3231,14 +3231,15 @@ impl ControllerRunner {
         })
     }
 
-    /// The authoring lane, built from the same ports the decision lanes use.
-    /// `NullEvidenceSource` is what production supplies until a retrieval organ
-    /// lands; the bound that buys is stated where the source is defined.
-    pub fn elaborator(&self) -> ElaborationRunner {
+    /// The authoring lane, built from the same ports the decision lanes use,
+    /// reading the evidence the caller's timeline is bound to. A world with no
+    /// vault passes `NullEvidenceSource`, whose bound is stated where it is
+    /// defined; there is no mode flag choosing between them.
+    pub fn elaborator(&self, evidence: Arc<dyn EvidenceSource>) -> ElaborationRunner {
         ElaborationRunner::new(
             self.elaboration.clone(),
             Arc::clone(&self.inference),
-            Arc::new(NullEvidenceSource),
+            evidence,
             Arc::clone(&self.work),
             self.models.elaborator.clone(),
         )
@@ -3248,8 +3249,7 @@ impl ControllerRunner {
     /// same work store. The port is not one this runner holds: it carries the
     /// owner's verified evidence and therefore belongs to the request that
     /// asked for the work, and the evidence source is supplied by that request
-    /// too. `NullEvidenceSource` stays the elaborator's; there is no mode flag
-    /// choosing between them.
+    /// too.
     pub fn seeder(
         &self,
         port: SeedPort,
@@ -14272,7 +14272,7 @@ mod tests {
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
 
         port.entered.acquire_many(2).await.unwrap().forget();
@@ -14331,7 +14331,7 @@ mod tests {
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
 
         for _ in 0..2 {
@@ -14371,7 +14371,7 @@ mod tests {
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
 
         store.listed.acquire().await.unwrap().forget();
@@ -14411,7 +14411,7 @@ mod tests {
         let port = Arc::new(port);
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(permits).await.unwrap();
+        runner.sweep(permits, usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1);
         assert_eq!(*port.free_while_inferring.lock().unwrap(), vec![1]);
         assert_eq!(elaboration_commands(store.custody_probe().await.unwrap()), 1);
@@ -14447,7 +14447,7 @@ mod tests {
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(2)).await.unwrap();
+        runner.sweep(pool(2), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1, "the nested boundary was claimed more than once");
         assert_eq!(store.work.lock().unwrap().len(), 1);
         drop(runner);
@@ -14473,7 +14473,7 @@ mod tests {
         }));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(2)).await.unwrap();
+        runner.sweep(pool(2), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1, "one deficit, one session");
         let first: Vec<CommandId> = store.work.lock().unwrap().keys().copied().collect();
         assert_eq!(first.len(), 1);
@@ -14481,7 +14481,7 @@ mod tests {
         assert!(snapshot.subjects.iter().any(|subject| subject.label == "Sere p1"));
         assert!(snapshot.boundaries.is_empty());
 
-        runner.sweep(pool(2)).await.unwrap();
+        runner.sweep(pool(2), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2, "the second ancestry ran no new session");
         let stored = store.work.lock().unwrap();
         assert_eq!(stored.len(), 2, "the committed row was adopted");
@@ -14523,7 +14523,7 @@ mod tests {
         let recording = fresh_store();
         let store = ListingProbe::over(recording.clone());
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(permits.clone()).await.unwrap();
+        runner.sweep(permits.clone(), usize::MAX).await.unwrap();
         assert_eq!(store.listings.load(Ordering::SeqCst), 0, "a Draft world's listing was read");
         assert_eq!(port.calls(), 0, "a Draft world reached the provider");
         assert!(recording.work.lock().unwrap().is_empty(), "a Draft world gained a row");
@@ -14644,7 +14644,7 @@ mod tests {
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 1, "the uncovered boundary ran no session");
         let stored = store.work.lock().unwrap();
         assert_eq!(stored.len(), 1);
@@ -14677,7 +14677,7 @@ mod tests {
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(2)).await.expect("a retryable fault ended the sweep");
+        runner.sweep(pool(2), usize::MAX).await.expect("a retryable fault ended the sweep");
         assert_eq!(port.calls(), 2);
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(place_labelled(&snapshot, "The Shed on The Far Road").is_some());
@@ -14711,7 +14711,7 @@ mod tests {
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2, "the deficit and the uncovered boundary are two sessions");
         let stored = store.work.lock().unwrap();
         let sessions: Vec<ElaboratorSession> = stored.values().map(recorded_session).collect();
@@ -14757,7 +14757,7 @@ mod tests {
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(1)).await.expect("a retryable fault ended the sweep");
+        runner.sweep(pool(1), usize::MAX).await.expect("a retryable fault ended the sweep");
         assert_eq!(port.calls(), 2, "no session started after a retryable fault");
         let snapshot = mailbox.snapshot().await.unwrap();
         assert_eq!(snapshot.boundaries.len(), 1, "the second session did not commit");
@@ -14820,7 +14820,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let sweep = tokio::spawn(async move { runner.sweep(pool(2)).await });
+        let sweep = tokio::spawn(async move { runner.sweep(pool(2), usize::MAX).await });
         port.faulted.acquire().await.unwrap().forget();
         port.release.add_permits(1);
         let result = sweep.await.unwrap();
@@ -14856,7 +14856,7 @@ mod tests {
             ))
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let Err(error) = runner.sweep(pool(1)).await else {
+        let Err(error) = runner.sweep(pool(1), usize::MAX).await else {
             panic!("a quarantine-class fault did not end the sweep with an error");
         };
         assert!(error.requires_quarantine(), "{error:?}");
@@ -14938,7 +14938,7 @@ mod tests {
         let sweep = tokio::spawn({
             let runner = runner.clone();
             let permits = permits.clone();
-            async move { runner.sweep(permits).await }
+            async move { runner.sweep(permits, usize::MAX).await }
         });
         port.panicking.acquire().await.unwrap().forget();
         port.release.add_permits(1);
@@ -14956,7 +14956,7 @@ mod tests {
         assert_eq!(port.calls.load(Ordering::SeqCst), 2);
         assert_eq!(permits.available_permits(), 2, "a permit outlived its session");
 
-        runner.sweep(permits.clone()).await.expect("the sweep after a panic did not run");
+        runner.sweep(permits.clone(), usize::MAX).await.expect("the sweep after a panic did not run");
         assert_eq!(port.calls.load(Ordering::SeqCst), 3);
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(snapshot.boundaries.is_empty());
@@ -14985,7 +14985,7 @@ mod tests {
         }));
         let permits = pool(1);
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let Err(error) = runner.sweep(permits.clone()).await else {
+        let Err(error) = runner.sweep(permits.clone(), usize::MAX).await else {
             panic!("a panicking session did not end the sweep with an error");
         };
         assert!(error.requires_quarantine(), "{error:?}");
@@ -15018,7 +15018,7 @@ mod tests {
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         let (first_id, refused) = {
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 1);
@@ -15039,7 +15039,7 @@ mod tests {
             "the tick did not move the ancestry"
         );
 
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2, "the refused round was repeated or skipped");
         {
             let journal = store.journal.lock().unwrap();
@@ -15095,7 +15095,7 @@ mod tests {
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         let command_id = {
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 1);
@@ -15123,7 +15123,7 @@ mod tests {
         assert_eq!(after.revision, before.revision + 2);
         assert_eq!(after.boundaries, before.boundaries, "the commits moved the boundary");
 
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(port.calls(), 2);
         {
             let journal = store.journal.lock().unwrap();
@@ -15160,7 +15160,7 @@ mod tests {
         );
         let refusing = Arc::new(SweepPort::new(|call, _| refused_round(call)));
         let runner = sweep_runner(&mailbox, refusing.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         drop(runner);
         let ControllerWork::Elaboration(ElaborationCheckpoint::ElaboratorInFlight {
             command_id,
@@ -15203,7 +15203,7 @@ mod tests {
 
         let idle = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let runner = sweep_runner(&mailbox, idle.clone(), store.clone());
-        runner.sweep(pool(1)).await.unwrap();
+        runner.sweep(pool(1), usize::MAX).await.unwrap();
         assert_eq!(idle.calls(), 0, "the ready row ran a new inference");
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(snapshot.boundaries.is_empty(), "the ready row was not submitted");
@@ -15298,13 +15298,13 @@ mod tests {
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        let mut results = vec![runner.sweep(pool(1)).await];
+        let mut results = vec![runner.sweep(pool(1), usize::MAX).await];
         for tick in 1..=5 {
             mailbox
                 .submit_clock(CommandId::new(), TickMinutes::new(60).unwrap())
                 .await
                 .unwrap();
-            results.push(runner.sweep(pool(1)).await);
+            results.push(runner.sweep(pool(1), usize::MAX).await);
             assert_eq!(port.calls(), tick + 1, "tick {tick}: one inference per sweep");
             assert_eq!(
                 store.journal.lock().unwrap().work.len(),
@@ -15366,7 +15366,7 @@ mod tests {
             let other_id = *store.journal.lock().unwrap().work.keys().next().unwrap();
             let other_bytes = row_payload(&store, other_id).unwrap();
 
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             assert_eq!(port.calls(), 2, "the entry built no fresh session");
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 2, "the other jurisdiction's row was adopted");
@@ -15399,7 +15399,7 @@ mod tests {
                 Arc::new(SweepPort::new(|call, _| refused_round(call))),
                 scratch.clone(),
             );
-            foreign_runner.sweep(pool(1)).await.unwrap();
+            foreign_runner.sweep(pool(1), usize::MAX).await.unwrap();
             drop(foreign_runner);
             drop(foreign_mailbox);
             foreign_task.await.unwrap();
@@ -15457,7 +15457,7 @@ mod tests {
             let foreign_bytes = row_payload(&store, command_id).unwrap();
             let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
             let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             assert_eq!(port.calls(), 1, "the entry built no fresh session");
             assert_eq!(store.journal.lock().unwrap().work.len(), 2, "the foreign row was adopted");
             assert_eq!(
@@ -15480,7 +15480,7 @@ mod tests {
                     .unwrap(),
             );
             let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             let finished = {
                 let journal = store.journal.lock().unwrap();
                 let (id, work) = journal.work.iter().next().unwrap();
@@ -15495,7 +15495,7 @@ mod tests {
                 .submit_clock(CommandId::new(), TickMinutes::new(60).unwrap())
                 .await
                 .unwrap();
-            runner.sweep(pool(1)).await.unwrap();
+            runner.sweep(pool(1), usize::MAX).await.unwrap();
             assert_eq!(port.calls(), 2, "the finished row was adopted in place of a fresh session");
             assert_eq!(store.journal.lock().unwrap().work.len(), 2);
             assert_eq!(row_payload(&store, finished).unwrap(), finished_bytes);
@@ -17685,7 +17685,7 @@ mod tests {
             models().elaborator,
         );
         elaborator
-            .sweep(Arc::new(tokio::sync::Semaphore::new(1)))
+            .sweep(Arc::new(tokio::sync::Semaphore::new(1)), usize::MAX)
             .await
             .unwrap();
         drop(elaborator);
