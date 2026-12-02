@@ -14,7 +14,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -49,6 +49,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/play", post(play))
         .route("/api/turn/{timeline}", get(turn))
         .route("/api/turn/{timeline}/stream", get(turn_stream))
+        .route("/api/history/{timeline}", get(history))
         .route("/api/auth/begin", post(auth_begin))
         .route("/api/auth/complete", post(auth_complete))
         .route("/api/auth/logout", post(auth_logout))
@@ -91,6 +92,7 @@ pub(crate) fn turn_view_json(timeline: &str, view: Option<&PlayTurnView>) -> Val
             "question": question,
             "refusal": view.refusal,
             "fault": view.fault.then_some(PLAY_FAULT_LINE),
+            "text": view.player_text,
             "resolving": view.run_in_progress,
             "continue_hint": (view.state == PlayTurnState::Running && !view.run_in_progress)
                 .then_some(CONTINUE_HINT),
@@ -277,6 +279,10 @@ struct PlayBody {
     /// The token of the question this text answers, as the turn view showed it.
     #[serde(default)]
     answers: Option<String>,
+    /// The log entry (`seq`) this text retries. The new entry names it; the
+    /// old one stays.
+    #[serde(default)]
+    retry_of: Option<u64>,
 }
 
 async fn play(
@@ -340,6 +346,12 @@ async fn play(
             Some(question.id.clone())
         }
     };
+    if let Some(seq) = body.retry_of
+        && !host.play.logged(seq).await
+    {
+        return refuse(StatusCode::CONFLICT, "that turn is not in the history");
+    }
+    let retry_of = body.retry_of;
     let admission = match host
         .play
         .admit(body.key, PlayRequest { text: body.text, answers })
@@ -361,6 +373,9 @@ async fn play(
         Admission::Replayed { .. } => return reply(StatusCode::OK, json!({"outcome": "replayed"})),
         Admission::Spawn(admitted) => admitted,
     };
+    if let Some(seq) = retry_of {
+        host.play.note_retry(&admitted, seq);
+    }
     let _ = host.changes.send(());
     let spawned = host.clone();
     let state = state.clone();
@@ -423,6 +438,50 @@ async fn turn(
         }
         Err(response) => response,
     }
+}
+
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    /// Read the entries older than this `seq`; the newest page when absent.
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+const HISTORY_PAGE: usize = 30;
+const HISTORY_PAGE_MAX: usize = 100;
+
+/// The signed-in account's own turn log for one timeline, a page at a time,
+/// oldest first so the newest entry is last. `owned_host` refuses any
+/// timeline the account does not own, so another account's log is unreachable.
+async fn history(
+    Path(timeline): Path<String>,
+    Query(query): Query<HistoryQuery>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    let host = match owned_host(&headers, &state, &timeline).await {
+        Ok(host) => host,
+        Err(response) => return response,
+    };
+    let limit = query.limit.unwrap_or(HISTORY_PAGE).clamp(1, HISTORY_PAGE_MAX);
+    let page = match host.play.history(query.before, limit).await {
+        Ok(page) => page,
+        Err(error) => {
+            tracing::error!(%error, %timeline, "the turn log could not be read");
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "the turn history could not be read");
+        }
+    };
+    let entries: Vec<Value> = page
+        .entries
+        .into_iter()
+        .map(|(entry, superseded_by)| {
+            let mut value = serde_json::to_value(entry).expect("a log entry is plain data");
+            value["superseded_by"] = json!(superseded_by);
+            value
+        })
+        .collect();
+    reply(StatusCode::OK, json!({"timeline": timeline, "entries": entries, "older": page.older}))
 }
 
 async fn turn_stream(
@@ -933,6 +992,142 @@ mod tests {
         )
         .await;
         (status, body)
+    }
+
+    async fn history_of(app: &App, cookie: &str, timeline: &str, query: &str) -> (StatusCode, Value) {
+        let (status, _, body) = call(app, Method::GET, &format!("/api/history/{timeline}{query}"), Some(cookie), None).await;
+        (status, body)
+    }
+
+    async fn play_and_settle(app: &App, cookie: &str, timeline: &str, text: &str, answers: Option<&str>) -> Value {
+        let (status, body) = play_text(app, cookie, timeline, text, answers).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled_turn(app, cookie, timeline).await
+    }
+
+    #[tokio::test]
+    async fn the_history_keeps_every_turn_newest_last_and_pages_backwards() {
+        let mut script = vec![];
+        for n in 0..3 {
+            script.push(output(&format!("r{n}"), vec![call_event(&format!("c{n}"), END_TURN_TOOL, json!({}))]));
+            script.push(output(&format!("p{n}"), vec![text_event(&format!("Story number {n}."))]));
+        }
+        let app = app(script, &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_one(&app, &cookie).await;
+        let (_, empty) = history_of(&app, &cookie, &timeline, "").await;
+        assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
+        let texts = ["  I open the door.  ", "I step in.", "I light a lamp."];
+        for text in texts {
+            play_and_settle(&app, &cookie, &timeline, text, None).await;
+        }
+        let (status, all) = history_of(&app, &cookie, &timeline, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = all["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        for (n, entry) in entries.iter().enumerate() {
+            assert_eq!(entry["seq"], n as u64 + 1, "oldest first, newest last");
+            assert_eq!(entry["text"], texts[n], "the text exactly as sent");
+            assert_eq!(entry["narration"], format!("Story number {n}."));
+            assert_eq!(entry["status"], "committed");
+            assert!(entry["world_revision"].is_u64(), "{entry}");
+            assert!(entry["retry_of"].is_null() && entry["superseded_by"].is_null());
+        }
+        assert!(all["older"].is_null());
+        let (_, newest) = history_of(&app, &cookie, &timeline, "?limit=2").await;
+        let seqs: Vec<u64> = newest["entries"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, [2, 3]);
+        let (_, oldest) = history_of(&app, &cookie, &timeline, &format!("?limit=2&before={}", newest["older"])).await;
+        assert_eq!(oldest["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(oldest["entries"][0]["text"], texts[0]);
+        assert!(oldest["older"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_question_and_its_answer_are_two_entries() {
+        let script = vec![
+            output("r0", vec![call_event("c0", ASK_PLAYER_TOOL, json!({"question": "Which way?"}))]),
+            output("r1", vec![call_event("c1", END_TURN_TOOL, json!({}))]),
+            output("proj-0", vec![text_event("You choose.")]),
+        ];
+        let app = app(script, &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_one(&app, &cookie).await;
+        let view = play_and_settle(&app, &cookie, &timeline, "A crossroads.", None).await;
+        let token = view["turn"]["question"]["token"].as_str().unwrap().to_owned();
+        play_and_settle(&app, &cookie, &timeline, "left", Some(&token)).await;
+        let (_, log) = history_of(&app, &cookie, &timeline, "").await;
+        let entries = log["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{log}");
+        assert_eq!((entries[0]["status"].as_str(), entries[0]["question"].as_str()), (Some("asked"), Some("Which way?")));
+        assert_eq!(entries[0]["text"], "A crossroads.");
+        assert_eq!((entries[1]["status"].as_str(), entries[1]["text"].as_str()), (Some("committed"), Some("left")));
+        assert_eq!(entries[1]["narration"], "You choose.");
+        assert_eq!(entries[0]["turn_id"], entries[1]["turn_id"]);
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_a_new_entry_and_the_faulted_one_stays_marked_superseded() {
+        let app = app(vec![], &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_one(&app, &cookie).await;
+        play_and_settle(&app, &cookie, &timeline, "I knock.", None).await;
+        let (status, _, body) = call(
+            &app,
+            Method::POST,
+            "/api/play",
+            Some(&cookie),
+            Some(json!({"timeline": timeline, "key": Uuid::new_v4(), "text": "x", "retry_of": 99})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, _, _) = call(
+            &app,
+            Method::POST,
+            "/api/play",
+            Some(&cookie),
+            Some(json!({"timeline": timeline, "key": Uuid::new_v4(), "text": "I knock.", "retry_of": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        for _ in 0..200 {
+            if history_of(&app, &cookie, &timeline, "").await.1["entries"].as_array().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (_, log) = history_of(&app, &cookie, &timeline, "").await;
+        let entries = log["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{log}");
+        assert_eq!(entries[0]["status"], "faulted");
+        assert_eq!(entries[0]["fault"], PLAY_FAULT_LINE);
+        assert_eq!(entries[0]["superseded_by"], 2, "the old entry stays, marked");
+        assert_eq!(entries[1]["retry_of"], 1);
+        assert_eq!(entries[1]["text"], "I knock.");
+    }
+
+    #[tokio::test]
+    async fn another_accounts_history_is_unreadable() {
+        let script = vec![
+            output("r0", vec![call_event("c0", END_TURN_TOOL, json!({}))]),
+            output("p0", vec![text_event("A private story.")]),
+        ];
+        let app = app(script, &["alice", "mallory"]).await;
+        let (alice, mallory) = (app.cookies[0].clone(), app.cookies[1].clone());
+        let timeline = begin_one(&app, &alice).await;
+        play_and_settle(&app, &alice, &timeline, "A private act.", None).await;
+        let (status, body) = history_of(&app, &mallory, &timeline, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.to_string().contains("private"), "{body}");
+        let (status, _, body) = call(&app, Method::GET, &format!("/api/history/{timeline}"), None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, _) = history_of(&app, &alice, &timeline, "").await;
+        assert_eq!(status, StatusCode::OK);
+        // Mallory's own timeline holds none of Alice's entries.
+        let theirs = begin_one(&app, &mallory).await;
+        let (status, own) = history_of(&app, &mallory, &theirs, "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(own["entries"].as_array().unwrap().len(), 0);
     }
 
     async fn settled_turn(app: &App, cookie: &str, timeline: &str) -> Value {

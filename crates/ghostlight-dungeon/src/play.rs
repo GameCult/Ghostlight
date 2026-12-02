@@ -59,6 +59,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::turn_log::{NewEntry, Page as TurnPage, TurnLog, TurnStatus};
+
 const STORE_TYPE: &str = "ghostlight.play_turn_store.v1";
 /// PA.f172 bumped this from v1 to v2 when `question_surface_version` was
 /// added to `PlayTurn` without `#[serde(default)]`. PA.f170 (Cut 13) bumps it
@@ -1263,6 +1265,9 @@ pub(crate) struct PlayTurnView {
     /// detail stays in the stored row and the log; the card shows a fixed
     /// player-safe line, never the detail (invariant 8, PA.f187).
     pub(crate) fault: bool,
+    /// What the player sent for the submission now running or last run: the
+    /// text the page shows while the turn is in flight, from any device.
+    pub(crate) player_text: Option<String>,
 }
 
 /// One outcome of executing a round's already-decided tool calls.
@@ -1298,6 +1303,13 @@ pub(crate) struct PlayTable {
     /// itself.
     permits: Arc<Semaphore>,
     store: Mutex<PlayTurnStore>,
+    /// What the player was shown, turn by turn (`turn_log`): written from the
+    /// row in `persist`, right after the row commits, and never edited.
+    log: Mutex<TurnLog>,
+    /// The entry the turn just admitted retries, until that turn's entry is
+    /// written. Held in memory only: a restart before the entry lands loses
+    /// the link, never the entry.
+    pending_retry: std::sync::Mutex<Option<(String, u64)>>,
     /// PA.f186/PA.f193-E: the store's own on-disk path, kept beside `store`
     /// so `retired_row_sidecar` can scan for sidecars without taking
     /// `store`'s lock. Not the fact of a retirement itself — that is derived
@@ -1356,6 +1368,7 @@ impl PlayTable {
         let play = PlayPort::new(world.clone());
         let store_path = store_path.as_ref().to_path_buf();
         let store = PlayTurnStore::open(&store_path)?;
+        let log = TurnLog::open(store_path.with_file_name("turn-log-v1.cc"))?;
         Ok(Self {
             play,
             world,
@@ -1364,6 +1377,8 @@ impl PlayTable {
             model,
             permits,
             store: Mutex::new(store),
+            log: Mutex::new(log),
+            pending_retry: std::sync::Mutex::new(None),
             store_path,
             run_lock: Arc::new(Mutex::new(())),
             poisoned: AtomicBool::new(false),
@@ -1709,6 +1724,7 @@ impl PlayTable {
             revision: store.state.revision,
             run_in_progress,
             fault: turn.fault.is_some(),
+            player_text: turn.player_prose.last().cloned(),
         })
     }
 
@@ -2323,7 +2339,82 @@ impl PlayTable {
     /// resume.
     async fn persist(&self, turn: &PlayTurn) -> Result<(), PlayError> {
         self.store.lock().await.commit(turn.clone())?;
+        self.log_if_shown(turn).await
+    }
+
+    /// Writes the turn log entry for a submission the screen now shows as
+    /// finished (closed, or waiting on a question). Called after the row
+    /// commits and derived from that same turn, so the log never runs ahead of
+    /// the screen; `history` calls it again for the stored turn, so a crash
+    /// between the two writes is repaired on the next read. A submission
+    /// already in the log is left exactly as it was.
+    async fn log_if_shown(&self, turn: &PlayTurn) -> Result<(), PlayError> {
+        if turn.state == PlayTurnState::Running {
+            return Ok(());
+        }
+        let submission = turn.player_prose.len() as u32;
+        if self.log.lock().await.recorded(&turn.turn_id, submission) {
+            return Ok(());
+        }
+        // `None` when the kernel cannot be read now: the entry says so.
+        let world_revision = self.play.snapshot().await.ok().map(|snapshot| snapshot.revision);
+        let retry_of = {
+            let mut pending = self.pending_retry.lock().unwrap();
+            match pending.take() {
+                Some((turn_id, seq)) if turn_id == turn.turn_id && submission == 1 => Some(seq),
+                other => {
+                    *pending = other;
+                    None
+                }
+            }
+        };
+        let (status, fault) = if turn.fault.is_some() {
+            (TurnStatus::Faulted, Some(crate::api::PLAY_FAULT_LINE.to_owned()))
+        } else if turn.state == PlayTurnState::AwaitingPlayer {
+            (TurnStatus::Asked, None)
+        } else if turn.refusal.is_some() {
+            (TurnStatus::Refused, None)
+        } else {
+            (TurnStatus::Committed, None)
+        };
+        let entry = NewEntry {
+            turn_id: turn.turn_id.clone(),
+            submission,
+            text: turn.player_prose.last().cloned().unwrap_or_default(),
+            narration: turn.narration.clone(),
+            question: turn.question.clone(),
+            refusal: turn.refusal.clone(),
+            fault,
+            status,
+            world_revision,
+            retry_of,
+        };
+        self.log.lock().await.record(entry)?;
         Ok(())
+    }
+
+    /// A page of the turn log, oldest first, newest last: up to `limit`
+    /// entries older than `before` (the newest when `None`). The stored turn
+    /// is logged first if a crash left it unlogged, so what this returns is
+    /// never behind what the turn view shows.
+    pub(crate) async fn history(&self, before: Option<u64>, limit: usize) -> Result<TurnPage, PlayError> {
+        let stored = self.store.lock().await.current().cloned();
+        if let Some(turn) = stored {
+            self.log_if_shown(&turn).await?;
+        }
+        Ok(self.log.lock().await.page(before, limit))
+    }
+
+    pub(crate) async fn logged(&self, seq: u64) -> bool {
+        self.log.lock().await.contains(seq)
+    }
+
+    /// Marks the turn just admitted as a retry of log entry `seq`. Only a turn
+    /// this admission opened can be a retry.
+    pub(crate) fn note_retry(&self, admitted: &Admitted, seq: u64) {
+        if admitted.turn.player_prose.len() == 1 && admitted.turn.rounds.is_empty() {
+            *self.pending_retry.lock().unwrap() = Some((admitted.turn.turn_id.clone(), seq));
+        }
     }
 
     async fn execute_advance_time(
@@ -3850,6 +3941,7 @@ pub(crate) mod tests {
             revision: 1,
             run_in_progress: false,
             fault: false,
+            player_text: None,
         };
         let surface = authenticated_surface(
             "player-interrupted-turn",
@@ -3876,6 +3968,7 @@ pub(crate) mod tests {
             revision: 1,
             run_in_progress: false,
             fault: false,
+            player_text: None,
         };
         let awaiting_surface = authenticated_surface(
             "player-interrupted-turn",
@@ -3917,6 +4010,7 @@ pub(crate) mod tests {
             revision: 1,
             run_in_progress: true,
             fault: false,
+            player_text: None,
         };
         let surface = authenticated_surface(
             "player-interrupted-turn-busy",
@@ -3960,6 +4054,7 @@ pub(crate) mod tests {
             revision: 1,
             run_in_progress: true,
             fault: false,
+            player_text: None,
         };
         let surface = authenticated_surface(
             "player-round-in-flight",
@@ -3983,6 +4078,7 @@ pub(crate) mod tests {
             revision: 1,
             run_in_progress: false,
             fault: false,
+            player_text: None,
         };
         let idle_surface = authenticated_surface(
             "player-round-in-flight",
@@ -4019,6 +4115,7 @@ pub(crate) mod tests {
             revision: 1,
             run_in_progress: false,
             fault: false,
+            player_text: None,
         };
         let surface = authenticated_surface(
             "player-stalled-turn-text",
