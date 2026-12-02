@@ -63,3 +63,5 @@ textarea { resize: vertical; line-height: 1.5; }
 .compose .row { margin-top: .4rem; }
 .compose .btn { flex: 1 1 8rem; }
 @media (min-width: 700px) { :root { --fs: 1.2rem; } main { padding-top: 1.25rem; } }
+.blk { display: block; } .bad { color: var(--bad); } .gap { margin-top: .6rem; margin-bottom: .2rem; }
+label.choice { text-transform: none; letter-spacing: 0; font: inherit; color: var(--text); margin: .4rem 0; }

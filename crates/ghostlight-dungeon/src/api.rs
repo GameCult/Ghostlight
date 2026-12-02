@@ -1625,6 +1625,7 @@ mod tests {
             if uri == "/" {
                 assert!(!body.contains("<script>") && !body.contains(" onclick="), "no inline script in the page");
             }
+            assert!(!body.contains("style: \"") && !body.contains(" style=\""), "{uri}: inline styles are blocked by the policy");
             if uri == "/page.js" {
                 for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] {
                     assert!(!body.contains(sink), "the script must not use {sink}");
