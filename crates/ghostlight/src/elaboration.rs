@@ -3089,9 +3089,37 @@ mod tests {
             Ok(ElaborationLoopEvaluation::Continue { .. })
         ));
         idle.push(drafting());
-        assert!(matches!(
-            evaluate_elaboration_loop("p", &refusals, &idle, ELABORATION_ROUND_BUDGET),
-            Ok(ElaborationLoopEvaluation::Complete { .. })
-        ));
+        let Ok(ElaborationLoopEvaluation::Complete { capture }) =
+            evaluate_elaboration_loop("p", &refusals, &idle, ELABORATION_ROUND_BUDGET)
+        else {
+            panic!("the repair's last round did not finalize");
+        };
+        // What the repair authored is submitted as authored, with the gap named.
+        assert!(capture.submitted);
+        assert!(capture.gaps.iter().any(|gap| gap.detail.contains("round budget ended")));
+    }
+
+    #[test]
+    fn a_sweep_report_counts_each_outcome_once() {
+        let mut report = SweepReport::default();
+        for outcome in [
+            ElaborationOutcome::Committed,
+            ElaborationOutcome::Rejected,
+            ElaborationOutcome::Rejected,
+            ElaborationOutcome::Superseded,
+            ElaborationOutcome::Superseded,
+            ElaborationOutcome::Superseded,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::NoPatch,
+            ElaborationOutcome::Abandoned,
+        ] {
+            report.count(outcome);
+        }
+        assert_eq!(
+            (report.committed, report.rejected, report.superseded, report.no_patch, report.abandoned),
+            (1, 2, 3, 4, 1)
+        );
     }
 }
