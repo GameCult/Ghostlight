@@ -2914,4 +2914,46 @@ mod tests {
                     if evidence == &EvidenceRef::new("vault:forged"))
         ));
     }
+    /// The refusal that follows a round which spent the whole budget is still
+    /// repairable: the repair attempt has the whole budget again, and the oracle
+    /// reports it, rather than the session dying at "exceeded its round budget".
+    #[test]
+    fn a_refusal_opens_a_fresh_round_budget_for_the_repair() {
+        let drafting = || output(vec![("declare_place", place("shed"))]);
+        let submitting = || output(vec![("declare_place", place("shed")), ("submit", serde_json::json!({}))]);
+        let mut completed: Vec<InferenceOutput> = (0..ELABORATION_ROUND_BUDGET - 1).map(|_| drafting()).collect();
+        completed.push(submitting());
+        let refusals = vec![Refusal {
+            after_round: completed.len(),
+            mismatches: vec![Mismatch::EmptyHandle { position: 0 }],
+        }];
+        // The refused draft used every round the budget allows.
+        assert!(matches!(
+            evaluate_elaboration_loop("p", &refusals, &completed, ELABORATION_ROUND_BUDGET),
+            Ok(ElaborationLoopEvaluation::Continue { .. })
+        ));
+        assert_eq!(
+            ElaborationOracle::new(&completed, &refusals, ELABORATION_ROUND_BUDGET).remaining_rounds()
+                as usize,
+            ELABORATION_ROUND_BUDGET
+        );
+        // The repair submits in one round and finalizes.
+        completed.push(submitting());
+        assert!(matches!(
+            evaluate_elaboration_loop("p", &refusals, &completed, ELABORATION_ROUND_BUDGET),
+            Ok(ElaborationLoopEvaluation::Complete { capture }) if capture.submitted
+        ));
+        // A repair that never submits ends at the budget, not before and not after.
+        let mut idle: Vec<InferenceOutput> = completed[..completed.len() - 1].to_vec();
+        idle.extend((0..ELABORATION_ROUND_BUDGET - 1).map(|_| drafting()));
+        assert!(matches!(
+            evaluate_elaboration_loop("p", &refusals, &idle, ELABORATION_ROUND_BUDGET),
+            Ok(ElaborationLoopEvaluation::Continue { .. })
+        ));
+        idle.push(drafting());
+        assert!(matches!(
+            evaluate_elaboration_loop("p", &refusals, &idle, ELABORATION_ROUND_BUDGET),
+            Ok(ElaborationLoopEvaluation::Complete { .. })
+        ));
+    }
 }
