@@ -7,6 +7,8 @@ mod heimdall;
 mod idunn_health;
 mod invite;
 mod page;
+#[cfg(test)]
+mod playtest;
 mod play;
 mod run_ahead;
 mod runtime;
