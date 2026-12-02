@@ -26,7 +26,7 @@ use crate::controllers::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use codex_connector::CodexProviderRequest;
+use model_connector::ProviderRequest;
 use cultcache_rs::{CacheBackingStore, CultCacheEnvelope, OwnedRedbMessagePackBackingStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -197,10 +197,10 @@ fn hex(digest: &[u8]) -> String {
 /// id from the world it ran in, so keying on them would tie a recorded run to
 /// one world's random identity. Everything else the provider is sent
 /// (model, instructions, input, tools, shape) is in the digest.
-fn content_digest(request: &CodexProviderRequest) -> Result<String, InferenceFault> {
+fn content_digest(request: &ProviderRequest) -> Result<String, InferenceFault> {
     // Exhaustive on purpose: a field added upstream must be placed in the key
     // or left out here by name before this compiles.
-    let CodexProviderRequest {
+    let ProviderRequest {
         schema_id,
         request_id: _request_id,           // names the call, not what it asks
         conversation_id: _conversation_id, // names the call, not what it asks
@@ -208,16 +208,12 @@ fn content_digest(request: &CodexProviderRequest) -> Result<String, InferenceFau
         instructions,
         input,
         reasoning_effort,
-        reasoning_summary,
-        service_tier,
-        output_format_name,
-        previous_response_id,
+        cache_retention,
         tools,
         tool_choice,
         parallel_tool_calls,
         output_schema_json,
         max_output_tokens,
-        prompt_cache_key,
     } = request;
     let bytes = rmp_serde::to_vec(&(
         schema_id,
@@ -225,16 +221,12 @@ fn content_digest(request: &CodexProviderRequest) -> Result<String, InferenceFau
         instructions,
         input,
         reasoning_effort,
-        reasoning_summary,
-        service_tier,
-        output_format_name,
-        previous_response_id,
+        cache_retention,
         tools,
         tool_choice,
         parallel_tool_calls,
         output_schema_json,
         max_output_tokens,
-        prompt_cache_key,
     ))
     .map_err(|_| InferenceFault::new("a provider request could not be measured"))?;
     Ok(hex(&Sha256::digest(bytes)))
@@ -601,14 +593,10 @@ impl RecordingInferencePort {
     }
 
     /// The most this request can cost: its serialized bytes plus its output
-    /// allowance. A request with no output allowance has no bound, so it
-    /// cannot be held under a cap.
+    /// allowance. The v4 request type cannot omit the allowance, so every
+    /// request has a bound.
     fn bound(request: &PreparedInference) -> Result<u64, InferenceFault> {
-        let allowance = request
-            .invocation
-            .request
-            .max_output_tokens
-            .ok_or_else(InferenceFault::budget_exhausted)?;
+        let allowance = request.invocation.request.max_output_tokens;
         let payload = serde_json::to_vec(&request.invocation.request)
             .map_err(|_| InferenceFault::new("a provider request could not be measured"))?;
         Ok((payload.len() as u64).saturating_add(u64::from(allowance)))

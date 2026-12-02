@@ -141,7 +141,7 @@ impl InferencePort for ScriptedPort {
         let sequence = self.calls.fetch_add(1, Ordering::SeqCst);
         let wire = &request.invocation.request;
         let bound = serde_json::to_vec(wire).unwrap().len() as u64
-            + u64::from(wire.max_output_tokens.unwrap());
+            + u64::from(wire.max_output_tokens);
         self.bounds.lock().unwrap().push(bound);
         if let Some(fault) = self.faults.lock().unwrap().pop_front() {
             return Err(fault);

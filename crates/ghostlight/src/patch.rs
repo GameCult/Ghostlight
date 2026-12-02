@@ -18,7 +18,7 @@ use super::{
     AffordanceId, CommandId, ControllerAssignment, ControllerId, EdgeId, EntityId, LensWeights,
     NewController, SubjectId, SubjectKind, SubjectState, WorldId,
 };
-use codex_connector::CodexToolDefinition;
+use model_connector::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -6726,7 +6726,7 @@ pub(crate) const PATCH_TOOLS: &[PatchTool] = &[
 
 /// The catalog. Fixed per build: it reads `PATCH_TOOLS` and nothing else — not
 /// world state, not a snapshot, not a config.
-pub(crate) fn patch_tools() -> Vec<CodexToolDefinition> {
+pub(crate) fn patch_tools() -> Vec<ToolDefinition> {
     PATCH_TOOLS
         .iter()
         .map(|entry| {
