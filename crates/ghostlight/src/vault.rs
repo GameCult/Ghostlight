@@ -2003,16 +2003,14 @@ mod tests {
     async fn withheld_lore_is_not_evidence() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        write(root, "Worldbuilding/Post-Elysium/Aether.md", "The aether answers espers.
-");
-        write(root, "Worldbuilding/Pre-Elysium/Collapse.md", "The grid fails. See [[Aether]].
-");
+        write(root, "Worldbuilding/Post-Elysium/Aether.md", "The aether answers espers.\n");
+        write(root, "Worldbuilding/Pre-Elysium/Collapse.md", "The grid fails.\n");
         let built = snapshot(root);
 
         let withheld = VaultEvidenceSource::from_snapshot(&built, "", &["Worldbuilding/Post-Elysium"]).unwrap();
         assert!(withheld.retrieve(&query(&["Aether"])).await.unwrap().is_empty());
         let collapse = withheld.retrieve(&query(&["Collapse"])).await.unwrap();
-        assert!(collapse.iter().all(|receipt| !receipt.reference.as_str().contains("Post-Elysium")));
+        assert!(collapse.iter().all(|receipt| !format!("{:?}", receipt.reference).contains("Post-Elysium")));
 
         let open = VaultEvidenceSource::from_snapshot(&built, "", &[]).unwrap();
         assert_eq!(

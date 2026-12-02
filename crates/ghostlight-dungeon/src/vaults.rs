@@ -225,10 +225,8 @@ mod tests {
         use ghostlight::EvidenceQuery;
         let state = tempfile::tempdir().unwrap();
         let vault = tempfile::tempdir().unwrap();
-        write(vault.path(), "AetheriaLore/Aetheria/Worldbuilding/Post-Elysium/Aether.md", "The aether answers espers.
-");
-        write(vault.path(), "AetheriaLore/Aetheria/Worldbuilding/Pre-Elysium/Collapse.md", "The grid fails.
-");
+        write(vault.path(), "AetheriaLore/Aetheria/Worldbuilding/Post-Elysium/Aether.md", "The aether answers espers.\n");
+        write(vault.path(), "AetheriaLore/Aetheria/Worldbuilding/Pre-Elysium/Collapse.md", "The grid fails.\n");
         let snapshot = VaultSnapshot::build(&production_profile("aetheria", vault.path()).unwrap()).unwrap();
         let store = state.path().join(SNAPSHOT_DIRECTORY);
         snapshot.import_into(&store).unwrap();
