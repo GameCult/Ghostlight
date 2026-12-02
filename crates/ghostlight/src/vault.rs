@@ -1267,6 +1267,7 @@ mod tests {
             ("zyphos", "Zyphos", vec!["quartz-site", "site", "tools", "state", "notes", "node_modules"]),
             ("eusocial-interbeing", "Zyphos/Eusocial Interbeing", vec![]),
             ("delvehold", "Delvehold/Delvehold", vec![]),
+            ("avatar", "Avatar", vec![]),
         ];
         for (name, relative, exclude) in cases {
             let profile = VaultProfile {
