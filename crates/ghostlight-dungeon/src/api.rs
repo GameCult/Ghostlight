@@ -980,46 +980,56 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
-    /// Spec test: POST /api/begin on a vault returns the timeline before the
-    /// seed has finished; the timeline list reads Seeding, then Ready; and a
-    /// failed seed reads Failed with a reason that names no endpoint.
-    #[tokio::test]
-    async fn a_vault_begin_returns_at_once_and_the_timeline_reads_seeding_then_ready_or_failed() {
-        let app = app_over(deferred_rig(), &["alice"]).await;
-        let cookie = app.cookies[0].clone();
-        let begin = |key: Uuid| json!({"key": key, "title": "Ashfall", "name": "Deru", "vault": "delvehold"});
-        let status_of = async |timeline: &str| {
-            let (status, _, body) = call(&app, Method::GET, "/api/timelines", Some(&cookie), None).await;
-            assert_eq!(status, StatusCode::OK);
-            body["timelines"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["timeline"] == timeline)
-                .map(|row| (row["status"].as_str().unwrap().to_owned(), row["reason"].clone()))
-        };
+    async fn timeline_status(app: &App, cookie: &str, timeline: &str) -> Option<(String, Value)> {
+        let (status, _, body) = call(app, Method::GET, "/api/timelines", Some(cookie), None).await;
+        assert_eq!(status, StatusCode::OK);
+        body["timelines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["timeline"] == timeline)
+            .map(|row| (row["status"].as_str().unwrap().to_owned(), row["reason"].clone()))
+    }
 
-        let (code, _, body) = call(&app, Method::POST, "/api/begin", Some(&cookie), Some(begin(Uuid::new_v4()))).await;
+    async fn begin_vault_over_http(app: &App, cookie: &str) -> String {
+        let body = json!({"key": Uuid::new_v4(), "title": "Ashfall", "name": "Deru", "vault": "delvehold"});
+        let (code, _, body) = call(app, Method::POST, "/api/begin", Some(cookie), Some(body)).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         assert_eq!(body["reached"], "seeding");
-        let timeline = body["timeline"].as_str().unwrap().to_owned();
-        assert_eq!(status_of(&timeline).await.unwrap().0, "seeding");
+        body["timeline"].as_str().unwrap().to_owned()
+    }
+
+    /// Spec test: POST /api/begin on a vault returns the timeline before the
+    /// seed has finished, and the timeline list reads Seeding, then Ready.
+    #[tokio::test]
+    async fn a_vault_begin_returns_at_once_and_the_timeline_reads_seeding_then_ready() {
+        let app = app_over(deferred_rig(), &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_vault_over_http(&app, &cookie).await;
+        assert_eq!(timeline_status(&app, &cookie, &timeline).await.unwrap().0, "seeding");
 
         let host = app.state.timelines.host(&timeline).await.unwrap();
         let draft = host.world.snapshot().await.unwrap();
         app.rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
         app.rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
-        eventually(async || (status_of(&timeline).await.unwrap().0 == "ready").then_some(())).await;
-
-        let (code, _, body) = call(&app, Method::POST, "/api/begin", Some(&cookie), Some(begin(Uuid::new_v4()))).await;
-        assert_eq!(code, StatusCode::OK, "{body}");
-        let failing = body["timeline"].as_str().unwrap().to_owned();
-        app.rig.port.push(Err("http://10.0.0.7:9/secret endpoint down"));
-        let (state, reason) = eventually(async || {
-            status_of(&failing).await.filter(|(state, _)| state == "failed")
+        eventually(async || {
+            (timeline_status(&app, &cookie, &timeline).await.unwrap().0 == "ready").then_some(())
         })
         .await;
-        assert_eq!(state, "failed");
+    }
+
+    /// Spec test: a scripted seed fault reads Failed with a reason and no
+    /// endpoint text.
+    #[tokio::test]
+    async fn a_failed_seed_reads_failed_with_a_reason_and_no_endpoint() {
+        let app = app_over(deferred_rig(), &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_vault_over_http(&app, &cookie).await;
+        app.rig.port.push(Err("http://10.0.0.7:9/secret endpoint down"));
+        let (_, reason) = eventually(async || {
+            timeline_status(&app, &cookie, &timeline).await.filter(|(state, _)| state == "failed")
+        })
+        .await;
         let reason = reason.as_str().unwrap();
         assert!(reason.contains("seed") && !reason.contains("10.0.0.7"), "{reason}");
     }

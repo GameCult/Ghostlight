@@ -663,7 +663,8 @@ pub(crate) mod tests {
     }
 
     async fn begin_vault(rig: &Rig, key: Uuid) -> Begun {
-        begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request(key, Some("delvehold")))
+        let request = BeginRequest { brief: None, ..request(key, Some("delvehold")) };
+        begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request)
             .await
             .unwrap()
     }
@@ -757,6 +758,21 @@ pub(crate) mod tests {
         let again = begin_vault(&rig, key).await;
         assert_eq!((again.timeline.as_str(), again.reached), (begun.timeline.as_str(), "seeding"));
         assert_eq!(rig.seeding.status(&begun.timeline), Some(SeedStatus::Seeding));
+    }
+
+    /// The owner's brief is the seed's brief; the vault's premise is only what
+    /// stands in when there is none.
+    #[tokio::test]
+    async fn the_owners_brief_outranks_the_vaults_premise() {
+        let rig = deferred_rig();
+        let begun = begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request(Uuid::new_v4(), Some("delvehold")))
+            .await
+            .unwrap();
+        assert_eq!(begun.reached, "seeding");
+        let seen = eventually(async || rig.port.seen_requests().into_iter().next()).await;
+        let prompt = prompt_text(&seen);
+        assert!(prompt.contains("A cold harbor town."), "the owner's brief");
+        assert!(!prompt.contains("A cold harbor, from the vault."), "not the premise");
     }
 
     #[tokio::test]
