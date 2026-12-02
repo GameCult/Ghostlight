@@ -13,7 +13,7 @@
 //! committed.
 
 use crate::{
-    catalog::{Catalog, Timeline, WorldRecord, timeline_id},
+    catalog::{Catalog, SeedStatus, Timeline, WorldRecord, timeline_id},
     run_ahead::run_ahead,
     timelines::{TimelineHost, Timelines},
 };
@@ -81,55 +81,6 @@ impl Scale {
             seed_sessions: number(&read, "GHOSTLIGHT_BEGIN_SEED_SESSIONS", DEFAULT_SEED_SESSIONS),
             sweep_sessions: number(&read, "GHOSTLIGHT_SWEEP_SESSIONS", DEFAULT_SWEEP_SESSIONS),
             sweep_permits: number(&read, "GHOSTLIGHT_SWEEP_PERMITS", DEFAULT_SWEEP_PERMITS).max(1),
-        }
-    }
-}
-
-/// Where a timeline stands, as the page shows it. Display-only: nothing reads
-/// it back to decide anything, and a timeline with no entry reads as Ready.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SeedStatus {
-    Seeding,
-    Failed(String),
-}
-
-/// The scale a Begin states and the status of the seeds in flight.
-pub(crate) struct Seeding {
-    pub(crate) scale: Scale,
-    status: std::sync::Mutex<BTreeMap<String, SeedStatus>>,
-}
-
-impl Seeding {
-    pub(crate) fn new(scale: Scale) -> Self {
-        Self {
-            scale,
-            status: std::sync::Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub(crate) fn status(&self, timeline: &str) -> Option<SeedStatus> {
-        self.status.lock().unwrap().get(timeline).cloned()
-    }
-
-    /// Claims the seed of `timeline`; false when one is already running.
-    fn claim(&self, timeline: &str) -> bool {
-        let mut status = self.status.lock().unwrap();
-        if status.get(timeline) == Some(&SeedStatus::Seeding) {
-            return false;
-        }
-        status.insert(timeline.to_owned(), SeedStatus::Seeding);
-        true
-    }
-
-    fn settle(&self, timeline: &str, outcome: Result<(), &BeginError>) {
-        let mut status = self.status.lock().unwrap();
-        match outcome {
-            Ok(()) => {
-                status.remove(timeline);
-            }
-            Err(error) => {
-                status.insert(timeline.to_owned(), SeedStatus::Failed(error.to_string()));
-            }
         }
     }
 }
@@ -232,10 +183,10 @@ async fn current(host: &TimelineHost) -> Result<Option<WorldSnapshot>, MailboxEr
 }
 
 pub(crate) async fn begin(
-    catalog: &Mutex<Catalog>,
+    catalog: &Arc<Mutex<Catalog>>,
     timelines: &Timelines,
     vaults: &dyn Vaults,
-    seeding: &Arc<Seeding>,
+    scale: &Arc<Scale>,
     principal: &VerifiedPrincipalEvidence,
     request: BeginRequest,
 ) -> Result<Begun, BeginError> {
@@ -267,7 +218,7 @@ pub(crate) async fn begin(
     let brief = request.brief.unwrap_or_default();
     let (targets, jurisdictions) = match &vault {
         Some(_) => (
-            seeding.scale.targets.clone(),
+            scale.targets.clone(),
             vec![CreateJurisdictionIntent {
                 handle: START_HANDLE.into(),
                 label: request.title.clone(),
@@ -336,8 +287,13 @@ pub(crate) async fn begin(
             "activated"
         }
         (true, Some(vault)) => {
-            if seeding.claim(&timeline) {
-                let seed_brief = (!brief.is_empty())
+            let claimed = catalog
+                .lock()
+                .await
+                .claim_seed(&timeline)
+                .map_err(|error| stopped("record", error))?;
+            if claimed {
+                let story = (!brief.is_empty())
                     .then_some(brief)
                     .or_else(|| vault.premise.clone());
                 let seed = Seed {
@@ -347,10 +303,11 @@ pub(crate) async fn begin(
                     key,
                     world_id,
                     evidence: vault.evidence,
-                    brief: seed_brief,
-                    seeding: seeding.clone(),
+                    brief: seed_brief(story),
+                    catalog: catalog.clone(),
+                    scale: scale.clone(),
                 };
-                tokio::spawn(seed.run());
+                supervise(seed);
             }
             "seeding"
         }
@@ -389,9 +346,24 @@ async fn finish(
     Ok(())
 }
 
+/// What a seed asks beyond people: the places they stand in. The kernel has no
+/// place-scale target, so the ask rides in the seed's brief; a place is a
+/// `declare_place` inside the `start` root, and the seed prompt already tells
+/// the model where its people must stand.
+const SEED_PLACES: &str = "Give the world somewhere to be, not only someone to meet: with declare_place, declare three to five places inside the start place (set each place's container to it): a market, a hall, a gate, a shrine, whatever this world's lore names. Stand each person at one of those places, spread across them, and let the people at a place be the ones who belong there. Do not put every person at the start place itself.";
+
+/// The brief the seed sessions read: the player's story, or the vault's
+/// premise, and always the ask for places.
+fn seed_brief(story: Option<String>) -> Option<String> {
+    Some(match story {
+        Some(story) => format!("{story}\n\n{SEED_PLACES}"),
+        None => SEED_PLACES.to_owned(),
+    })
+}
+
 /// A vault Begin's background half: the seed sessions, then approval and
 /// activation, then the first run-ahead sweep. Its outcome is the timeline's
-/// status.
+/// persisted status.
 struct Seed {
     timeline: String,
     host: Arc<TimelineHost>,
@@ -400,18 +372,41 @@ struct Seed {
     world_id: ghostlight::WorldId,
     evidence: Arc<dyn EvidenceSource>,
     brief: Option<String>,
-    seeding: Arc<Seeding>,
+    catalog: Arc<Mutex<Catalog>>,
+    scale: Arc<Scale>,
+}
+
+/// Runs a seed on its own task and watches it: a seed that panics ends
+/// Failed, never Seeding forever.
+fn supervise(seed: Seed) {
+    let catalog = seed.catalog.clone();
+    let timeline = seed.timeline.clone();
+    tokio::spawn(async move {
+        if let Err(error) = tokio::spawn(seed.run()).await {
+            tracing::error!(%error, %timeline, "a seeded begin's task ended abnormally");
+            let mut catalog = catalog.lock().await;
+            if catalog.seed_status(&timeline) == Some(&SeedStatus::Seeding)
+                && let Err(error) =
+                    catalog.settle_seed(&timeline, Some(SeedStatus::Failed("seeding stopped unexpectedly".into())))
+            {
+                tracing::error!(%error, %timeline, "the failed seed could not be recorded");
+            }
+        }
+    });
 }
 
 impl Seed {
     async fn run(self) {
         let outcome = self.seed_and_activate().await;
-        self.seeding.settle(&self.timeline, outcome.as_ref().map(|_| ()));
+        let status = outcome.as_ref().err().map(|error| SeedStatus::Failed(error.to_string()));
+        if let Err(error) = self.catalog.lock().await.settle_seed(&self.timeline, status) {
+            tracing::error!(%error, timeline = %self.timeline, "a seed's outcome could not be recorded");
+        }
         if let Err(error) = &outcome {
             tracing::warn!(%error, timeline = %self.timeline, "a seeded begin stopped");
             return;
         }
-        run_ahead(&self.host, self.evidence.clone(), &self.seeding.scale).await;
+        run_ahead(&self.host, self.evidence.clone(), &self.scale).await;
     }
 
     async fn seed_and_activate(&self) -> Result<(), BeginError> {
@@ -421,7 +416,7 @@ impl Seed {
             self.brief.clone(),
         );
         runner
-            .sweep(self.seeding.scale.seed_sessions)
+            .sweep(self.scale.seed_sessions)
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "seeding a world could not complete");
@@ -471,8 +466,15 @@ pub(crate) mod tests {
         pub(crate) catalog: Arc<Mutex<Catalog>>,
         pub(crate) timelines: Arc<Timelines>,
         pub(crate) port: Arc<ScriptedPort>,
-        pub(crate) seeding: Arc<Seeding>,
+        pub(crate) scale: Arc<Scale>,
         _fatal: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl Rig {
+        /// The timeline's persisted seed status, `None` when Ready.
+        pub(crate) async fn status(&self, timeline: &str) -> Option<SeedStatus> {
+            self.catalog.lock().await.seed_status(timeline).cloned()
+        }
     }
 
     /// One catalog and one timeline registry over a scripted inference port.
@@ -510,7 +512,7 @@ pub(crate) mod tests {
             catalog: Arc::new(Mutex::new(Catalog::open(root.join("catalog.cc")).unwrap())),
             timelines: Arc::new(timelines),
             port,
-            seeding: Arc::new(Seeding::new(Scale::from_reader(|_| None))),
+            scale: Arc::new(Scale::from_reader(|_| None)),
             directory,
             _fatal: receiver,
         }
@@ -664,7 +666,7 @@ pub(crate) mod tests {
 
     async fn begin_vault(rig: &Rig, key: Uuid) -> Begun {
         let request = BeginRequest { brief: None, ..request(key, Some("delvehold")) };
-        begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request)
+        begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.scale, &principal("alice"), request)
             .await
             .unwrap()
     }
@@ -677,7 +679,7 @@ pub(crate) mod tests {
         let rig = deferred_rig();
         let begun = begin_vault(&rig, Uuid::new_v4()).await;
         assert_eq!(begun.reached, "seeding");
-        assert_eq!(rig.seeding.status(&begun.timeline), Some(SeedStatus::Seeding));
+        assert_eq!(rig.status(&begun.timeline).await, Some(SeedStatus::Seeding));
         let host = rig.timelines.host(&begun.timeline).await.unwrap();
         let world = host.world.snapshot().await.unwrap();
         assert_eq!(world.phase, WorldPhase::Draft);
@@ -711,7 +713,7 @@ pub(crate) mod tests {
 
         let world = eventually(async || {
             let world = host.world.snapshot().await.unwrap();
-            (world.phase == WorldPhase::Active && rig.seeding.status(&begun.timeline).is_none()).then_some(world)
+            (world.phase == WorldPhase::Active && rig.status(&begun.timeline).await.is_none()).then_some(world)
         })
         .await;
         let person = world.scale_deficit.iter().find(|row| row.kind == SubjectKind::Person).unwrap();
@@ -722,7 +724,7 @@ pub(crate) mod tests {
             "two seed sessions asked the model"
         );
         assert!(
-            prompt_text(&seed[0]).contains("A cold harbor, from the vault."),
+            prompt_text(&seed[0]).contains("A cold harbor, from the vault.") && prompt_text(&seed[0]).contains("declare_place"),
             "the vault's premise stood in for the missing brief"
         );
 
@@ -746,7 +748,7 @@ pub(crate) mod tests {
         let key = Uuid::new_v4();
         let begun = begin_vault(&rig, key).await;
         rig.port.push(Err("http://10.0.0.7:9/secret endpoint down"));
-        let status = eventually(async || match rig.seeding.status(&begun.timeline) {
+        let status = eventually(async || match rig.status(&begun.timeline).await {
             Some(SeedStatus::Failed(reason)) => Some(reason),
             _ => None,
         })
@@ -757,7 +759,82 @@ pub(crate) mod tests {
 
         let again = begin_vault(&rig, key).await;
         assert_eq!((again.timeline.as_str(), again.reached), (begun.timeline.as_str(), "seeding"));
-        assert_eq!(rig.seeding.status(&begun.timeline), Some(SeedStatus::Seeding));
+        assert_eq!(rig.status(&begun.timeline).await, Some(SeedStatus::Seeding));
+    }
+
+    /// The seed asks for places as well as people, in the brief every seed
+    /// session reads, whether the story is the player's or the vault's.
+    #[test]
+    fn the_seed_brief_always_asks_for_places() {
+        for story in [Some("A cold harbor town.".to_owned()), None] {
+            let brief = seed_brief(story.clone()).unwrap();
+            assert!(brief.contains("declare_place") && brief.contains("three to five"), "{brief}");
+            if let Some(story) = story {
+                assert!(brief.starts_with(&story), "the story comes first");
+            }
+        }
+    }
+
+    /// A seed that commits no one leaves the world a Draft and reads Failed:
+    /// the world is never activated empty.
+    #[tokio::test]
+    async fn a_seed_that_authored_no_one_fails_and_the_world_stays_a_draft() {
+        let rig = deferred_rig();
+        let begun = begin_vault(&rig, Uuid::new_v4()).await;
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        rig.port.push(Ok(author("seed-1", &draft, &[])));
+        rig.port.push(Ok(author("seed-2", &draft, &[])));
+        let reason = eventually(async || match rig.status(&begun.timeline).await {
+            Some(SeedStatus::Failed(reason)) => Some(reason),
+            _ => None,
+        })
+        .await;
+        assert!(reason.contains("authored no one"), "{reason}");
+        assert_eq!(host.world.snapshot().await.unwrap().phase, WorldPhase::Draft);
+    }
+
+    struct PanickingEvidence;
+
+    #[async_trait::async_trait]
+    impl EvidenceSource for PanickingEvidence {
+        async fn retrieve(
+            &self,
+            _: &ghostlight::EvidenceQuery,
+        ) -> Result<Vec<ghostlight::EvidenceReceipt>, ghostlight::EvidenceError> {
+            panic!("the evidence source panicked");
+        }
+    }
+
+    /// A seed task that panics ends Failed, never Seeding forever, and the
+    /// same key may seed again.
+    #[tokio::test]
+    async fn a_seed_that_panics_reads_failed_not_seeding() {
+        let rig = deferred_rig();
+        let begun = begin_vault(&rig, Uuid::new_v4()).await;
+        let (timeline, host) = (begun.timeline.clone(), rig.timelines.host(&begun.timeline).await.unwrap());
+        // The begun seed is waiting on the model; end it, then run a seed
+        // that panics under the same supervision.
+        rig.port.push(Err("down"));
+        eventually(async || matches!(rig.status(&timeline).await, Some(SeedStatus::Failed(_))).then_some(())).await;
+        assert!(rig.catalog.lock().await.claim_seed(&timeline).unwrap());
+        supervise(Seed {
+            timeline: timeline.clone(),
+            principal: principal("alice"),
+            key: Uuid::new_v4(),
+            world_id: host.world.snapshot().await.unwrap().world_id,
+            evidence: Arc::new(PanickingEvidence),
+            brief: None,
+            catalog: rig.catalog.clone(),
+            scale: rig.scale.clone(),
+            host,
+        });
+        let reason = eventually(async || match rig.status(&timeline).await {
+            Some(SeedStatus::Failed(reason)) => Some(reason),
+            _ => None,
+        })
+        .await;
+        assert!(reason.contains("unexpectedly"), "{reason}");
     }
 
     /// The owner's brief is the seed's brief; the vault's premise is only what
@@ -765,7 +842,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_owners_brief_outranks_the_vaults_premise() {
         let rig = deferred_rig();
-        let begun = begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request(Uuid::new_v4(), Some("delvehold")))
+        let begun = begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.scale, &principal("alice"), request(Uuid::new_v4(), Some("delvehold")))
             .await
             .unwrap();
         assert_eq!(begun.reached, "seeding");
@@ -778,7 +855,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn begin_without_a_profile_activates_unseeded_and_asks_no_model() {
         let rig = rig(vec![]);
-        let begun = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &principal("alice"), request(Uuid::new_v4(), None))
+        let begun = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.scale, &principal("alice"), request(Uuid::new_v4(), None))
             .await
             .unwrap();
         assert_eq!(begun.reached, "activated");
@@ -787,7 +864,7 @@ pub(crate) mod tests {
         let world = host.world.snapshot().await.unwrap();
         assert_eq!(world.phase, WorldPhase::Active);
         assert!(world.scale_deficit.is_empty(), "an unseeded Begin states no targets");
-        assert_eq!(rig.seeding.status(&begun.timeline), None);
+        assert_eq!(rig.status(&begun.timeline).await, None);
         let catalog = rig.catalog.lock().await;
         assert_eq!(catalog.owned_timeline("alice", &begun.timeline).unwrap().1.snapshot_id, None);
     }
@@ -795,7 +872,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_unknown_profile_refuses_the_begin_before_anything_is_made() {
         let rig = rig(vec![]);
-        let error = begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.seeding, &principal("alice"), request(Uuid::new_v4(), Some("nowhere")))
+        let error = begin(&rig.catalog, &rig.timelines, &OneVault::new(), &rig.scale, &principal("alice"), request(Uuid::new_v4(), Some("nowhere")))
             .await
             .err()
             .unwrap();
@@ -809,8 +886,8 @@ pub(crate) mod tests {
         let rig = rig(vec![]);
         let alice = principal("alice");
         let key = Uuid::new_v4();
-        let first = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &alice, request(key, None)).await.unwrap();
-        let again = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &alice, request(key, None)).await.unwrap();
+        let first = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.scale, &alice, request(key, None)).await.unwrap();
+        let again = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.scale, &alice, request(key, None)).await.unwrap();
         assert_eq!(first.timeline, again.timeline);
         assert_eq!(rig.catalog.lock().await.timelines_of("alice").len(), 1);
     }
@@ -819,8 +896,8 @@ pub(crate) mod tests {
     async fn another_players_replay_of_a_begin_key_is_refused() {
         let rig = rig(vec![]);
         let key = Uuid::new_v4();
-        begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &principal("alice"), request(key, None)).await.unwrap();
-        let error = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.seeding, &principal("mallory"), request(key, None))
+        begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.scale, &principal("alice"), request(key, None)).await.unwrap();
+        let error = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.scale, &principal("mallory"), request(key, None))
             .await
             .err()
             .unwrap();

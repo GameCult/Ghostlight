@@ -37,6 +37,15 @@ pub(crate) struct Timeline {
     pub(crate) parent: Option<(String, String)>,
 }
 
+/// Where a timeline's seed stands. A timeline with no entry is Ready: it
+/// began unseeded, or its seed finished. The entry is persisted with the
+/// timeline so a restart cannot turn a Draft into a playable world.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SeedStatus {
+    Seeding,
+    Failed(String),
+}
+
 /// A player's one pointer: which timeline they are in, and where they mean to
 /// go next. Keyed by principal, so every device of one player reads the same.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +84,10 @@ struct CatalogState {
     identities: BTreeMap<String, String>,
     /// Unconsumed invites: sha256 of the token to its expiry. Only the hash is kept.
     invites: BTreeMap<String, DateTime<Utc>>,
+    /// Seeds that are not Ready, by timeline. Absent in a catalog that has
+    /// never held one, so older catalogs keep their canonical encoding.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    seeds: BTreeMap<String, SeedStatus>,
 }
 
 pub(crate) struct Catalog {
@@ -275,6 +288,46 @@ impl Catalog {
         self.state.timelines.get(id)
     }
 
+    /// The seed status of a timeline, `None` when it is Ready.
+    pub(crate) fn seed_status(&self, timeline: &str) -> Option<&SeedStatus> {
+        self.state.seeds.get(timeline)
+    }
+
+    /// Claims the seed of `timeline`, durably; false when one is running.
+    pub(crate) fn claim_seed(&mut self, timeline: &str) -> anyhow::Result<bool> {
+        if self.state.seeds.get(timeline) == Some(&SeedStatus::Seeding) {
+            return Ok(false);
+        }
+        self.settle_seed(timeline, Some(SeedStatus::Seeding))?;
+        Ok(true)
+    }
+
+    /// Records where a seed stands; `None` is Ready.
+    pub(crate) fn settle_seed(&mut self, timeline: &str, status: Option<SeedStatus>) -> anyhow::Result<()> {
+        let mut next = self.state.clone();
+        match status {
+            Some(status) => next.seeds.insert(timeline.to_owned(), status),
+            None => next.seeds.remove(timeline),
+        };
+        self.commit(next)
+    }
+
+    /// Marks every seed still Seeding as Failed. A seed runs only inside the
+    /// process that claimed it, so one still Seeding at startup was cut off
+    /// by a restart. Returns how many.
+    pub(crate) fn fail_interrupted_seeds(&mut self) -> anyhow::Result<usize> {
+        let mut next = self.state.clone();
+        let mut count = 0;
+        for status in next.seeds.values_mut().filter(|status| **status == SeedStatus::Seeding) {
+            *status = SeedStatus::Failed("seeding was interrupted by a restart".into());
+            count += 1;
+        }
+        if count > 0 {
+            self.commit(next)?;
+        }
+        Ok(count)
+    }
+
     pub(crate) fn world(&self, world_id: &str) -> Option<&WorldRecord> {
         self.state.worlds.get(world_id)
     }
@@ -399,6 +452,32 @@ mod tests {
         assert!(catalog.set_current("mallory", &line.id).is_err());
     }
 
+
+    /// A seed's status is part of the catalog row: it survives a reopen, and a
+    /// seed still Seeding when the process starts again reads Failed, never
+    /// Ready.
+    #[test]
+    fn a_seed_status_persists_and_a_restart_fails_a_running_seed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.cc");
+        {
+            let mut catalog = Catalog::open(&path).unwrap();
+            assert!(catalog.claim_seed("timeline:a").unwrap());
+            assert!(!catalog.claim_seed("timeline:a").unwrap(), "one seed at a time");
+            catalog.settle_seed("timeline:b", Some(SeedStatus::Failed("no model".into()))).unwrap();
+        }
+        let mut catalog = Catalog::open(&path).unwrap();
+        assert_eq!(catalog.seed_status("timeline:a"), Some(&SeedStatus::Seeding));
+        assert_eq!(catalog.fail_interrupted_seeds().unwrap(), 1);
+        assert!(matches!(catalog.seed_status("timeline:a"), Some(SeedStatus::Failed(reason)) if reason.contains("restart")));
+        assert_eq!(catalog.seed_status("timeline:b"), Some(&SeedStatus::Failed("no model".into())));
+        assert_eq!(catalog.fail_interrupted_seeds().unwrap(), 0);
+        assert!(catalog.claim_seed("timeline:a").unwrap(), "a failed seed may be claimed again");
+        catalog.settle_seed("timeline:a", None).unwrap();
+        catalog.settle_seed("timeline:b", None).unwrap();
+        drop(catalog);
+        assert_eq!(Catalog::open(&path).unwrap().seed_status("timeline:a"), None);
+    }
     #[test]
     fn a_fork_is_minted_by_the_same_function_and_must_name_a_real_parent() {
         let directory = tempfile::tempdir().unwrap();

@@ -7,7 +7,8 @@
 use crate::{
     auth_guard::{BEGIN_COOKIE, BEGIN_TTL_SECONDS},
     heimdall::AuthBeginReceipt,
-    begin::{BeginRequest, SeedStatus, begin},
+    begin::{BeginRequest, begin},
+    catalog::SeedStatus,
     run_ahead::{evidence_of, run_ahead},
     play::{Admission, OpenQuestion, PlayError, PlayRequest, PlayTurnState, PlayTurnView},
     runtime::AppState,
@@ -23,7 +24,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use ghostlight::{CommandId, VerifiedPrincipalEvidence};
+use ghostlight::{CommandId, VerifiedPrincipalEvidence, WorldPhase};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{convert::Infallible, time::Duration};
@@ -65,6 +66,17 @@ fn refuse(status: StatusCode, message: impl std::fmt::Display) -> Response {
 
 fn unauthorized() -> Response {
     refuse(StatusCode::UNAUTHORIZED, "sign in first")
+}
+
+/// The refusal of a play on a world that is not Active: 409 with the status
+/// the page shows (`seeding`, `failed` with its reason, or `draft`).
+fn unplayable(status: &str, reason: Option<&str>) -> Response {
+    let error = match status {
+        "seeding" => "this world is still being seeded",
+        "failed" => "this world's seed did not finish",
+        _ => "this world is not active yet",
+    };
+    reply(StatusCode::CONFLICT, json!({"error": error, "status": status, "reason": reason}))
 }
 
 /// The turn as the player sees it: narration, the open question, the refusal
@@ -179,10 +191,10 @@ async fn timelines(headers: HeaderMap, State(state): State<AppState>) -> Respons
         .timelines_of(account)
         .into_iter()
         .map(|(timeline, world)| {
-            let (status, reason) = match state.seeding.status(&timeline.id) {
+            let (status, reason) = match catalog.seed_status(&timeline.id) {
                 None => ("ready", None),
                 Some(SeedStatus::Seeding) => ("seeding", None),
-                Some(SeedStatus::Failed(reason)) => ("failed", Some(reason)),
+                Some(SeedStatus::Failed(reason)) => ("failed", Some(reason.as_str())),
             };
             json!({
                 "timeline": timeline.id,
@@ -231,7 +243,7 @@ async fn begin_world(
         &state.catalog,
         &state.timelines,
         state.vaults.as_ref(),
-        &state.seeding,
+        &state.scale,
         &principal,
         BeginRequest {
             key: body.key,
@@ -286,6 +298,11 @@ async fn play(
         if catalog.owned_timeline(&account, &body.timeline).is_none() {
             return refuse(StatusCode::NOT_FOUND, "no such timeline");
         }
+        match catalog.seed_status(&body.timeline) {
+            Some(SeedStatus::Seeding) => return unplayable("seeding", None),
+            Some(SeedStatus::Failed(reason)) => return unplayable("failed", Some(reason.as_str())),
+            None => {}
+        }
         let current = catalog.player(&account).and_then(|player| player.timeline.as_deref());
         if current != Some(body.timeline.as_str())
             && let Err(error) = catalog.set_current(&account, &body.timeline)
@@ -301,6 +318,16 @@ async fn play(
             return refuse(StatusCode::INTERNAL_SERVER_ERROR, "the timeline could not open");
         }
     };
+    // The seed's status explains a refusal; the world's phase is what decides
+    // it, so a Draft with no recorded seed is not playable either.
+    match host.world.snapshot().await {
+        Ok(world) if world.phase == WorldPhase::Active => {}
+        Ok(_) => return unplayable("draft", None),
+        Err(error) => {
+            tracing::error!(%error, timeline = %body.timeline, "the world could not be read");
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, "the timeline could not open");
+        }
+    }
     // The server resolves the open question itself; the client proves it saw
     // it by its token. A token with no open question, or not that question's,
     // is stale and never reaches the table.
@@ -371,7 +398,7 @@ async fn play(
         if closed
             && let Some(evidence) = evidence_of(&state.catalog, state.vaults.as_ref(), &timeline).await
         {
-            run_ahead(&spawned, evidence, &state.seeding.scale).await;
+            run_ahead(&spawned, evidence, &state.scale).await;
         }
     });
     reply(StatusCode::ACCEPTED, json!({"outcome": "accepted"}))
@@ -857,7 +884,7 @@ mod tests {
             catalog: rig.catalog.clone(),
             timelines: rig.timelines.clone(),
             vaults: one_vault(),
-            seeding: rig.seeding.clone(),
+            scale: rig.scale.clone(),
             sessions: Arc::new(Mutex::new(sessions)),
             heimdall: heimdall.clone(),
             auth: Arc::default(),
@@ -1034,6 +1061,82 @@ mod tests {
         assert!(reason.contains("seed") && !reason.contains("10.0.0.7"), "{reason}");
     }
 
+
+    /// A world that is seeding, failed or a Draft is not played: the refusal
+    /// is a 409 that names the status, and no model is asked.
+    #[tokio::test]
+    async fn play_on_a_world_that_is_not_ready_is_refused_with_its_status() {
+        let app = app_over(deferred_rig(), &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_vault_over_http(&app, &cookie).await;
+        let asked = app.rig.port.seen_requests().len();
+
+        let (status, body) = play_text(&app, &cookie, &timeline, "I look around.", None).await;
+        assert_eq!((status, body["status"].as_str()), (StatusCode::CONFLICT, Some("seeding")), "{body}");
+
+        app.rig.port.push(Err("http://10.0.0.7:9/secret endpoint down"));
+        eventually(async || timeline_status(&app, &cookie, &timeline).await.filter(|(state, _)| state == "failed")).await;
+        let (status, body) = play_text(&app, &cookie, &timeline, "I look around.", None).await;
+        assert_eq!((status, body["status"].as_str()), (StatusCode::CONFLICT, Some("failed")), "{body}");
+        assert!(body["reason"].as_str().unwrap().contains("seed"), "{body}");
+
+        // A Draft the catalog calls Ready is still not played.
+        app.rig.catalog.lock().await.settle_seed(&timeline, None).unwrap();
+        let (status, body) = play_text(&app, &cookie, &timeline, "I look around.", None).await;
+        assert_eq!((status, body["status"].as_str()), (StatusCode::CONFLICT, Some("draft")), "{body}");
+        assert_eq!(app.rig.port.seen_requests().len(), asked + 1, "only the seed's own request reached the model");
+        let (_, _, view) = call(&app, Method::GET, &format!("/api/turn/{timeline}"), Some(&cookie), None).await;
+        assert!(view["turn"].is_null(), "no turn was admitted: {view}");
+    }
+
+    /// A turn that closes runs the world ahead; a turn that stops to ask the
+    /// player does not.
+    #[tokio::test]
+    async fn only_a_closed_turn_runs_the_world_ahead() {
+        let app = app_over(deferred_rig(), &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_vault_over_http(&app, &cookie).await;
+        let host = app.state.timelines.host(&timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        app.rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
+        app.rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
+        eventually(async || (timeline_status(&app, &cookie, &timeline).await.unwrap().0 == "ready").then_some(())).await;
+        // The sweep that follows activation meets a model that is down.
+        let mut answered = 0;
+        eventually(async || {
+            let seen = app.rig.port.seen_requests().len();
+            if seen > 2 && seen > answered {
+                answered = seen;
+                app.rig.port.push(Err("down"));
+            }
+            (seen > 2 && host.sweeping.try_lock().is_ok()).then_some(())
+        })
+        .await;
+        let elaborations = |app: &App| {
+            app.rig
+                .port
+                .seen_requests()
+                .iter()
+                .filter(|request| serde_json::to_string(request).unwrap().contains(crate::begin::tests::NOTE))
+                .count()
+        };
+        let before = elaborations(&app);
+
+        app.rig.port.push(Ok(output("r0", vec![call_event("c0", ASK_PLAYER_TOOL, json!({"question": "Which way?"}))])));
+        let (status, body) = play_text(&app, &cookie, &timeline, "A crossroads.", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let view = settled_turn(&app, &cookie, &timeline).await;
+        assert_eq!(view["turn"]["state"], "awaiting_player");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(elaborations(&app), before, "an open question runs nothing ahead");
+
+        let token = view["turn"]["question"]["token"].as_str().unwrap().to_owned();
+        app.rig.port.push(Ok(output("r1", vec![call_event("c1", END_TURN_TOOL, json!({}))])));
+        app.rig.port.push(Ok(output("proj-0", vec![text_event("You choose.")])));
+        let (status, body) = play_text(&app, &cookie, &timeline, "left", Some(&token)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        eventually(async || (elaborations(&app) > before).then_some(())).await;
+    }
     #[tokio::test]
     async fn logout_revokes_the_cookie_even_when_heimdall_is_unreachable() {
         let app = app(vec![], &["alice"]).await;
