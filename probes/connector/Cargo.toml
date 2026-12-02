@@ -1,0 +1,24 @@
+# Decision probe: does Ghostlight's connector lane speak Eureka's claude-connector
+# contract? Detached from the Ghostlight workspace on purpose; nothing here ships.
+[package]
+name = "connector-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "probe-codex"
+path = "src/bin/probe_codex.rs"
+
+[[bin]]
+name = "probe-model"
+path = "src/bin/probe_model.rs"
+
+[dependencies]
+# The exact client Ghostlight pins (Cargo.toml:18 of Ghostlight).
+codex-connector = { git = "https://github.com/GameCult/CodexConnector.git", rev = "68fe94b9475823de92ed766a97ea962d48723708" }
+# The contract claude-connector serves (Forge origin/main).
+model-connector = { git = "https://eureka.gamecult.org/forge/GameCult/ModelConnector.git", rev = "edf2f8e03cbb61df385b9b145b46f676ce3b70d5" }
+sha2 = "0.10"
