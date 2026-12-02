@@ -53,7 +53,7 @@ impl From<String> for TurnFault {
         Self { detail, class: InferenceFaultClass::Unclassified }
     }
 }
-use codex_connector::{CodexInputItem, CodexToolDefinition};
+use model_connector::{InputItem, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1940,7 +1940,7 @@ impl PlayTable {
         snapshot: &WorldSnapshot,
         dispatched: &[SubjectId],
         principal: &VerifiedPrincipalEvidence,
-    ) -> Result<Vec<CodexToolDefinition>, String> {
+    ) -> Result<Vec<ToolDefinition>, String> {
         let mut tools = authoring_tools(PLAY_TOOLS).map_err(|error| error.to_string())?;
         tools.extend(control_tools());
         let Some(player) = player_subject(snapshot, principal) else {
@@ -2815,7 +2815,7 @@ fn handle_for(id: SubjectId) -> String {
 /// vocabulary a Dungeon-only presentation concern. The id itself comes from
 /// the library's own `id_text` (PA.f113) — Dungeon no longer keeps its own
 /// copy of the debug-paren strip `table_view` uses to print it.
-fn annotate_actor_tools(tools: &mut [CodexToolDefinition], snapshot: &WorldSnapshot, subject: SubjectId) {
+fn annotate_actor_tools(tools: &mut [ToolDefinition], snapshot: &WorldSnapshot, subject: SubjectId) {
     let label = subject_label(snapshot, subject);
     let id = id_text(subject);
     for tool in tools {
@@ -2867,9 +2867,9 @@ fn actor_prefix(subject: SubjectId) -> String {
     format!("{}{HANDLE_SEPARATOR}", handle_for(subject))
 }
 
-fn control_tools() -> Vec<CodexToolDefinition> {
+fn control_tools() -> Vec<ToolDefinition> {
     vec![
-        CodexToolDefinition {
+        ToolDefinition {
             name: DISPATCH_TOOL.into(),
             description: "Dispatch one or more subjects to act this round, each named by its full id \
 exactly as table_view prints it in brackets — never the short <handle>__ prefix an actor tool's own \
@@ -2877,17 +2877,17 @@ name carries. An id naming no dispatchable subject is refused, quoting the text 
                 .into(),
             parameters_json: r#"{"type":"object","properties":{"subjects":{"type":"array","items":{"type":"string"}}},"required":["subjects"]}"#.into(),
         },
-        CodexToolDefinition {
+        ToolDefinition {
             name: ADVANCE_TIME_TOOL.into(),
             description: "Advance the world clock by a whole number of fictional minutes.".into(),
             parameters_json: r#"{"type":"object","properties":{"minutes":{"type":"integer","minimum":1}},"required":["minutes"]}"#.into(),
         },
-        CodexToolDefinition {
+        ToolDefinition {
             name: ASK_PLAYER_TOOL.into(),
             description: "Stop the turn and ask the player a question.".into(),
             parameters_json: r#"{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}"#.into(),
         },
-        CodexToolDefinition {
+        ToolDefinition {
             name: END_TURN_TOOL.into(),
             description: "End the turn: its consequences are settled.".into(),
             parameters_json: r#"{"type":"object","properties":{},"required":[]}"#.into(),
@@ -3083,8 +3083,8 @@ fn record_call(
 /// fully-resolved round before `round` as `AssistantText`/`ToolCall`/`ToolResult`
 /// items, exactly as `controllers.rs`'s own multi-round lanes rebuild their
 /// conversation from `completed` outputs.
-fn rebuild_conversation(turn: &PlayTurn, round: usize) -> Vec<CodexInputItem> {
-    let mut conversation = vec![CodexInputItem::UserText {
+fn rebuild_conversation(turn: &PlayTurn, round: usize) -> Vec<InputItem> {
+    let mut conversation = vec![InputItem::UserText {
         text: turn.opening_prompt.clone(),
     }];
     for (index, output) in turn.rounds.iter().enumerate() {
@@ -3096,7 +3096,7 @@ fn rebuild_conversation(turn: &PlayTurn, round: usize) -> Vec<CodexInputItem> {
             match event {
                 InferenceEvent::Text(text) => {
                     if !text.is_empty() {
-                        conversation.push(CodexInputItem::AssistantText { text: text.clone() });
+                        conversation.push(InputItem::AssistantText { text: text.clone() });
                     }
                 }
                 InferenceEvent::ToolCall {
@@ -3106,7 +3106,7 @@ fn rebuild_conversation(turn: &PlayTurn, round: usize) -> Vec<CodexInputItem> {
                 } => {
                     let this_slot = slot;
                     slot += 1;
-                    conversation.push(CodexInputItem::ToolCall {
+                    conversation.push(InputItem::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
@@ -3115,7 +3115,7 @@ fn rebuild_conversation(turn: &PlayTurn, round: usize) -> Vec<CodexInputItem> {
                         .call_record(index, this_slot)
                         .and_then(|call| call.result.clone())
                         .unwrap_or_default();
-                    conversation.push(CodexInputItem::ToolResult {
+                    conversation.push(InputItem::ToolResult {
                         call_id: call_id.clone(),
                         output: output_text,
                     });

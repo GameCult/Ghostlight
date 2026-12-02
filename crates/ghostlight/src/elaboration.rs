@@ -33,7 +33,7 @@ use super::{
     SubjectId, SubjectKind, WorldId, WorldPatch, WorldPhase, WorldSnapshot,
 };
 use async_trait::async_trait;
-use codex_connector::CodexInputItem;
+use model_connector::InputItem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -349,7 +349,7 @@ pub(super) struct ElaborationCapture {
 }
 
 pub(super) enum ElaborationLoopEvaluation {
-    Continue { conversation: Vec<CodexInputItem> },
+    Continue { conversation: Vec<InputItem> },
     Complete { capture: ElaborationCapture },
 }
 
@@ -1135,7 +1135,7 @@ pub(super) fn evaluate_elaboration_loop(
     budget: usize,
 ) -> Result<ElaborationLoopEvaluation, ControllerError> {
     check_refusals(refusals, completed.len())?;
-    let mut conversation = vec![CodexInputItem::UserText {
+    let mut conversation = vec![InputItem::UserText {
         text: prompt.to_owned(),
     }];
     let mut fold = DraftFold::default();
@@ -1155,7 +1155,7 @@ pub(super) fn evaluate_elaboration_loop(
             match event {
                 InferenceEvent::Text(text) => {
                     if !text.is_empty() {
-                        conversation.push(CodexInputItem::AssistantText { text: text.clone() });
+                        conversation.push(InputItem::AssistantText { text: text.clone() });
                     }
                 }
                 InferenceEvent::ToolCall {
@@ -1164,13 +1164,13 @@ pub(super) fn evaluate_elaboration_loop(
                     arguments,
                 } => {
                     called_tool = true;
-                    conversation.push(CodexInputItem::ToolCall {
+                    conversation.push(InputItem::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
                     let result = fold.apply(name, arguments);
-                    conversation.push(CodexInputItem::ToolResult {
+                    conversation.push(InputItem::ToolResult {
                         call_id: call_id.clone(),
                         output: result,
                     });
@@ -1187,7 +1187,7 @@ pub(super) fn evaluate_elaboration_loop(
                     "a refusal follows a round that submitted nothing".into(),
                 ));
             }
-            conversation.push(CodexInputItem::UserText {
+            conversation.push(InputItem::UserText {
                 text: render_refusal(&refusal.mismatches),
             });
             fold = DraftFold::default();
@@ -1439,7 +1439,7 @@ pub(super) fn elaboration_request(
     round: usize,
     model: &str,
     instructions: &str,
-    input: Vec<CodexInputItem>,
+    input: Vec<InputItem>,
 ) -> Result<InferenceRequest, ControllerError> {
     tool_request(
         command_id,
@@ -2035,7 +2035,7 @@ fn seed_request(
     command_id: CommandId,
     round: usize,
     model: &str,
-    input: Vec<CodexInputItem>,
+    input: Vec<InputItem>,
 ) -> Result<InferenceRequest, ControllerError> {
     tool_request(
         command_id,
@@ -2213,7 +2213,7 @@ mod tests {
         let recomputed: Vec<String> = conversation
             .iter()
             .filter_map(|item| match item {
-                CodexInputItem::ToolResult { output, .. } => Some(output.clone()),
+                InputItem::ToolResult { output, .. } => Some(output.clone()),
                 _ => None,
             })
             .collect();
@@ -2389,13 +2389,13 @@ mod tests {
         .unwrap() else {
             panic!("a refused round finalized instead of reopening");
         };
-        let CodexInputItem::UserText { text } = conversation.last().unwrap() else {
+        let InputItem::UserText { text } = conversation.last().unwrap() else {
             panic!("the refusal is not the next user turn");
         };
         assert!(text.contains("The world refused the patch you submitted"));
         assert!(text.contains(&render_mismatch(&Mismatch::NoCanonicalChange)));
         assert!(
-            matches!(&conversation[1], CodexInputItem::ToolCall { name, .. } if name == "declare_place"),
+            matches!(&conversation[1], InputItem::ToolCall { name, .. } if name == "declare_place"),
             "the refused round's calls left the conversation"
         );
         assert_eq!(

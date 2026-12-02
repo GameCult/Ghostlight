@@ -31,11 +31,12 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use codex_connector::{
-    CodexConnectorClient, CodexConnectorClientError, CodexInputItem, CodexProviderRequest,
-    CodexRefusal, CodexToolChoice, CodexToolDefinition, CodexTransportDisposition,
-    CodexTransportEventPayload, CodexTransportInvocation, CodexTransportOutcome,
-    provider_request_sha256,
+use model_connector::{
+    ConnectorClient, ConnectorClientError, FailureKind, InputItem, ProviderRequest, ReasoningEffort,
+    Refusal,
+    ToolChoice, ToolDefinition, TransportDisposition, TransportEventPayload, TransportInvocation,
+    TransportResult,
+    TransportOutcome, provider_request_sha256,
 };
 use cultcache_rs::{CacheBackingStore, CultCacheEnvelope, OwnedRedbMessagePackBackingStore};
 use ghostlight_persona_projection::{
@@ -78,11 +79,11 @@ pub(super) const CELL_TOOL_STEP_BUDGET: usize = 2;
 /// carried by tool identity, never by a model-written argument.
 const HANDLE_SEPARATOR: &str = "__";
 const PERSONA_WORD_BUDGET: usize = 180;
-const CONTROLLER_WORK_ROW: &str = "controller_work.v18";
+const CONTROLLER_WORK_ROW: &str = "controller_work.v19";
 /// The `controller-work` state slot's schema. `pub` so a deploy recipe (or a
 /// test pinning one) can check
 /// itself against this constant instead of hand-copying the version number.
-pub const CONTROLLER_WORK_SCHEMA: &str = "ghostlight.controller_work.v18";
+pub const CONTROLLER_WORK_SCHEMA: &str = "ghostlight.controller_work.v19";
 
 /// The Interpreter's byte-span capture tool. It is not the generated `speak`
 /// affordance tool: one captures an utterance out of preserved prose, the other
@@ -124,7 +125,7 @@ pub enum InferencePurpose {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceRequest {
     purpose: InferencePurpose,
-    provider: CodexProviderRequest,
+    provider: ProviderRequest,
 }
 
 impl InferenceRequest {
@@ -141,7 +142,7 @@ impl InferenceRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedInference {
     pub purpose: InferencePurpose,
-    pub(super) invocation: CodexTransportInvocation,
+    pub(super) invocation: TransportInvocation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +254,28 @@ pub enum InferenceFaultClass {
     /// A recording port refused the call because it could pass the run's
     /// token cap. Nothing was sent; the run stops and does not retry.
     BudgetExhausted,
+    /// The connector does not allow the requested model. Terminal: the lane's
+    /// model name is wrong for this connector.
+    ModelNotAllowed,
+    /// The requested output allowance exceeds the connector's bound.
+    OutputBound,
+    /// The request is larger than the connector will carry.
+    PayloadBound,
+    /// The connector found another provider's reasoning state in the request.
+    ForeignReasoningState,
+    /// The provider is refusing requests until its own window resets.
+    ProviderRejected,
+    /// The provider answered that the request is too frequent.
+    RateLimited,
+    /// The provider could not be reached or answered with an outage.
+    Unavailable,
+    /// The provider judged the request itself invalid. Terminal.
+    InvalidRequest,
+    /// The provider rejected the connector's credential. Terminal.
+    Authentication,
+    /// The provider failed in a way it did not type, or its result could not
+    /// be carried. Terminal.
+    ProviderFailed,
     Unclassified,
 }
 
@@ -340,7 +363,7 @@ impl InferenceFault {
 }
 
 /// A call id the connector's own validators would refuse cannot be persisted:
-/// the evaluator rebuilds these into `CodexInputItem`s that `validate()` will
+/// the evaluator rebuilds these into `InputItem`s that `validate()` will
 /// see again. Both the local and SDK ports police a provider reply against
 /// this one rule, so there is one copy rather than two that can drift.
 pub(super) fn call_id_is_valid(call_id: &str) -> bool {
@@ -416,16 +439,17 @@ impl TracingInferencePort {
         out.push_str("-- input --\n");
         for item in &request.input {
             match item {
-                CodexInputItem::UserText { text } => out.push_str(&format!("[user]\n{text}\n")),
-                CodexInputItem::AssistantText { text } => {
+                InputItem::UserText { text } => out.push_str(&format!("[user]\n{text}\n")),
+                InputItem::AssistantText { text } => {
                     out.push_str(&format!("[assistant]\n{text}\n"));
                 }
-                CodexInputItem::ToolCall {
+                InputItem::ToolCall {
                     name, arguments, ..
                 } => out.push_str(&format!("[tool call {name}]\n{arguments}\n")),
-                CodexInputItem::ToolResult { output, .. } => {
+                InputItem::ToolResult { output, .. } => {
                     out.push_str(&format!("[tool result]\n{output}\n"));
                 }
+                InputItem::ReasoningState { .. } => out.push_str("[reasoning state]\n"),
             }
         }
         if !request.tools.is_empty() {
@@ -501,7 +525,7 @@ impl PreparedInference {
             serde_json::to_vec(&request)
                 .map_err(|_| InferenceFault::new("an inference request could not be serialized"))?;
         let purpose = request.purpose;
-        let invocation = CodexTransportInvocation::new(
+        let invocation = TransportInvocation::new(
             caller_runtime_id,
             expires_at_unix_ms,
             Sha256::digest(request_bytes).into(),
@@ -515,16 +539,20 @@ impl PreparedInference {
     }
 }
 
-/// Production lowering to CodexConnector. There is deliberately no retry,
-/// fallback model, output repair, or stage registry here; transport failure is
-/// returned to the owning controller flow with its pending evidence intact.
+/// Production lowering to claude-connector over the model-connector v4
+/// contract. The port is one shot: it makes no retry, fallback model or output
+/// repair. Whether a fault may be tried again is the fault's own disposition,
+/// derived here from the typed refusal or failure kind and never from a
+/// transport string; the owning flow decides when, and a run's token cap bounds
+/// it. This is the only code that reads the connector key or speaks to the
+/// connector.
 #[derive(Clone)]
-struct CodexConnectorInferencePort {
-    client: CodexConnectorClient,
+struct ConnectorInferencePort {
+    client: ConnectorClient,
     caller_runtime_id: String,
 }
 
-impl CodexConnectorInferencePort {
+impl ConnectorInferencePort {
     fn new(
         endpoint: SocketAddr,
         connection_key: String,
@@ -533,16 +561,16 @@ impl CodexConnectorInferencePort {
         let caller_runtime_id = caller_runtime_id.into();
         if caller_runtime_id.trim().is_empty() || caller_runtime_id.trim() != caller_runtime_id {
             return Err(InferenceFault::new(
-                "CodexConnector caller runtime must be one exact nonempty identity",
+                "the connector caller runtime must be one exact nonempty identity",
             ));
         }
-        let client = CodexConnectorClient::new(
+        let client = ConnectorClient::new(
             endpoint,
             connection_key,
             MAX_CONNECTOR_FRAME_BYTES,
             Some(RESPONSE_TIMEOUT),
         )
-        .map_err(|_| InferenceFault::new("the CodexConnector client could not be built"))?;
+        .map_err(|_| InferenceFault::new("the connector client could not be built"))?;
         Ok(Self {
             client,
             caller_runtime_id,
@@ -556,14 +584,14 @@ impl CodexConnectorInferencePort {
     ) -> Result<Self, InferenceFault> {
         let bytes = Zeroizing::new(
             std::fs::read(path.as_ref())
-                .map_err(|_| InferenceFault::new("the CodexConnector key file could not be read"))?,
+                .map_err(|_| InferenceFault::new("the connector key file could not be read"))?,
         );
         let raw = std::str::from_utf8(bytes.as_slice())
-            .map_err(|_| InferenceFault::new("the CodexConnector key file is not UTF-8"))?;
+            .map_err(|_| InferenceFault::new("the connector key file is not UTF-8"))?;
         let key = raw.trim_end_matches(['\r', '\n']);
         if key.is_empty() || key.len() != raw.trim().len() {
             return Err(InferenceFault::new(
-                "CodexConnector key file is empty or has surrounding whitespace",
+                "the connector key file is empty or has surrounding whitespace",
             ));
         }
         Self::new(endpoint, key.to_owned(), caller_runtime_id)
@@ -575,84 +603,169 @@ impl CodexConnectorInferencePort {
                 "persisted inference caller does not match the configured runtime identity",
             ));
         }
-        let result = self
-            .client
-            .execute(&request.invocation)
-            .map_err(|error| match error {
-                CodexConnectorClientError::Connection(_) => {
-                    InferenceFault::retryable("the CodexConnector connection failed")
-                }
-                CodexConnectorClientError::InvalidConfig
-                | CodexConnectorClientError::FrameSize
-                | CodexConnectorClientError::Encoding
-                | CodexConnectorClientError::Transport(_) => {
-                    InferenceFault::integrity_violation("the CodexConnector transport failed")
-                }
-            })?;
-        let (events, receipt) = match result.disposition {
-            CodexTransportDisposition::Refused(reason) => {
-                return Err(match reason {
-                    CodexRefusal::InFlight => {
-                        InferenceFault::retryable("CodexConnector refused request: in flight")
-                    }
-                    CodexRefusal::Capacity => {
-                        InferenceFault::retryable("CodexConnector refused request: at capacity")
-                    }
-                    CodexRefusal::Expired => {
-                        InferenceFault::new("CodexConnector refused request: expired")
-                    }
-                    CodexRefusal::Indeterminate => {
-                        InferenceFault::new("CodexConnector refused request: indeterminate")
-                    }
-                    CodexRefusal::IdentitySubstitution => InferenceFault::integrity_violation(
-                        "CodexConnector refused request: identity substitution",
-                    ),
-                    CodexRefusal::ProviderDigestSubstitution => InferenceFault::integrity_violation(
-                        "CodexConnector refused request: provider digest substitution",
-                    ),
-                    CodexRefusal::Policy => {
-                        InferenceFault::integrity_violation("CodexConnector refused request: policy")
-                    }
-                    CodexRefusal::ReplayConflict => InferenceFault::integrity_violation(
-                        "CodexConnector refused request: replay conflict",
-                    ),
-                    CodexRefusal::Malformed => InferenceFault::integrity_violation(
-                        "CodexConnector refused request: malformed",
-                    ),
-                });
-            }
-            CodexTransportDisposition::Transported { events, receipt } => (events, receipt),
-        };
-        if let CodexTransportOutcome::Failed { .. } = &receipt.outcome {
-            return Err(InferenceFault::new("the Codex provider reported a failed outcome"));
+        lift_result(
+            self.client
+                .execute(&request.invocation)
+                .map_err(client_fault)?,
+        )
+    }
+}
+
+/// What a connector result becomes: events and reported usage, or the typed
+/// fault its refusal or failure kind names.
+fn lift_result(result: TransportResult) -> Result<InferenceOutput, InferenceFault> {
+    let (events, receipt) = match result.disposition {
+        TransportDisposition::Refused(reason) => return Err(refusal_fault(reason)),
+        TransportDisposition::Transported { events, receipt } => (events, receipt),
+    };
+    let usage = match &receipt.outcome {
+        TransportOutcome::Completed { usage, .. } => TokenUsage {
+            // The whole prompt, cache traffic included, as `TokenUsage`
+            // defines it; the provider counts cache reads and writes apart
+            // from plain input.
+            prompt: usage
+                .input_tokens
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_write_tokens),
+            completion: usage.output_tokens,
+            cached_prompt: Some(usage.cache_read_tokens),
+        },
+        TransportOutcome::Failed { kind, message, .. } => {
+            // The provider's own words go to the operator log, never into
+            // the fault: a fault's detail is fixed text.
+            tracing::warn!(kind = ?kind, message = %message, "the connector reported a failed outcome");
+            return Err(failure_fault(*kind));
         }
-        let events = events
-            .into_iter()
-            .map(|event| match event.payload {
-                CodexTransportEventPayload::TextDelta { text } => InferenceEvent::Text(text),
-                CodexTransportEventPayload::ToolCall {
-                    call_id,
-                    name,
-                    arguments,
-                } => InferenceEvent::ToolCall {
-                    call_id,
-                    name,
-                    arguments,
-                },
-            })
-            .collect();
-        let receipt_bytes = rmp_serde::to_vec_named(&receipt)
-            .map_err(|_| InferenceFault::new("the CodexConnector receipt could not be encoded"))?;
-        Ok(InferenceOutput {
-            events,
-            receipt_digest: format!("sha256:{:x}", Sha256::digest(&receipt_bytes)),
-            usage: None,
+    };
+    // A reasoning block is opaque and Ghostlight replays no provider
+    // state, so only text and tool calls become events.
+    let events = events
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            TransportEventPayload::TextDelta { text } => Some(InferenceEvent::Text(text)),
+            TransportEventPayload::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => Some(InferenceEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            }),
+            TransportEventPayload::ReasoningState { .. } => None,
         })
+        .collect();
+    let receipt_bytes = rmp_serde::to_vec_named(&receipt)
+        .map_err(|_| InferenceFault::new("the connector receipt could not be encoded"))?;
+    Ok(InferenceOutput {
+        events,
+        receipt_digest: format!("sha256:{:x}", Sha256::digest(&receipt_bytes)),
+        usage: Some(usage),
+    })
+}
+
+/// A client-side failure. A connection that closed, reset, timed out or never
+/// opened is retryable: a connector replays a completed request by its id, so
+/// asking again cannot double-spend. Everything else means the exchange itself
+/// is wrong.
+fn client_fault(error: ConnectorClientError) -> InferenceFault {
+    use std::io::ErrorKind;
+    match error {
+        ConnectorClientError::Connection(io) => match io.kind() {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+                InferenceFault::retryable("the connector did not answer in time")
+                    .classed(InferenceFaultClass::Timeout)
+            }
+            ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe => {
+                InferenceFault::retryable("the connector closed the connection before a reply")
+                    .classed(InferenceFaultClass::NoResponse)
+            }
+            _ => InferenceFault::retryable("the connector connection failed")
+                .classed(InferenceFaultClass::Connect),
+        },
+        ConnectorClientError::InvalidConfig
+        | ConnectorClientError::FrameSize
+        | ConnectorClientError::RequestIdTooLong
+        | ConnectorClientError::Transport(_) => {
+            InferenceFault::integrity_violation("the connector transport failed")
+        }
+    }
+}
+
+/// One fault class per refusal the connector can name. Capacity and in-flight
+/// are the connector asking to be tried later. The identity, digest, replay
+/// and framing refusals mean the exchange is not what it claims. A model, size
+/// or provider refusal is final for this request and stays visible: it is
+/// recoverable by an operator, never retried, and not an integrity breach.
+fn refusal_fault(reason: Refusal) -> InferenceFault {
+    match reason {
+        Refusal::InFlight => InferenceFault::retryable("the connector refused the request: in flight"),
+        Refusal::Capacity => InferenceFault::retryable("the connector refused the request: at capacity"),
+        Refusal::Expired => InferenceFault::new("the connector refused the request: expired"),
+        Refusal::Indeterminate => InferenceFault::new("the connector refused the request: indeterminate"),
+        Refusal::IdentitySubstitution => InferenceFault::integrity_violation(
+            "the connector refused the request: identity substitution",
+        ),
+        Refusal::ProviderDigestSubstitution => InferenceFault::integrity_violation(
+            "the connector refused the request: provider digest substitution",
+        ),
+        Refusal::ReplayConflict => InferenceFault::integrity_violation(
+            "the connector refused the request: replay conflict",
+        ),
+        Refusal::Malformed => {
+            InferenceFault::integrity_violation("the connector refused the request: malformed")
+        }
+        Refusal::ForeignReasoningState => InferenceFault::integrity_violation(
+            "the connector refused the request: foreign reasoning state",
+        )
+        .classed(InferenceFaultClass::ForeignReasoningState),
+        Refusal::ModelNotAllowed => {
+            InferenceFault::new("the connector does not allow the requested model")
+                .classed(InferenceFaultClass::ModelNotAllowed)
+        }
+        Refusal::OutputBound => {
+            InferenceFault::new("the requested output exceeds the connector's bound")
+                .classed(InferenceFaultClass::OutputBound)
+        }
+        Refusal::PayloadBound => {
+            InferenceFault::new("the request exceeds the connector's payload bound")
+                .classed(InferenceFaultClass::PayloadBound)
+        }
+        Refusal::ProviderRejected => {
+            InferenceFault::new("the provider is refusing requests right now")
+                .classed(InferenceFaultClass::ProviderRejected)
+        }
+    }
+}
+
+/// A provider failure outcome by its typed kind. Rate limits, an unavailable
+/// provider and a provider timeout clear with time and are retryable. An
+/// invalid request, a failed credential or a provider fault will answer the
+/// same way again, so they are terminal.
+fn failure_fault(kind: FailureKind) -> InferenceFault {
+    match kind {
+        FailureKind::RateLimited => InferenceFault::retryable("the provider rate-limited the request")
+            .classed(InferenceFaultClass::RateLimited),
+        FailureKind::Unavailable => InferenceFault::retryable("the provider is unavailable")
+            .classed(InferenceFaultClass::Unavailable),
+        FailureKind::Timeout => InferenceFault::retryable("the provider timed out")
+            .classed(InferenceFaultClass::Timeout),
+        FailureKind::InvalidRequest => InferenceFault::new("the provider rejected the request as invalid")
+            .classed(InferenceFaultClass::InvalidRequest),
+        FailureKind::Authentication => InferenceFault::new("the provider rejected the connector's credential")
+            .classed(InferenceFaultClass::Authentication),
+        FailureKind::ResultSize | FailureKind::Provider => {
+            InferenceFault::new("the provider reported a failed outcome")
+                .classed(InferenceFaultClass::ProviderFailed)
+        }
     }
 }
 
 #[async_trait]
-impl InferencePort for CodexConnectorInferencePort {
+impl InferencePort for ConnectorInferencePort {
     fn prepare(&self, request: InferenceRequest) -> Result<PreparedInference, InferenceFault> {
         PreparedInference::prepare(
             &self.caller_runtime_id,
@@ -665,7 +778,7 @@ impl InferencePort for CodexConnectorInferencePort {
         let port = self.clone();
         tokio::task::spawn_blocking(move || port.execute(request))
             .await
-            .map_err(|_| InferenceFault::new("the CodexConnector worker task failed"))?
+            .map_err(|_| InferenceFault::new("the connector worker task failed"))?
     }
 }
 
@@ -1712,14 +1825,12 @@ fn prose_request_shape_is_valid(request: &PreparedInference) -> bool {
     provider.input.len() == 1
         && matches!(
             provider.input.first(),
-            Some(CodexInputItem::UserText { .. })
+            Some(InputItem::UserText { .. })
         )
         && provider.tools.is_empty()
-        && provider.tool_choice == CodexToolChoice::Auto
+        && provider.tool_choice == ToolChoice::Auto
         && !provider.parallel_tool_calls
-        && provider.output_format_name.is_none()
         && provider.output_schema_json.is_none()
-        && provider.previous_response_id.is_none()
 }
 
 fn persona_request_shape_is_valid(request: &PreparedInference) -> bool {
@@ -2552,7 +2663,7 @@ impl ControllerModels {
 pub enum ControllerOpenError {
     #[error("controller model IDs must be exact nonempty identifiers without whitespace")]
     InvalidModels,
-    #[error("CodexConnector controller transport could not open: {0}")]
+    #[error("the connector transport could not open: {0}")]
     Connector(#[from] InferenceFault),
     #[error("controller work journal could not open: {0}")]
     WorkStore(String),
@@ -2566,18 +2677,27 @@ pub enum ControllerOpenError {
     HostedEndpointNotHttps,
     #[error("the hosted inference key file is unreadable, empty, or is not one run of visible ASCII")]
     HostedKeyUnreadable,
+    #[error("the SDK sidecar prefix claims the connector model `{model}`")]
+    SidecarClaimsConnectorModel { model: String },
     #[error("two inference transports both claim model prefix `{prefix}`")]
     SharedModelPrefix { prefix: String },
     #[error("the {transport} inference transport's model prefix must not be empty")]
     EmptyModelPrefix { transport: &'static str },
 }
 
-/// Everything the CodexConnector transport needs to open, gathered so
+/// Everything the connector transport needs to open, gathered so
 /// `ControllerRunner::open` takes a port rather than building one.
 pub struct ConnectorBinding {
     pub endpoint: SocketAddr,
     pub key_path: PathBuf,
     pub caller_runtime_id: String,
+}
+
+/// Whether a model name is one claude-connector serves: its allow list is the
+/// `claude-<tier>-5-5` family. The connector owns the list; this reads only the
+/// naming shape so an overlapping sidecar prefix is refused at open.
+fn names_connector_model(model: &str) -> bool {
+    model.starts_with("claude-") && model.ends_with("-5-5")
 }
 
 /// Builds the one port every lane shares. A lane whose model no configured
@@ -2593,7 +2713,7 @@ pub fn open_inference(
     models: &[&str],
 ) -> Result<Arc<dyn InferencePort>, ControllerOpenError> {
     let connector: Option<Arc<dyn InferencePort>> = match connector {
-        Some(binding) => Some(Arc::new(CodexConnectorInferencePort::from_secret_file(
+        Some(binding) => Some(Arc::new(ConnectorInferencePort::from_secret_file(
             binding.endpoint,
             binding.key_path,
             binding.caller_runtime_id,
@@ -2656,6 +2776,16 @@ pub fn open_inference(
         return Err(ControllerOpenError::SharedModelPrefix {
             prefix: pair[0].to_owned(),
         });
+    }
+    if connector.is_some() && sdk.is_some() {
+        if let Some(model) = models
+            .iter()
+            .find(|model| names_connector_model(model) && model.starts_with(&sdk_model_prefix))
+        {
+            return Err(ControllerOpenError::SidecarClaimsConnectorModel {
+                model: (*model).to_owned(),
+            });
+        }
     }
     let routed = RoutedInferencePort::new(connector, sdk, sdk_model_prefix, claims);
     for &model in models {
@@ -5627,7 +5757,7 @@ pub(super) fn tool_decode_need(name: &str, arguments: &str, detail: &str) -> Con
 }
 
 enum InterpreterLoopEvaluation {
-    Continue { conversation: Vec<CodexInputItem> },
+    Continue { conversation: Vec<InputItem> },
     Complete { capture: NarrativeCapture },
 }
 
@@ -5811,7 +5941,7 @@ fn evaluate_interpreter_loop(
     prompt: &str,
     completed: &[InferenceOutput],
 ) -> Result<InterpreterLoopEvaluation, ControllerError> {
-    let mut conversation = vec![CodexInputItem::UserText {
+    let mut conversation = vec![InputItem::UserText {
         text: prompt.to_owned(),
     }];
     let mut fold = InterpreterFold::new(source.clone());
@@ -5831,7 +5961,7 @@ fn evaluate_interpreter_loop(
             match event {
                 InferenceEvent::Text(text) => {
                     if !text.is_empty() {
-                        conversation.push(CodexInputItem::AssistantText { text: text.clone() });
+                        conversation.push(InputItem::AssistantText { text: text.clone() });
                     }
                 }
                 InferenceEvent::ToolCall {
@@ -5840,13 +5970,13 @@ fn evaluate_interpreter_loop(
                     arguments,
                 } => {
                     called_tool = true;
-                    conversation.push(CodexInputItem::ToolCall {
+                    conversation.push(InputItem::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
                     let result = interpreter_tool_result(&mut fold, name, arguments);
-                    conversation.push(CodexInputItem::ToolResult {
+                    conversation.push(InputItem::ToolResult {
                         call_id: call_id.clone(),
                         output: result,
                     });
@@ -5920,7 +6050,7 @@ fn handle_prefix(handle: usize) -> String {
 /// decided by which tool was called rather than by an argument the model writes.
 /// A shared tool with a `subject` argument is the forgeable shape: it would let
 /// one constituent's turn propose for another.
-fn cell_catalog_tools(constituents: &[ConstituentWork]) -> Vec<CodexToolDefinition> {
+fn cell_catalog_tools(constituents: &[ConstituentWork]) -> Vec<ToolDefinition> {
     constituents
         .iter()
         .enumerate()
@@ -5962,7 +6092,7 @@ struct GroupedCapture {
 }
 
 enum GroupedLoopEvaluation {
-    Continue { conversation: Vec<CodexInputItem> },
+    Continue { conversation: Vec<InputItem> },
     Complete { capture: GroupedCapture },
 }
 
@@ -6136,7 +6266,7 @@ fn evaluate_grouped_loop(
     constituents: &[ConstituentWork],
     completed: &[InferenceOutput],
 ) -> Result<GroupedLoopEvaluation, ControllerError> {
-    let mut conversation = vec![CodexInputItem::UserText {
+    let mut conversation = vec![InputItem::UserText {
         text: prompt.to_owned(),
     }];
     let mut fold = GroupedFold::new();
@@ -6154,7 +6284,7 @@ fn evaluate_grouped_loop(
             match event {
                 InferenceEvent::Text(text) => {
                     if !text.is_empty() {
-                        conversation.push(CodexInputItem::AssistantText { text: text.clone() });
+                        conversation.push(InputItem::AssistantText { text: text.clone() });
                     }
                 }
                 InferenceEvent::ToolCall {
@@ -6163,13 +6293,13 @@ fn evaluate_grouped_loop(
                     arguments,
                 } => {
                     called_tool = true;
-                    conversation.push(CodexInputItem::ToolCall {
+                    conversation.push(InputItem::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
                     let result = grouped_tool_result(constituents, &mut fold, name, arguments)?;
-                    conversation.push(CodexInputItem::ToolResult {
+                    conversation.push(InputItem::ToolResult {
                         call_id: call_id.clone(),
                         output: result,
                     });
@@ -6245,7 +6375,7 @@ fn grouped_request(
     round: usize,
     model: &str,
     constituents: &[ConstituentWork],
-    input: Vec<CodexInputItem>,
+    input: Vec<InputItem>,
 ) -> Result<InferenceRequest, ControllerError> {
     tool_request(
         command_id,
@@ -6281,7 +6411,7 @@ fn grouped_pending(checkpoint: GroupedCheckpoint, reason: ControllerPendingReaso
     }
 }
 enum OperationalLoopEvaluation {
-    Continue { conversation: Vec<CodexInputItem> },
+    Continue { conversation: Vec<InputItem> },
     Complete { capture: OperationalCapture },
 }
 
@@ -6429,7 +6559,7 @@ fn evaluate_operational_loop(
     granted: &[AffordanceSnapshot],
     completed: &[InferenceOutput],
 ) -> Result<OperationalLoopEvaluation, ControllerError> {
-    let mut conversation = vec![CodexInputItem::UserText {
+    let mut conversation = vec![InputItem::UserText {
         text: prompt.to_owned(),
     }];
     let mut fold = OperationalFold::new();
@@ -6450,7 +6580,7 @@ fn evaluate_operational_loop(
             match event {
                 InferenceEvent::Text(text) => {
                     if !text.is_empty() {
-                        conversation.push(CodexInputItem::AssistantText { text: text.clone() });
+                        conversation.push(InputItem::AssistantText { text: text.clone() });
                     }
                 }
                 InferenceEvent::ToolCall {
@@ -6459,13 +6589,13 @@ fn evaluate_operational_loop(
                     arguments,
                 } => {
                     called_tool = true;
-                    conversation.push(CodexInputItem::ToolCall {
+                    conversation.push(InputItem::ToolCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
                     let result = operational_tool_result(granted, &mut fold, name, arguments)?;
-                    conversation.push(CodexInputItem::ToolResult {
+                    conversation.push(InputItem::ToolResult {
                         call_id: call_id.clone(),
                         output: result,
                     });
@@ -6643,8 +6773,8 @@ fn persona_request(
     // constructor. Its only model-visible input is the dedicated natural-prose
     // prompt plus the smallest nonempty instruction required by the provider
     // transport contract.
-    let input = vec![CodexInputItem::UserText { text: prompt }];
-    let mut provider = CodexProviderRequest::new(
+    let input = vec![InputItem::UserText { text: prompt }];
+    let mut provider = ProviderRequest::new(
         provider_request_id(
             command_id,
             InferencePurpose::Persona,
@@ -6655,16 +6785,15 @@ fn persona_request(
         conversation_id(command_id, InferencePurpose::Persona, 0)?,
         model,
         PERSONA_PROVIDER_INSTRUCTIONS,
+        1_200,
     );
     provider.input = input;
-    provider.reasoning_effort = Some("low".into());
+    provider.reasoning_effort = Some(ReasoningEffort::Low);
     provider.tools = Vec::new();
-    provider.tool_choice = CodexToolChoice::Auto;
+    provider.tool_choice = ToolChoice::Auto;
     provider.parallel_tool_calls = false;
-    provider.output_format_name = None;
     provider.output_schema_json = None;
-    provider.max_output_tokens = Some(1_200);
-    Ok(InferenceRequest {
+        Ok(InferenceRequest {
         purpose: InferencePurpose::Persona,
         provider,
     })
@@ -6678,26 +6807,24 @@ fn text_request(
     prompt: String,
     max_output_tokens: u32,
 ) -> Result<InferenceRequest, ControllerError> {
-    let input = vec![CodexInputItem::UserText { text: prompt }];
+    let input = vec![InputItem::UserText { text: prompt }];
     let request = provider_request_id(command_id, purpose, 0, instructions, &input)?;
     let conversation = conversation_id(command_id, purpose, 0)?;
-    let mut provider = CodexProviderRequest::new(request, conversation, model, instructions);
+    let mut provider = ProviderRequest::new(request, conversation, model, instructions, max_output_tokens);
     provider.input = input;
-    provider.reasoning_effort = Some("low".into());
+    provider.reasoning_effort = Some(ReasoningEffort::Low);
     provider.tools = Vec::new();
-    provider.tool_choice = CodexToolChoice::Auto;
+    provider.tool_choice = ToolChoice::Auto;
     provider.parallel_tool_calls = false;
-    provider.output_format_name = None;
     provider.output_schema_json = None;
-    provider.max_output_tokens = Some(max_output_tokens);
-    Ok(InferenceRequest { purpose, provider })
+        Ok(InferenceRequest { purpose, provider })
 }
 
 fn interpreter_request(
     command_id: CommandId,
     round: usize,
     model: &str,
-    input: Vec<CodexInputItem>,
+    input: Vec<InputItem>,
 ) -> Result<InferenceRequest, ControllerError> {
     tool_request(
         command_id,
@@ -6716,7 +6843,7 @@ fn operational_request(
     round: usize,
     model: &str,
     granted: &[AffordanceSnapshot],
-    input: Vec<CodexInputItem>,
+    input: Vec<InputItem>,
 ) -> Result<InferenceRequest, ControllerError> {
     tool_request(
         command_id,
@@ -6752,28 +6879,27 @@ pub(super) fn tool_request(
     purpose: InferencePurpose,
     model: &str,
     instructions: &str,
-    input: Vec<CodexInputItem>,
-    tools: Vec<CodexToolDefinition>,
+    input: Vec<InputItem>,
+    tools: Vec<ToolDefinition>,
     shape: RequestShape,
 ) -> Result<InferenceRequest, ControllerError> {
-    let mut provider = CodexProviderRequest::new(
+    let mut provider = ProviderRequest::new(
         provider_request_id(command_id, purpose, round, instructions, &input)?,
         conversation_id(command_id, purpose, round)?,
         model,
         instructions,
+        shape.max_output_tokens,
     );
     provider.input = input;
-    provider.reasoning_effort = Some("medium".into());
+    provider.reasoning_effort = Some(ReasoningEffort::Medium);
     provider.tools = tools;
-    provider.tool_choice = CodexToolChoice::Auto;
+    provider.tool_choice = ToolChoice::Auto;
     provider.parallel_tool_calls = shape.parallel_tool_calls;
-    provider.output_format_name = None;
     provider.output_schema_json = None;
-    provider.max_output_tokens = Some(shape.max_output_tokens);
-    Ok(InferenceRequest { purpose, provider })
+        Ok(InferenceRequest { purpose, provider })
 }
 
-fn interpreter_tools() -> Vec<CodexToolDefinition> {
+fn interpreter_tools() -> Vec<ToolDefinition> {
     vec![
         tool_schema::tool(
             INTERPRETER_SPEAK_TOOL,
@@ -6846,7 +6972,7 @@ fn interpreter_tools() -> Vec<CodexToolDefinition> {
 pub(super) fn catalog_tools(
     prefix: &str,
     granted: &[AffordanceSnapshot],
-) -> Vec<CodexToolDefinition> {
+) -> Vec<ToolDefinition> {
     let mut tools = affordance_tools(prefix, granted);
     tools.push(tool_schema::tool(
         &format!("{prefix}{RECORD_NEED_TOOL}"),
@@ -6874,7 +7000,7 @@ pub(super) fn catalog_tools(
 pub(super) fn affordance_tools(
     prefix: &str,
     granted: &[AffordanceSnapshot],
-) -> Vec<CodexToolDefinition> {
+) -> Vec<ToolDefinition> {
     granted
         .iter()
         .map(|entry| {
@@ -7079,7 +7205,7 @@ pub(super) fn provider_request_id(
     purpose: InferencePurpose,
     round: usize,
     instructions: &str,
-    input: &[CodexInputItem],
+    input: &[InputItem],
 ) -> Result<String, ControllerError> {
     let content = request_content_digest(instructions, input)?;
     Ok(format!(
@@ -7091,7 +7217,7 @@ pub(super) fn provider_request_id(
 
 fn request_content_digest(
     instructions: &str,
-    input: &[CodexInputItem],
+    input: &[InputItem],
 ) -> Result<String, ControllerError> {
     let bytes = serde_json::to_vec(&(instructions, input))
         .map_err(|error| ControllerError::Serialization(error.to_string()))?;
@@ -7141,13 +7267,13 @@ mod tests {
         let not_utf8 = directory.path().join(CANARY);
         std::fs::write(&not_utf8, [0xff_u8, 0xfe]).unwrap();
         let faults = [
-            CodexConnectorInferencePort::from_secret_file(endpoint, directory.path().join("absent").join(CANARY), "runtime")
+            ConnectorInferencePort::from_secret_file(endpoint, directory.path().join("absent").join(CANARY), "runtime")
                 .err()
                 .expect("a missing key file opened"),
-            CodexConnectorInferencePort::from_secret_file(endpoint, &not_utf8, "runtime")
+            ConnectorInferencePort::from_secret_file(endpoint, &not_utf8, "runtime")
                 .err()
                 .expect("a key file that is not UTF-8 opened"),
-            CodexConnectorInferencePort::new(endpoint, "key".into(), format!(" {CANARY} "))
+            ConnectorInferencePort::new(endpoint, "key".into(), format!(" {CANARY} "))
                 .err()
                 .expect("a runtime identity with whitespace opened"),
         ];
@@ -7165,6 +7291,514 @@ mod tests {
         for tool in interpreter_tools() {
             let schema: serde_json::Value = serde_json::from_str(&tool.parameters_json).unwrap();
             super::super::tool_schema::assert_strict(&schema, &tool.name);
+        }
+    }
+
+    // The connector port on model-connector v4. The wire itself is the
+    // upstream client's; these pin what Ghostlight decides about what comes
+    // back: which refusal is retryable, which failure is terminal, and what
+    // usage and log text survive.
+
+    use model_connector::{
+        CacheRetention, StopReason, TransportEvent, TransportReceipt, Usage,
+    };
+
+    fn receipt(outcome: TransportOutcome) -> TransportReceipt {
+        TransportReceipt {
+            schema_id: "gamecult.model.transport_receipt.v4".into(),
+            request_id: "request-1".into(),
+            caller_runtime_id: "runtime".into(),
+            native_request_sha256: [1; 32],
+            provider_request_sha256: [2; 32],
+            model: "claude-haiku-5-5".into(),
+            provider: "anthropic-messages".into(),
+            foreign_reasoning_dropped: 0,
+            outcome,
+        }
+    }
+
+    fn result_of(disposition: TransportDisposition) -> TransportResult {
+        TransportResult {
+            schema_id: "gamecult.model.transport_result.v4".into(),
+            request_id: "request-1".into(),
+            caller_runtime_id: "runtime".into(),
+            disposition,
+        }
+    }
+
+    fn refused_with(reason: Refusal) -> InferenceFault {
+        lift_result(result_of(TransportDisposition::Refused(reason)))
+            .err()
+            .expect("a refusal produced an output")
+    }
+
+    fn failed_with(kind: FailureKind) -> InferenceFault {
+        lift_result(result_of(TransportDisposition::Transported {
+            events: Vec::new(),
+            receipt: Box::new(receipt(TransportOutcome::Failed {
+                kind,
+                message: "provider words".into(),
+                usage: None,
+            })),
+        }))
+        .err()
+        .expect("a failed outcome produced an output")
+    }
+
+    /// One test per v4 refusal: what the flow may do, and the class the play
+    /// card names.
+    macro_rules! refusal_maps_to {
+        ($test:ident, $variant:ident, $disposition:ident, $class:expr) => {
+            #[test]
+            fn $test() {
+                let fault = refused_with(Refusal::$variant);
+                assert_eq!(
+                    fault.disposition(),
+                    InferenceFaultDisposition::$disposition,
+                    "{fault:?}"
+                );
+                assert_eq!(fault.class(), $class, "{fault:?}");
+            }
+        };
+    }
+    refusal_maps_to!(refusal_in_flight_is_retryable, InFlight, Retryable, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_capacity_is_retryable, Capacity, Retryable, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_expired_needs_recovery, Expired, RecoveryRequired, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_indeterminate_needs_recovery, Indeterminate, RecoveryRequired, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_identity_substitution_is_integrity, IdentitySubstitution, IntegrityViolation, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_digest_substitution_is_integrity, ProviderDigestSubstitution, IntegrityViolation, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_replay_conflict_is_integrity, ReplayConflict, IntegrityViolation, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_malformed_is_integrity, Malformed, IntegrityViolation, InferenceFaultClass::Unclassified);
+    refusal_maps_to!(refusal_model_not_allowed_is_terminal_and_named, ModelNotAllowed, RecoveryRequired, InferenceFaultClass::ModelNotAllowed);
+    refusal_maps_to!(refusal_output_bound_is_terminal_and_named, OutputBound, RecoveryRequired, InferenceFaultClass::OutputBound);
+    refusal_maps_to!(refusal_payload_bound_is_terminal_and_named, PayloadBound, RecoveryRequired, InferenceFaultClass::PayloadBound);
+    refusal_maps_to!(refusal_foreign_reasoning_state_is_integrity_and_named, ForeignReasoningState, IntegrityViolation, InferenceFaultClass::ForeignReasoningState);
+    refusal_maps_to!(refusal_provider_rejected_is_terminal_and_named, ProviderRejected, RecoveryRequired, InferenceFaultClass::ProviderRejected);
+
+    macro_rules! failure_maps_to {
+        ($test:ident, $kind:ident, $disposition:ident, $class:expr) => {
+            #[test]
+            fn $test() {
+                let fault = failed_with(FailureKind::$kind);
+                assert_eq!(
+                    fault.disposition(),
+                    InferenceFaultDisposition::$disposition,
+                    "{fault:?}"
+                );
+                assert_eq!(fault.class(), $class, "{fault:?}");
+            }
+        };
+    }
+    failure_maps_to!(failure_rate_limited_is_retryable, RateLimited, Retryable, InferenceFaultClass::RateLimited);
+    failure_maps_to!(failure_unavailable_is_retryable, Unavailable, Retryable, InferenceFaultClass::Unavailable);
+    failure_maps_to!(failure_timeout_is_retryable, Timeout, Retryable, InferenceFaultClass::Timeout);
+    failure_maps_to!(failure_invalid_request_is_terminal, InvalidRequest, RecoveryRequired, InferenceFaultClass::InvalidRequest);
+    failure_maps_to!(failure_authentication_is_terminal, Authentication, RecoveryRequired, InferenceFaultClass::Authentication);
+    failure_maps_to!(failure_provider_is_terminal, Provider, RecoveryRequired, InferenceFaultClass::ProviderFailed);
+    failure_maps_to!(failure_result_size_is_terminal, ResultSize, RecoveryRequired, InferenceFaultClass::ProviderFailed);
+
+    /// Collects the events a closure logs, with their fields rendered.
+    struct LogCapture(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// An invalid request is terminal and the provider's own message reaches
+    /// the operator log, never the fault.
+    #[test]
+    fn a_failed_outcome_keeps_the_providers_message_in_the_log_and_out_of_the_fault() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let fault = tracing::subscriber::with_default(LogCapture(Arc::clone(&lines)), || {
+            failed_with(FailureKind::InvalidRequest)
+        });
+        let rendered = format!("{fault} | {fault:?}");
+        assert!(!rendered.contains("provider words"), "{rendered}");
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("provider words") && line.contains("InvalidRequest")),
+            "the operator log lacks the provider's message: {lines:?}"
+        );
+    }
+
+    /// A completed outcome reports the provider's own counts, never None; the
+    /// prompt is the whole prompt, cache traffic included.
+    #[test]
+    fn a_completed_outcome_reports_the_scripted_usage() {
+        let output = lift_result(result_of(TransportDisposition::Transported {
+            events: vec![
+                TransportEvent {
+                    sequence: 0,
+                    payload: TransportEventPayload::TextDelta { text: "ok".into() },
+                },
+                TransportEvent {
+                    sequence: 1,
+                    payload: TransportEventPayload::ReasoningState { state: vec![9] },
+                },
+                TransportEvent {
+                    sequence: 2,
+                    payload: TransportEventPayload::ToolCall {
+                        call_id: "call-1".into(),
+                        name: "note".into(),
+                        arguments: "{}".into(),
+                    },
+                },
+            ],
+            receipt: Box::new(receipt(TransportOutcome::Completed {
+                provider_response_id: None,
+                stop_reason: StopReason::ToolUse,
+                usage: Usage {
+                    input_tokens: 11,
+                    cache_read_tokens: 5,
+                    cache_write_tokens: 3,
+                    output_tokens: 7,
+                    reasoning_tokens: Some(2),
+                },
+            })),
+        }))
+        .expect("a completed outcome lifts");
+        assert_eq!(
+            output.usage,
+            Some(TokenUsage {
+                prompt: 19,
+                completion: 7,
+                cached_prompt: Some(5),
+            })
+        );
+        assert_eq!(
+            output.events,
+            vec![
+                InferenceEvent::Text("ok".into()),
+                InferenceEvent::ToolCall {
+                    call_id: "call-1".into(),
+                    name: "note".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+            "reasoning state is opaque and never becomes an event"
+        );
+        assert!(output.receipt_digest.starts_with("sha256:"));
+    }
+
+    /// A connection that closes before a reply is retryable and named, and a
+    /// transport that is wrong in itself is an integrity violation.
+    #[test]
+    fn a_closed_connection_is_retryable_and_a_broken_exchange_is_not() {
+        use std::io::{Error, ErrorKind};
+        for (kind, class) in [
+            (ErrorKind::UnexpectedEof, InferenceFaultClass::NoResponse),
+            (ErrorKind::ConnectionReset, InferenceFaultClass::NoResponse),
+            (ErrorKind::TimedOut, InferenceFaultClass::Timeout),
+            (ErrorKind::ConnectionRefused, InferenceFaultClass::Connect),
+        ] {
+            let fault = client_fault(ConnectorClientError::Connection(Error::from(kind)));
+            assert_eq!(fault.disposition(), InferenceFaultDisposition::Retryable, "{kind:?}");
+            assert_eq!(fault.class(), class, "{kind:?}");
+        }
+        for error in [
+            ConnectorClientError::InvalidConfig,
+            ConnectorClientError::FrameSize,
+            ConnectorClientError::RequestIdTooLong,
+        ] {
+            assert!(client_fault(error).integrity_was_violated());
+        }
+    }
+
+    /// The whole port against a peer that accepts and hangs up: the closed
+    /// connection is the retryable, named fault, not an integrity breach.
+    #[tokio::test]
+    async fn the_port_names_a_peer_that_hangs_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        let port = ConnectorInferencePort::new(endpoint, "test-key".into(), "runtime").unwrap();
+        let request = persona_request(CommandId::new(), "claude-haiku-5-5", "Speak.".into()).unwrap();
+        let prepared = port.prepare(request).unwrap();
+        let fault = port.infer(prepared).await.expect_err("a hung-up peer answered");
+        peer.join().unwrap();
+        assert_eq!(fault.disposition(), InferenceFaultDisposition::Retryable, "{fault:?}");
+        assert!(
+            matches!(fault.class(), InferenceFaultClass::NoResponse | InferenceFaultClass::Connect),
+            "{fault:?}"
+        );
+    }
+
+    /// v4 requests carry a required output allowance and a typed effort, and
+    /// name no cache retention Ghostlight never chose.
+    #[test]
+    fn every_lane_builds_a_bounded_typed_v4_request() {
+        let persona = persona_request(CommandId::new(), "claude-haiku-5-5", "Speak.".into()).unwrap();
+        assert_eq!(persona.provider.max_output_tokens, 1_200);
+        assert_eq!(persona.provider.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(persona.provider.cache_retention, None::<CacheRetention>);
+        let interpreter =
+            interpreter_request(CommandId::new(), 0, "claude-haiku-5-5", vec![InputItem::UserText { text: "x".into() }])
+                .unwrap();
+        assert_eq!(interpreter.provider.max_output_tokens, DECISION_REQUEST_SHAPE.max_output_tokens);
+        assert_eq!(interpreter.provider.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(interpreter.provider.tool_choice, ToolChoice::Auto);
+    }
+
+    /// A tool or output schema is held to strict-grammar limits. model-connector
+    /// documents none, so: at most 24 optional parameters in a schema (the
+    /// Messages API strict-tool limit), and at most 16 KiB of schema text, a
+    /// Ghostlight-chosen ceiling at twice the largest schema sent today (8,055
+    /// bytes, measured; no upstream byte figure exists).
+    const MAX_OPTIONAL_PARAMS: usize = 24;
+    const MAX_SCHEMA_BYTES: usize = 16_384;
+
+    /// Counts the properties a schema does not list as required, anywhere in it.
+    fn optional_params(schema: &serde_json::Value) -> usize {
+        match schema {
+            serde_json::Value::Object(fields) => {
+                let own = match fields.get("properties") {
+                    Some(serde_json::Value::Object(properties)) => {
+                        let required: BTreeSet<&str> = fields
+                            .get("required")
+                            .and_then(|value| value.as_array())
+                            .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+                            .unwrap_or_default();
+                        properties
+                            .keys()
+                            .filter(|name| !required.contains(name.as_str()))
+                            .count()
+                    }
+                    _ => 0,
+                };
+                own + fields.values().map(optional_params).sum::<usize>()
+            }
+            serde_json::Value::Array(items) => items.iter().map(optional_params).sum(),
+            _ => 0,
+        }
+    }
+
+    fn schema_within_limits(schema_json: &str) -> Result<(), String> {
+        let schema: serde_json::Value = serde_json::from_str(schema_json).map_err(|e| e.to_string())?;
+        let optional = optional_params(&schema);
+        if optional > MAX_OPTIONAL_PARAMS {
+            return Err(format!("{optional} optional parameters, more than {MAX_OPTIONAL_PARAMS}"));
+        }
+        if schema_json.len() > MAX_SCHEMA_BYTES {
+            return Err(format!("{} bytes, more than {MAX_SCHEMA_BYTES}", schema_json.len()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_schema_ghostlight_sends_fits_the_grammar_limits() {
+        let opportunity = fixture_opportunity(ControllerMode::OperationalAgent);
+        let granted = vec![speak_snapshot(opportunity.affordance_ids[0])];
+        // The interpreter's capture tools, the operational and grouped action
+        // catalog (which `actor_tools` projects as well), and the patch
+        // catalog every authoring lane draws from: elaborator, seed and play.
+        // No lane sets `output_schema_json` today.
+        let mut tools = interpreter_tools();
+        tools.extend(catalog_tools("", &granted));
+        tools.extend(catalog_tools("c0__", &granted));
+        tools.extend(crate::patch::patch_tools());
+        assert!(tools.len() > 10, "the walk saw only {} tools", tools.len());
+        let mut worst = (0, 0);
+        for tool in &tools {
+            if let Err(reason) = schema_within_limits(&tool.parameters_json) {
+                panic!("{}: {reason}", tool.name);
+            }
+            let schema: serde_json::Value = serde_json::from_str(&tool.parameters_json).unwrap();
+            worst = (
+                worst.0.max(optional_params(&schema)),
+                worst.1.max(tool.parameters_json.len()),
+            );
+        }
+        eprintln!("schema walk: {} tools, worst (optional, bytes) = {worst:?}", tools.len());
+    }
+
+
+    /// The prose-only gate refuses every deviation from one user text, no
+    /// tools, automatic choice, serial calls and no output schema.
+    #[test]
+    fn the_prose_shape_gate_refuses_each_deviation() {
+        let request = persona_request(CommandId::new(), "claude-haiku-5-5", "Speak.".into()).unwrap();
+        let valid = PreparedInference::prepare("runtime", 4_102_444_800_000, request).unwrap();
+        assert!(prose_request_shape_is_valid(&valid));
+        assert!(persona_request_shape_is_valid(&valid));
+        let deviations: Vec<(&str, Box<dyn Fn(&mut ProviderRequest)>)> = vec![
+            (
+                "a second input item",
+                Box::new(|r| r.input.push(InputItem::UserText { text: "more".into() })),
+            ),
+            (
+                "an assistant opening",
+                Box::new(|r| r.input = vec![InputItem::AssistantText { text: "no".into() }]),
+            ),
+            (
+                "a tool",
+                Box::new(|r| {
+                    r.tools.push(ToolDefinition {
+                        name: "t".into(),
+                        description: "d".into(),
+                        parameters_json: "{}".into(),
+                    })
+                }),
+            ),
+            ("a required tool choice", Box::new(|r| r.tool_choice = ToolChoice::Required)),
+            ("parallel calls", Box::new(|r| r.parallel_tool_calls = true)),
+            (
+                "an output schema",
+                Box::new(|r| r.output_schema_json = Some("{}".into())),
+            ),
+        ];
+        for (name, deviate) in deviations {
+            let mut prepared = valid.clone();
+            deviate(&mut prepared.invocation.request);
+            assert!(!prose_request_shape_is_valid(&prepared), "{name} passed the gate");
+        }
+    }
+
+    /// The trace file renders what the provider is sent, every input kind
+    /// included.
+    #[test]
+    fn the_trace_renders_every_input_kind_and_the_tools() {
+        let mut provider = ProviderRequest::new("r", "c", "claude-haiku-5-5", "Be brief.", 100);
+        provider.input = vec![
+            InputItem::UserText { text: "u-text".into() },
+            InputItem::AssistantText { text: "a-text".into() },
+            InputItem::ToolCall {
+                call_id: "k".into(),
+                name: "t-name".into(),
+                arguments: "{\"a\":1}".into(),
+            },
+            InputItem::ToolResult { call_id: "k".into(), output: "t-out".into() },
+            InputItem::ReasoningState {
+                provider: "p".into(),
+                model: "m".into(),
+                state: vec![1],
+            },
+        ];
+        provider.tools = vec![ToolDefinition {
+            name: "t-name".into(),
+            description: "t-desc".into(),
+            parameters_json: "{}".into(),
+        }];
+        let prepared = PreparedInference::prepare(
+            "runtime",
+            4_102_444_800_000,
+            InferenceRequest { purpose: InferencePurpose::Persona, provider },
+        )
+        .unwrap();
+        let rendered = TracingInferencePort::render_request(&prepared);
+        for needle in [
+            "Be brief.", "u-text", "a-text", "t-name", "{\"a\":1}", "t-out", "[reasoning state]", "t-desc",
+        ] {
+            assert!(rendered.contains(needle), "the trace lacks {needle}: {rendered}");
+        }
+    }
+    #[test]
+    fn a_planted_twenty_fifth_optional_parameter_fails_the_limit() {
+        let properties = |count: usize| -> String {
+            let fields: Vec<String> = (0..count).map(|n| format!("\"p{n}\":{{\"type\":\"string\"}}")).collect();
+            format!("{{\"type\":\"object\",\"required\":[],\"properties\":{{{}}}}}", fields.join(","))
+        };
+        assert!(schema_within_limits(&properties(MAX_OPTIONAL_PARAMS)).is_ok());
+        assert!(schema_within_limits(&properties(MAX_OPTIONAL_PARAMS + 1)).is_err());
+        let oversized = format!(
+            "{{\"type\":\"object\",\"required\":[],\"properties\":{{\"p\":{{\"type\":\"string\",\"description\":\"{}\"}}}}}}",
+            "x".repeat(MAX_SCHEMA_BYTES)
+        );
+        assert!(schema_within_limits(&oversized).is_err());
+    }
+
+    /// The live check, run by hand on the host that carries claude-connector:
+    /// Ghostlight's own port completes a plain, a tool and an output-schema
+    /// request on haiku and a plain request on sonnet, with usage reported.
+    /// The key reaches the process only as the systemd credential
+    /// `connector-key`, for example
+    /// `systemd-run -p LoadCredential=connector-key:<key file> ...`.
+    #[tokio::test]
+    #[ignore = "needs claude-connector at 127.0.0.1:4110 and its key as the systemd credential connector-key"]
+    async fn live_connector_v4_completes_plain_tool_and_schema_requests() {
+        let key_path = PathBuf::from(
+            std::env::var_os("CREDENTIALS_DIRECTORY").expect("the systemd credential directory"),
+        )
+        .join("connector-key");
+        let port = ConnectorInferencePort::from_secret_file(
+            "127.0.0.1:4110".parse().unwrap(),
+            key_path,
+            "ghostlight",
+        )
+        .expect("the port opens");
+        let stamp = unix_ms().unwrap();
+        let build = |label: &str, model: &str, edit: &dyn Fn(&mut ProviderRequest)| {
+            let mut provider = ProviderRequest::new(
+                format!("live-{label}-{stamp}"),
+                format!("live-{label}-{stamp}-c"),
+                model,
+                "Answer briefly.",
+                300,
+            );
+            provider.input = vec![InputItem::UserText {
+                text: "Say the word ok.".into(),
+            }];
+            provider.reasoning_effort = Some(ReasoningEffort::Low);
+            edit(&mut provider);
+            InferenceRequest {
+                purpose: InferencePurpose::Persona,
+                provider,
+            }
+        };
+        let tool = |provider: &mut ProviderRequest| {
+            provider.tools = vec![ToolDefinition {
+                name: "note".into(),
+                description: "Record a note.".into(),
+                parameters_json:
+                    r#"{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}"#
+                        .into(),
+            }];
+            provider.input = vec![InputItem::UserText {
+                text: "Call the note tool with text ok.".into(),
+            }];
+        };
+        let schema = |provider: &mut ProviderRequest| {
+            provider.output_schema_json = Some(
+                r#"{"type":"object","additionalProperties":false,"required":["ok"],"properties":{"ok":{"type":"boolean"}}}"#
+                    .into(),
+            );
+        };
+        let cases = [
+            build("plain", "claude-haiku-5-5", &|_| {}),
+            build("tool", "claude-haiku-5-5", &tool),
+            build("schema", "claude-haiku-5-5", &schema),
+            build("sonnet", "claude-sonnet-5-5", &|_| {}),
+        ];
+        for (label, request) in ["plain", "tool", "schema", "sonnet"].into_iter().zip(cases) {
+            let prepared = port.prepare(request).expect("the request prepares");
+            let output = port.infer(prepared).await.unwrap_or_else(|fault| {
+                panic!("{label}: the connector faulted: {fault:?}");
+            });
+            let usage = output.usage.expect("the connector reports usage");
+            assert!(usage.prompt > 0 && usage.completion > 0, "{label}: {usage:?}");
+            assert!(!output.events.is_empty(), "{label}: no events");
+            eprintln!("live {label}: {usage:?}, {} events", output.events.len());
         }
     }
     use super::*;
@@ -7447,11 +8081,9 @@ mod tests {
         assert!(request.provider.validate().is_ok());
         assert_eq!(request.provider.instructions, PERSONA_PROVIDER_INSTRUCTIONS);
         assert!(request.provider.tools.is_empty());
-        assert_eq!(request.provider.tool_choice, CodexToolChoice::Auto);
+        assert_eq!(request.provider.tool_choice, ToolChoice::Auto);
         assert!(!request.provider.parallel_tool_calls);
-        assert!(request.provider.output_format_name.is_none());
         assert!(request.provider.output_schema_json.is_none());
-        assert!(request.provider.previous_response_id.is_none());
         assert_eq!(request.provider.input.len(), 1);
         let encoded = serde_json::to_string(&request.provider)
             .unwrap()
@@ -7874,7 +8506,7 @@ mod tests {
         }
     }
 
-    /// Every `CodexInputItem::UserText` in a captured request's input,
+    /// Every `InputItem::UserText` in a captured request's input,
     /// concatenated: what actually reached the provider, independent of how
     /// many input items carried it.
     fn request_text(request: &InferenceRequest) -> String {
@@ -7883,7 +8515,7 @@ mod tests {
             .input
             .iter()
             .map(|item| match item {
-                CodexInputItem::UserText { text } => text.clone(),
+                InputItem::UserText { text } => text.clone(),
                 _ => String::new(),
             })
             .collect::<Vec<_>>()
@@ -9846,7 +10478,7 @@ mod tests {
             command_id,
             0,
             "interpreter-model",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "prompt".into(),
             }],
         )
@@ -9855,7 +10487,7 @@ mod tests {
             command_id,
             1,
             "interpreter-model",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "prompt".into(),
             }],
         )
@@ -10234,11 +10866,11 @@ mod tests {
         }
     }
 
-    fn tool_results(conversation: &[CodexInputItem]) -> Vec<String> {
+    fn tool_results(conversation: &[InputItem]) -> Vec<String> {
         conversation
             .iter()
             .filter_map(|item| match item {
-                CodexInputItem::ToolResult { output, .. } => Some(output.clone()),
+                InputItem::ToolResult { output, .. } => Some(output.clone()),
                 _ => None,
             })
             .collect()
@@ -10518,7 +11150,7 @@ mod tests {
                 0,
                 "claude-opus-5",
                 &granted,
-                vec![CodexInputItem::UserText {
+                vec![InputItem::UserText {
                     text: "Hold the bridge.".into(),
                 }],
             )
@@ -10548,7 +11180,7 @@ mod tests {
         }];
         let command_id = CommandId::new();
         let prompt = || {
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Hold the bridge.".into(),
             }]
         };
@@ -11610,12 +12242,22 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a local model server on GHOSTLIGHT_LOCAL_ENDPOINT"]
+    #[ignore = "requires a local model server on GHOSTLIGHT_LOCAL_ENDPOINT, or a connector at GHOSTLIGHT_ACCEPTANCE_CONNECTOR with its key as the systemd credential `connector-key`"]
     async fn real_local_model_cognition_modes_commit_speech() {
-        let local_endpoint: SocketAddr = std::env::var("GHOSTLIGHT_LOCAL_ENDPOINT")
-            .expect("GHOSTLIGHT_LOCAL_ENDPOINT is required")
-            .parse()
-            .expect("GHOSTLIGHT_LOCAL_ENDPOINT must be a socket address");
+        // The connector, when named, replaces the local server: the key reaches
+        // the process only as the credential file systemd mounts, never as a value.
+        let connector_endpoint: Option<SocketAddr> = std::env::var("GHOSTLIGHT_ACCEPTANCE_CONNECTOR")
+            .ok()
+            .map(|endpoint| endpoint.parse().expect("GHOSTLIGHT_ACCEPTANCE_CONNECTOR must be a socket address"));
+        let local_endpoint: Option<SocketAddr> = match connector_endpoint {
+            Some(_) => None,
+            None => Some(
+                std::env::var("GHOSTLIGHT_LOCAL_ENDPOINT")
+                    .expect("GHOSTLIGHT_LOCAL_ENDPOINT is required")
+                    .parse()
+                    .expect("GHOSTLIGHT_LOCAL_ENDPOINT must be a socket address"),
+            ),
+        };
         let local_model_prefix = std::env::var("GHOSTLIGHT_LOCAL_MODEL_PREFIX")
             .unwrap_or_else(|_| DEFAULT_LOCAL_MODEL_PREFIX.to_owned());
         let runtime_id = std::env::var("GHOSTLIGHT_ACCEPTANCE_RUNTIME_ID")
@@ -11789,18 +12431,21 @@ mod tests {
             .unwrap();
         assert!(matches!(seed_receipt, SubmitReceipt::Applied(_)));
 
-        let inference = open_inference(
-            None,
-            None,
-            Some(LocalBinding {
-                endpoint: local_endpoint,
-                model_prefix: local_model_prefix,
-                caller_runtime_id: runtime_id,
-            }),
-            None,
-            &models.each(),
-        )
-        .unwrap();
+        let connector = connector_endpoint.map(|endpoint| ConnectorBinding {
+            endpoint,
+            key_path: PathBuf::from(
+                std::env::var_os("CREDENTIALS_DIRECTORY")
+                    .expect("a connector run needs the systemd credential directory"),
+            )
+            .join("connector-key"),
+            caller_runtime_id: runtime_id.clone(),
+        });
+        let local = local_endpoint.map(|endpoint| LocalBinding {
+            endpoint,
+            model_prefix: local_model_prefix,
+            caller_runtime_id: runtime_id,
+        });
+        let inference = open_inference(connector, None, local, None, &models.each()).unwrap();
         let work = open_controller_work(directory.path().join("controller-work.cc")).unwrap();
         let runner = ControllerRunner::open(mailbox.clone(), inference, work, models).unwrap();
 
@@ -12956,7 +13601,7 @@ mod tests {
             0,
             &invocation.invocation.request.model,
             &session.instructions,
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: agent_prompt.clone(),
             }],
         )
@@ -13171,17 +13816,17 @@ mod tests {
     /// refused at open and not migrated; the same payload under the current
     /// version opens, so the refusal is the version's.
     #[tokio::test]
-    async fn a_controller_work_row_from_v17_is_refused_at_open() {
+    async fn a_controller_work_row_from_v18_is_refused_at_open() {
         let checkpoint = refused_checkpoint().await;
         let directory = tempfile::tempdir().unwrap();
         let Err(error) = open_with_raw_row(
             &directory,
-            "v17.cc",
+            "v18.cc",
             &checkpoint,
-            "controller_work.v17",
-            "ghostlight.controller_work.v17",
+            "controller_work.v18",
+            "ghostlight.controller_work.v18",
         ) else {
-            panic!("a v17 row was accepted by the {CONTROLLER_WORK_ROW} store");
+            panic!("a v18 row was accepted by the {CONTROLLER_WORK_ROW} store");
         };
         assert!(matches!(error, ControllerWorkStoreError::Fault { .. }));
         open_with_raw_row(
@@ -13267,7 +13912,7 @@ mod tests {
     #[tokio::test]
     async fn the_catalog_takes_no_lens() {
         let _: fn() -> String = crate::patch::patch_tool_signatures;
-        let _: fn() -> Vec<CodexToolDefinition> = crate::patch::patch_tools;
+        let _: fn() -> Vec<ToolDefinition> = crate::patch::patch_tools;
         let (_directory, mailbox, task, commons, _roads) =
             dead_end_mailbox(only(Lens::Numen), &["The Unwalked Road"]).await;
         let store = fresh_store();
@@ -13282,7 +13927,7 @@ mod tests {
         let first = &seen[0].invocation.request;
         assert_eq!(first.instructions, Lens::Numen.instructions());
         assert_eq!(first.tools, crate::patch::patch_tools());
-        let Some(CodexInputItem::UserText { text }) = first.input.first() else {
+        let Some(InputItem::UserText { text }) = first.input.first() else {
             panic!("the first turn is not the prompt");
         };
         let tools = text
@@ -13441,7 +14086,7 @@ mod tests {
     /// The first user turn of a prepared request: the session's prompt.
     fn prompt_of(request: &PreparedInference) -> String {
         match request.invocation.request.input.first() {
-            Some(CodexInputItem::UserText { text }) => text.clone(),
+            Some(InputItem::UserText { text }) => text.clone(),
             other => panic!("the first turn is not the prompt: {other:?}"),
         }
     }

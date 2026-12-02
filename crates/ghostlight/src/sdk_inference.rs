@@ -12,7 +12,7 @@ use super::controllers::{
     tool_name_is_valid, unix_ms,
 };
 use async_trait::async_trait;
-use codex_connector::CodexInputItem;
+use model_connector::{InputItem, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -28,10 +28,6 @@ use tokio::sync::Mutex as AsyncMutex;
 /// the TypeScript side. The cap is the connector's own frame cap, because the
 /// largest request either transport carries is the same grouped cell.
 pub(super) const MAX_SIDECAR_FRAME_BYTES: usize = 1_052_672;
-
-/// The reasoning-effort values the SDK's own `EffortLevel` admits. A request
-/// carrying anything else is refused rather than silently mis-mapped.
-const SDK_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -379,9 +375,9 @@ struct SdkInferenceReceipt {
 const SDK_RECEIPT_SCHEMA: &str = "ghostlight.sdk_inference_receipt.v1";
 
 /// The model-name prefix that names the SDK transport when nothing configures
-/// one. It holds even with no SDK port built, so a `claude-`prefixed lane on a
-/// connector-only deployment is refused at open instead of quietly reaching the
-/// wrong backend.
+/// one. It claims a model only when the sidecar is configured; the connector
+/// serves `claude-` models on its own, and `open_inference` refuses a sidecar
+/// whose prefix would take a connector model.
 pub const DEFAULT_SDK_MODEL_PREFIX: &str = "claude";
 
 /// Everything the SDK sidecar needs to open, gathered so `open_inference` takes
@@ -551,15 +547,8 @@ pub(super) fn lower_query(
     turn_cap: u32,
 ) -> Result<SidecarFrame, InferenceFault> {
     let request = &prepared.invocation.request;
-    if let Some(effort) = request.reasoning_effort.as_deref()
-        && !SDK_EFFORT_LEVELS.contains(&effort)
-    {
-        return Err(InferenceFault::integrity_violation(
-            "the requested reasoning effort has no SDK counterpart",
-        ));
-    }
     let mut items = request.input.iter();
-    let Some(CodexInputItem::UserText { text: prompt }) = items.next() else {
+    let Some(InputItem::UserText { text: prompt }) = items.next() else {
         return Err(InferenceFault::integrity_violation(
             "an SDK request must open with exactly one user text item",
         ));
@@ -567,17 +556,22 @@ pub(super) fn lower_query(
     let mut transcript = Vec::new();
     for item in items {
         match item {
-            CodexInputItem::AssistantText { text } => transcript.push(format!("assistant: {text}")),
-            CodexInputItem::ToolCall {
+            InputItem::AssistantText { text } => transcript.push(format!("assistant: {text}")),
+            InputItem::ToolCall {
                 name, arguments, ..
             } => transcript.push(format!("tool call {name}: {arguments}")),
-            CodexInputItem::ToolResult { output, .. } => {
+            InputItem::ToolResult { output, .. } => {
                 transcript.push(format!("tool result: {output}"))
             }
             // A later user turn is a kernel refusal reopening the session; the
             // transcript is already a textual replay of the conversation, so
             // it rides there like every other turn.
-            CodexInputItem::UserText { text } => transcript.push(format!("user: {text}")),
+            InputItem::UserText { text } => transcript.push(format!("user: {text}")),
+            InputItem::ReasoningState { .. } => {
+                return Err(InferenceFault::integrity_violation(
+                    "an SDK request carried provider reasoning state",
+                ));
+            }
         }
     }
     Ok(SidecarFrame::Query {
@@ -595,8 +589,16 @@ pub(super) fn lower_query(
                 parameters_json: tool.parameters_json.clone(),
             })
             .collect(),
-        effort: request.reasoning_effort.clone(),
-        max_output_tokens: request.max_output_tokens,
+        effort: request.reasoning_effort.map(|effort| {
+            match effort {
+                ReasoningEffort::Low => "low",
+                ReasoningEffort::Medium => "medium",
+                ReasoningEffort::High => "high",
+                ReasoningEffort::Max => "max",
+            }
+            .to_owned()
+        }),
+        max_output_tokens: Some(request.max_output_tokens),
         turn_cap,
     })
 }
@@ -769,8 +771,10 @@ impl RoutedInferencePort {
             .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
             .max_by_key(|(prefix, _)| prefix.len())
             .map(|(prefix, port)| (prefix.len(), port));
-        let sdk_claim = model
-            .starts_with(&self.sdk_model_prefix)
+        // The SDK prefix claims only when the sidecar is configured: the
+        // connector serves `claude-` models too, so an unconfigured sidecar
+        // must leave them to it.
+        let sdk_claim = (self.sdk.is_some() && model.starts_with(&self.sdk_model_prefix))
             .then_some(self.sdk_model_prefix.len());
         match (local_claim, sdk_claim) {
             (Some((local_len, local_port)), Some(sdk_len)) => {
@@ -831,7 +835,7 @@ mod tests {
         RECORD_GAP_PATCH_TOOL, SUBMIT_PATCH_TOOL, kernel_speak_entry, patch_tools,
     };
     use crate::{AffordanceId, AffordanceSnapshot};
-    use codex_connector::CodexToolDefinition;
+    use model_connector::ToolDefinition;
     use std::collections::VecDeque;
 
     const TEST_RUNTIME: &str = "ghostlight-sdk-test";
@@ -912,7 +916,7 @@ mod tests {
             InferencePurpose::Elaboration,
             TEST_MODEL,
             "Author the shortfall.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: prompt.into(),
             }],
             patch_tools(),
@@ -932,10 +936,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: prompt.into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1346,7 +1350,7 @@ mod tests {
             InferencePurpose::OperationalAgent,
             TEST_MODEL,
             "Use only the supplied tools.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Hold the bridge.".into(),
             }],
             catalog_tools("", &granted),
@@ -1442,10 +1446,21 @@ mod tests {
             open_inference(None, Some(sdk()), None, None, &models("gpt-5.6-terra").each()),
             Err(ControllerOpenError::UnroutableModel { .. })
         ));
+        // The connector alone serves `claude-` models.
+        assert!(
+            open_inference(Some(connector()), None, None, None, &models("claude-haiku-5-5").each()).is_ok()
+        );
+        // A sidecar whose prefix would take a model the connector serves is
+        // refused at open, not left to steal the route.
         assert!(matches!(
-            open_inference(Some(connector()), None, None, None, &models("claude-opus-5").each()),
-            Err(ControllerOpenError::UnroutableModel { .. })
+            open_inference(Some(connector()), Some(sdk()), None, None, &models("claude-haiku-5-5").each()),
+            Err(ControllerOpenError::SidecarClaimsConnectorModel { .. })
         ));
+        // The same sidecar beside the connector is fine for a model the
+        // connector does not serve.
+        assert!(
+            open_inference(Some(connector()), Some(sdk()), None, None, &models("claude-opus-5").each()).is_ok()
+        );
         assert!(matches!(
             open_inference(
                 None,
@@ -1795,13 +1810,6 @@ mod tests {
             assert_names_no(&fault, CANARY);
         }
 
-        // An effort the SDK has no counterpart for.
-        let port = SdkInferencePort::new(ScriptedLink::new(Vec::new()), TEST_RUNTIME);
-        let mut prepared = prose_prepared(&port, "Say something true.");
-        prepared.invocation.request.reasoning_effort = Some(CANARY.into());
-        let fault = lower_query(1, &prepared, 1).expect_err("an unmapped effort lowered");
-        assert_names_no(&fault, CANARY);
-
         // A model no backend claims, prepared and inferred through the router.
         let directory = tempfile::tempdir().unwrap();
         let entry = directory.path().join("main.js");
@@ -1824,8 +1832,8 @@ mod tests {
             InferencePurpose::Persona,
             CANARY,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText { text: "Say something true.".into() }],
-            Vec::<CodexToolDefinition>::new(),
+            vec![InputItem::UserText { text: "Say something true.".into() }],
+            Vec::<ToolDefinition>::new(),
             RequestShape { max_output_tokens: 1_200, parallel_tool_calls: false },
         )
         .expect("the request builds");
@@ -1840,25 +1848,27 @@ mod tests {
         // `lower_query` reads the provider request off the prepared value, so
         // the shapes it must refuse are written there directly. Nothing here
         // asserts a digest; the identity tests own that.
-        let build = |input: Vec<CodexInputItem>, effort: Option<&str>| {
+        let build = |input: Vec<InputItem>, effort: Option<ReasoningEffort>| {
             let mut prepared = prose_prepared(&port, "Say something true.");
             prepared.invocation.request.input = input;
-            prepared.invocation.request.reasoning_effort = effort.map(str::to_owned);
+            prepared.invocation.request.reasoning_effort = effort;
             prepared
         };
-        let user = |text: &str| CodexInputItem::UserText { text: text.into() };
+        let user = |text: &str| InputItem::UserText { text: text.into() };
 
-        // Every effort the SDK admits passes; anything else is refused.
-        for effort in SDK_EFFORT_LEVELS {
+        // Every typed effort lowers.
+        for effort in [
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Max,
+        ] {
             assert!(lower_query(1, &build(vec![user("go")], Some(effort)), 1).is_ok());
         }
-        let fault = lower_query(1, &build(vec![user("go")], Some("blistering")), 1)
-            .expect_err("an unmapped effort lowered");
-        assert!(fault.integrity_was_violated(), "{fault:?}");
 
         // The first item must be user text.
         for input in [
-            vec![CodexInputItem::AssistantText { text: "no".into() }],
+            vec![InputItem::AssistantText { text: "no".into() }],
             Vec::new(),
         ] {
             let fault = lower_query(1, &build(input, None), 1)
@@ -1881,20 +1891,20 @@ mod tests {
             &build(
                 vec![
                     user("go"),
-                    CodexInputItem::AssistantText {
+                    InputItem::AssistantText {
                         text: "thinking".into(),
                     },
-                    CodexInputItem::ToolCall {
+                    InputItem::ToolCall {
                         call_id: "call-0".into(),
                         name: "record_gap".into(),
                         arguments: "{}".into(),
                     },
-                    CodexInputItem::ToolResult {
+                    InputItem::ToolResult {
                         call_id: "call-0".into(),
                         output: "gap recorded".into(),
                     },
                 ],
-                Some("medium"),
+                Some(ReasoningEffort::Medium),
             ),
             4,
         )
@@ -1930,15 +1940,27 @@ mod tests {
     #[tokio::test]
     async fn soul_routing_refuses_rather_than_falling_back() {
         assert_eq!(DEFAULT_SDK_MODEL_PREFIX, "claude");
-        let connector_only = RoutedInferencePort::new(
-            Some(Arc::new(SdkInferencePort::new(
+        let stand_in = || {
+            Arc::new(SdkInferencePort::new(
                 ScriptedLink::new(Vec::new()),
                 TEST_RUNTIME,
-            )) as Arc<dyn InferencePort>),
+            )) as Arc<dyn InferencePort>
+        };
+        // A connector with no sidecar serves `claude-` models itself.
+        let connector = stand_in();
+        let connector_only = RoutedInferencePort::new(
+            Some(Arc::clone(&connector)),
             None,
             DEFAULT_SDK_MODEL_PREFIX,
             Vec::new(),
         );
+        assert!(Arc::ptr_eq(
+            connector_only.route(TEST_MODEL).unwrap(),
+            &connector
+        ));
+        // A sidecar on a prefix that does not match, and no connector: the
+        // model has no owner and routes nowhere.
+        let connector_only = RoutedInferencePort::new(None, Some(stand_in()), "sdk/", Vec::new());
         assert!(connector_only.route(TEST_MODEL).is_none());
         let prepared =
             PreparedInference::prepare(TEST_RUNTIME, 4_102_444_800_000, prose_request("Say it.")).unwrap();

@@ -17,7 +17,7 @@ use super::controllers::{
     call_id_is_valid, tool_name_is_valid, unix_ms,
 };
 use async_trait::async_trait;
-use codex_connector::CodexInputItem;
+use model_connector::InputItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -334,9 +334,9 @@ fn lower_request(prepared: &PreparedInference, prefix: &str) -> Result<Value, In
     let mut messages = vec![json!({"role": "system", "content": request.instructions})];
     for item in &request.input {
         messages.push(match item {
-            CodexInputItem::UserText { text } => json!({"role": "user", "content": text}),
-            CodexInputItem::AssistantText { text } => json!({"role": "assistant", "content": text}),
-            CodexInputItem::ToolCall {
+            InputItem::UserText { text } => json!({"role": "user", "content": text}),
+            InputItem::AssistantText { text } => json!({"role": "assistant", "content": text}),
+            InputItem::ToolCall {
                 call_id,
                 name,
                 arguments,
@@ -349,11 +349,18 @@ fn lower_request(prepared: &PreparedInference, prefix: &str) -> Result<Value, In
                     "function": {"name": name, "arguments": arguments},
                 }],
             }),
-            CodexInputItem::ToolResult { call_id, output } => json!({
+            InputItem::ToolResult { call_id, output } => json!({
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": output,
             }),
+            // Ghostlight replays no provider state, and an OpenAI-compatible
+            // server has no place for one.
+            InputItem::ReasoningState { .. } => {
+                return Err(InferenceFault::integrity_violation(
+                    "a local request carried provider reasoning state",
+                ));
+            }
         });
     }
     let mut tools = Vec::with_capacity(request.tools.len());
@@ -379,9 +386,7 @@ fn lower_request(prepared: &PreparedInference, prefix: &str) -> Result<Value, In
         body["tools"] = json!(tools);
         body["parallel_tool_calls"] = json!(request.parallel_tool_calls);
     }
-    if let Some(max_tokens) = request.max_output_tokens {
-        body["max_tokens"] = json!(max_tokens);
-    }
+    body["max_tokens"] = json!(request.max_output_tokens);
     Ok(body)
 }
 
@@ -570,7 +575,7 @@ mod tests {
     use crate::patch::{RECORD_GAP_PATCH_TOOL, SUBMIT_PATCH_TOOL, patch_tools};
     use crate::sdk_inference::{DEFAULT_SDK_MODEL_PREFIX, RoutedInferencePort, SdkBinding};
     use crate::CommandId;
-    use codex_connector::CodexToolDefinition;
+    use model_connector::ToolDefinition;
     use std::collections::VecDeque;
     use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -822,7 +827,7 @@ mod tests {
             InferencePurpose::Elaboration,
             TEST_MODEL,
             "Author the shortfall.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: prompt.into(),
             }],
             patch_tools(),
@@ -889,18 +894,18 @@ mod tests {
             TEST_MODEL,
             "Only reply once every item is accounted for.",
             vec![
-                CodexInputItem::UserText {
+                InputItem::UserText {
                     text: "Open the gate.".into(),
                 },
-                CodexInputItem::AssistantText {
+                InputItem::AssistantText {
                     text: "Checking the ledger.".into(),
                 },
-                CodexInputItem::ToolCall {
+                InputItem::ToolCall {
                     call_id: "call-9".into(),
                     name: RECORD_GAP_PATCH_TOOL.into(),
                     arguments: r#"{"detail":"no ledger entry"}"#.into(),
                 },
-                CodexInputItem::ToolResult {
+                InputItem::ToolResult {
                     call_id: "call-9".into(),
                     output: "gap recorded".into(),
                 },
@@ -1005,7 +1010,7 @@ mod tests {
             InferencePurpose::Elaboration,
             TEST_MODEL,
             "Author the shortfall.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Author the shortfall.".into(),
             }],
             patch_tools(),
@@ -1083,10 +1088,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1119,10 +1124,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1194,10 +1199,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1232,10 +1237,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1400,7 +1405,7 @@ mod tests {
             InferencePurpose::Elaboration,
             TEST_MODEL,
             "Author the shortfall.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Author the shortfall.".into(),
             }],
             patch_tools(),
@@ -1428,10 +1433,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1460,7 +1465,7 @@ mod tests {
             InferencePurpose::Elaboration,
             TEST_MODEL,
             "Author the shortfall.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Author the shortfall.".into(),
             }],
             patch_tools(),
@@ -1493,10 +1498,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1526,10 +1531,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1558,10 +1563,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1588,10 +1593,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -1624,10 +1629,10 @@ mod tests {
             InferencePurpose::Persona,
             TEST_MODEL,
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText {
+            vec![InputItem::UserText {
                 text: "Say something true.".into(),
             }],
-            Vec::<CodexToolDefinition>::new(),
+            Vec::<ToolDefinition>::new(),
             RequestShape {
                 max_output_tokens: 1_200,
                 parallel_tool_calls: false,
@@ -2054,8 +2059,8 @@ mod tests {
             InferencePurpose::Persona,
             "hosted/deepseek-chat",
             "Respond only in natural prose.",
-            vec![CodexInputItem::UserText { text: "Say something true.".into() }],
-            Vec::<CodexToolDefinition>::new(),
+            vec![InputItem::UserText { text: "Say something true.".into() }],
+            Vec::<ToolDefinition>::new(),
             RequestShape { max_output_tokens: 1_200, parallel_tool_calls: false },
         )
         .expect("the request builds");

@@ -341,6 +341,9 @@ fn lane_fault(error: &ControllerOpenError) -> &'static str {
             "--key-file is unreadable, empty, or not one run of visible ASCII"
         }
         ControllerOpenError::SharedModelPrefix { .. } => "two inference lanes claim one model prefix",
+        ControllerOpenError::SidecarClaimsConnectorModel { .. } => {
+            "the SDK sidecar prefix claims a connector model"
+        }
         ControllerOpenError::EmptyModelPrefix { .. } => "an inference lane's model prefix is empty",
     }
 }

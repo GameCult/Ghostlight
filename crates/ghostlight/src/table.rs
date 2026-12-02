@@ -26,7 +26,7 @@ use super::{
     DecisionOpportunity, EntityId, KernelError, Mismatch, RefKind, Statement, SubjectId,
     SubjectKind, Target, WorldPatch, WorldSnapshot,
 };
-use codex_connector::{CodexInputItem, CodexToolDefinition};
+use model_connector::{InputItem, ToolDefinition};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -44,7 +44,7 @@ pub enum TableError {
 /// `PATCH_TOOLS`; which names a particular agent gets is policy, and policy
 /// belongs to the caller — `PLAY_TOOLS` is Dungeon's, pinned in Cut 8, not
 /// this module's.
-pub fn authoring_tools(names: &[&str]) -> Result<Vec<CodexToolDefinition>, TableError> {
+pub fn authoring_tools(names: &[&str]) -> Result<Vec<ToolDefinition>, TableError> {
     let catalog = patch::patch_tools();
     names
         .iter()
@@ -220,7 +220,7 @@ fn subject_opportunity<'a>(
 /// turn; that is the controller lane's own vocabulary, and
 /// `decode_actor_call` has no arm for either, so offering them here would
 /// hand the play agent a tool `decode_actor_call` always refuses (PA.f55).
-pub fn actor_tools(prefix: &str, snapshot: &WorldSnapshot, subject: SubjectId) -> Vec<CodexToolDefinition> {
+pub fn actor_tools(prefix: &str, snapshot: &WorldSnapshot, subject: SubjectId) -> Vec<ToolDefinition> {
     match subject_opportunity(snapshot, subject) {
         Some((_, granted)) => controllers::affordance_tools(prefix, &granted),
         None => Vec::new(),
@@ -1038,8 +1038,8 @@ impl InferenceRequest {
         round: usize,
         model: &str,
         instructions: &str,
-        input: Vec<CodexInputItem>,
-        tools: Vec<CodexToolDefinition>,
+        input: Vec<InputItem>,
+        tools: Vec<ToolDefinition>,
         max_output_tokens: u32,
     ) -> Result<InferenceRequest, ControllerError> {
         tool_request(
