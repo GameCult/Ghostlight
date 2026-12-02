@@ -220,15 +220,43 @@ impl ElaborationCheckpoint {
                 refusals,
                 completed,
                 ..
-            } => derive_elaboration_capture(
-                agent_prompt,
-                refusals,
-                completed,
-                ELABORATION_ROUND_BUDGET,
-            )
-            .is_ok_and(|capture| !capture.submitted),
+            } => {
+                derive_elaboration_capture(
+                    agent_prompt,
+                    refusals,
+                    completed,
+                    ELABORATION_ROUND_BUDGET,
+                )
+                .is_ok_and(|capture| !capture.submitted)
+                    || ended_by_refusal(
+                        agent_prompt,
+                        refusals,
+                        completed,
+                        ELABORATION_ROUND_BUDGET,
+                    )
+            }
         }
     }
+}
+
+/// Whether the conversation ends in the refusal past `MAX_REFUSALS`: the last
+/// refusal follows the last round, and the repair it would have opened was
+/// never authored. A `NoPatch` row is either this or a conversation that
+/// ended without a submit.
+fn ended_by_refusal(
+    agent_prompt: &str,
+    refusals: &[Refusal],
+    completed: &[InferenceOutput],
+    budget: usize,
+) -> bool {
+    refusals.len() > MAX_REFUSALS
+        && refusals
+            .last()
+            .is_some_and(|refusal| refusal.after_round == completed.len())
+        && matches!(
+            evaluate_elaboration_loop(agent_prompt, refusals, completed, budget),
+            Ok(ElaborationLoopEvaluation::Continue { .. })
+        )
 }
 
 /// A session may gather more evidence and may end, but it may never rewrite the
@@ -1790,8 +1818,11 @@ impl SeedCheckpoint {
                 refusals,
                 completed,
                 ..
-            } => derive_elaboration_capture(agent_prompt, refusals, completed, SEED_ROUND_BUDGET)
-                .is_ok_and(|capture| !capture.submitted),
+            } => {
+                derive_elaboration_capture(agent_prompt, refusals, completed, SEED_ROUND_BUDGET)
+                    .is_ok_and(|capture| !capture.submitted)
+                    || ended_by_refusal(agent_prompt, refusals, completed, SEED_ROUND_BUDGET)
+            }
         }
     }
 }
