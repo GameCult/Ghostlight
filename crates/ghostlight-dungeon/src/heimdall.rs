@@ -1782,7 +1782,7 @@ mod provider_tests {
     use super::*;
 
     #[test]
-    fn no_begin_or_refresh_carries_an_entitlement_policy_and_the_grant_rides_only_when_asked() {
+    fn no_begin_or_refresh_carries_a_role_policy_and_the_grant_rides_only_when_asked() {
         let client = HeimdallClient::fixture();
         for (provider, name) in [
             (AuthProvider::Google, "google"),
