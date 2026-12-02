@@ -14329,6 +14329,7 @@ mod tests {
         assert_eq!(port.calls(), 1, "a bound of one started more than one session");
         runner.sweep(pool(2), 1).await.unwrap();
         assert_eq!(port.calls(), 2, "the second sweep answers the entry the first left");
+        drop(runner);
         drop(mailbox);
         task.await.unwrap();
     }
