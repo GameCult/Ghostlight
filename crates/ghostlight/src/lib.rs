@@ -143,7 +143,10 @@ pub use table::{
     decode_authoring_call, decode_authoring_calls, describe_refusal, describe_refusal_to_actor,
     id_text, id_text_matches, table_view,
 };
-pub use vault::{VaultError, VaultEvidenceSource};
+pub use vault::{
+    ImportOutcome, SnapshotId, VAULT_PROFILE_SCHEMA, VAULT_SNAPSHOT_SCHEMA, VaultError,
+    VaultEvidenceSource, VaultProfile, VaultSnapshot,
+};
 pub use verse::{
     CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, CreateVerseWorldIntent, ProviderCallRecord,
     RUN_RECORD_SCHEMA, RecordedCoverBudget, RecordingInferencePort, Refusal, RefusalReason, RunClaim,
