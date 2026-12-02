@@ -11011,7 +11011,7 @@ pub(crate) mod tests {
                 fault: None,
                 state: PlayTurnState::Running,
             };
-            let (outcome, summary) = table.execute_dispatch(&mut turn, 0, 0, &order).await.unwrap();
+            let (outcome, summary) = table.execute_dispatch(&mut turn, 0, 0, &order, false).await.unwrap();
             assert!(matches!(outcome, RoundOutcome::Continue), "dispatch must not fault: {summary}");
             assert!(!summary.contains("could not act"), "{summary}");
             (turn, port)
