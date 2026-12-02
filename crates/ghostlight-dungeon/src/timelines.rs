@@ -1,0 +1,117 @@
+//! Many timelines in one daemon.
+//!
+//! Each timeline is its own kernel store with its own mailbox, play table and
+//! controller work; every one shares the single routed inference port and the
+//! one concurrency pool. A timeline opens on first use and stays warm.
+
+use crate::{
+    catalog::timeline_directory_name,
+    play::PlayTable,
+    state_layout::prepare_timeline_directory,
+};
+use ghostlight::{
+    ControllerModels, ControllerPort, ControllerRunner, InferencePort, PersonaLane, WorldMailbox,
+    open_controller_work,
+};
+use anyhow::Context;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
+
+/// What every timeline shares: the one inference port all lanes route through,
+/// the model each lane runs on, and the concurrency pool sized to the
+/// connector's quota.
+pub(crate) struct Shared {
+    pub(crate) inference: Arc<dyn InferencePort>,
+    pub(crate) models: ControllerModels,
+    pub(crate) play_model: String,
+    pub(crate) permits: Arc<Semaphore>,
+}
+
+/// One opened timeline.
+pub(crate) struct TimelineHost {
+    pub(crate) world: WorldMailbox,
+    pub(crate) controllers: ControllerRunner,
+    pub(crate) play: Arc<PlayTable>,
+    /// Pulsed whenever this timeline's turn changes; the stream wakes on it.
+    pub(crate) changes: broadcast::Sender<()>,
+}
+
+pub(crate) struct Timelines {
+    root: PathBuf,
+    shared: Shared,
+    hosts: Mutex<HashMap<String, Arc<TimelineHost>>>,
+    fatal: mpsc::UnboundedSender<String>,
+}
+
+impl Timelines {
+    pub(crate) fn new(root: PathBuf, shared: Shared, fatal: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            root,
+            shared,
+            hosts: Mutex::new(HashMap::new()),
+            fatal,
+        }
+    }
+
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
+    /// The host for `id`, opened on first use. Refuses an id that is not
+    /// exactly `timeline:<canonical uuid>`.
+    pub(crate) async fn host(&self, id: &str) -> anyhow::Result<Arc<TimelineHost>> {
+        let name = timeline_directory_name(id).context("timeline id is not canonical")?;
+        let mut hosts = self.hosts.lock().await;
+        if let Some(host) = hosts.get(id) {
+            return Ok(host.clone());
+        }
+        let directory = prepare_timeline_directory(&self.root, &name)?;
+        let (world, owner) = WorldMailbox::open(directory.join("world.cc"))?;
+        let fatal = self.fatal.clone();
+        let label = id.to_owned();
+        tokio::spawn(async move {
+            let _ = owner.await;
+            let _ = fatal.send(format!("world owner of {label} stopped while serving"));
+        });
+        let work = open_controller_work(directory.join("controller-work.cc"))?;
+        let controllers = ControllerRunner::open(
+            world.clone(),
+            self.shared.inference.clone(),
+            work,
+            self.shared.models.clone(),
+        )?;
+        let personas = PersonaLane::new(
+            ControllerPort::new(world.clone()),
+            self.shared.inference.clone(),
+            self.shared.models.projector.clone(),
+            self.shared.models.persona.clone(),
+        )?;
+        let play = PlayTable::new(
+            world.clone(),
+            personas,
+            self.shared.inference.clone(),
+            self.shared.play_model.clone(),
+            self.shared.permits.clone(),
+            directory.join("play-turn-v1.cc"),
+        )?;
+        let (changes, _) = broadcast::channel(16);
+        let host = Arc::new(TimelineHost {
+            world,
+            controllers,
+            play: Arc::new(play),
+            changes,
+        });
+        hosts.insert(id.to_owned(), host.clone());
+        Ok(host)
+    }
+
+    /// Every timeline opened so far; readiness probes these.
+    pub(crate) async fn opened(&self) -> Vec<(String, Arc<TimelineHost>)> {
+        self.hosts
+            .lock()
+            .await
+            .iter()
+            .map(|(id, host)| (id.clone(), host.clone()))
+            .collect()
+    }
+}
