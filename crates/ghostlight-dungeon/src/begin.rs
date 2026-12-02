@@ -375,7 +375,7 @@ async fn finish(
 /// place-scale target, so the ask rides in the seed's brief; a place is a
 /// `declare_place` inside the `start` root, and the seed prompt already tells
 /// the model where its people must stand.
-const SEED_PLACES: &str = "Give the world somewhere to be, not only someone to meet: with declare_place, declare three to five places inside the start place (set each place's container to it): a market, a hall, a gate, a shrine, whatever this world's lore names. Stand each person at one of those places, spread across them, and let the people at a place be the ones who belong there. Do not put every person at the start place itself.";
+const SEED_PLACES: &str = "Give the world somewhere to be, not only someone to meet: with declare_place, declare three to five places inside the start place (set each place's container to it): a market, a hall, a gate, a shrine, whatever this world's lore names. Stand each person at one of those places, spread across them, and let the people at a place be the ones who belong there. Do not put every person at the start place itself. Then join the places: with declare_route, declare a public route each way between every pair of places a person could walk between, from the market to the hall, from the hall to the gate, and so on, a few minutes each, so nobody is stranded and every place leads somewhere.";
 
 /// The brief the seed sessions read: the player's story, or the vault's
 /// premise, and always the ask for places.
@@ -456,6 +456,13 @@ impl Seed {
         if !world.scale_deficit.is_empty() && world.scale_deficit.iter().all(|row| row.qualified == 0) {
             return Err(stopped("seed", "seeding authored no one"));
         }
+        // Genesis stands the player at the commons, which no seed populates.
+        // Until Begin chooses a spawn, the player stands among the most
+        // people the seed placed.
+        SeedPort::new(self.host.world.clone(), self.principal.clone())
+            .stand_first_person_among_people(derived_step_id(self.key, "spawn")?, self.world_id)
+            .await
+            .map_err(|error| from_mailbox("spawn", error))?;
         finish(&self.host, &self.principal, self.key, self.world_id).await
     }
 }
@@ -695,6 +702,44 @@ pub(crate) mod tests {
         )
     }
 
+    /// One seed session that declares a `Hall` inside the root and stands
+    /// `handles` there.
+    fn author_in_hall(receipt: &str, world: &WorldSnapshot, handles: &[&str]) -> ghostlight::InferenceOutput {
+        let root = world.places.iter().find(|place| place.label == "Ashfall").unwrap().id;
+        let speak = world.affordances.iter().find(|entry| entry.entry.kind.0 == "speak").unwrap().id;
+        let (root, speak) = (serde_json::to_value(root).unwrap(), serde_json::to_value(speak).unwrap());
+        let mut calls = vec![(
+            "declare_place",
+            serde_json::json!({"handle": "hall", "label": "Hall", "container": {"ref": "existing", "value": root}}),
+        )];
+        for handle in handles {
+            calls.push((
+                "declare_subject",
+                serde_json::json!({
+                    "handle": handle,
+                    "label": format!("Gull-keeper {handle}"),
+                    "kind": "person",
+                    "controller": {"type": "narrative_persona"},
+                    "affordances": [{"ref": "existing", "value": speak}],
+                    "position": {"ref": "draft", "value": "hall"},
+                }),
+            ));
+        }
+        calls.push(("submit", serde_json::json!({})));
+        output(
+            receipt,
+            calls
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, arguments))| ghostlight::InferenceEvent::ToolCall {
+                    call_id: format!("call-{index}"),
+                    name: name.to_owned(),
+                    arguments: arguments.to_string(),
+                })
+                .collect(),
+        )
+    }
+
     /// Everything the model was shown in one request, as the request's own
     /// serialization: purpose, instructions and input.
     fn prompt_text(request: &ghostlight::InferenceRequest) -> String {
@@ -785,6 +830,31 @@ pub(crate) mod tests {
                 .find(|request| prompt_text(request).contains(NOTE))
         })
         .await;
+    }
+
+    /// Genesis stands the player at the commons, which no seed populates: a
+    /// seeded Begin moves them to the most populated seeded place, with no way
+    /// back to the empty commons left open.
+    #[tokio::test]
+    async fn a_seeded_begin_stands_the_player_among_the_people_the_seed_placed() {
+        let rig = deferred_rig();
+        let begun = begin_vault(&rig, Uuid::new_v4()).await;
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        rig.port.push(Ok(author_in_hall("seed-1", &draft, &["a", "b"])));
+        rig.port.push(Ok(author("seed-2", &draft, &["c"])));
+
+        let world = eventually(async || {
+            let world = host.world.snapshot().await.unwrap();
+            (world.phase == WorldPhase::Active && rig.status(&begun.timeline).await.is_none()).then_some(world)
+        })
+        .await;
+        let hall = world.places.iter().find(|place| place.label == "Hall").unwrap().id;
+        let player = world.subjects.iter().find(|subject| subject.label == "Deru").unwrap();
+        assert_eq!(player.position, Some(hall), "the player stands in the hall");
+        let others = world.subjects.iter().filter(|s| s.id != player.id && s.position == Some(hall)).count();
+        assert_eq!(others, 2, "with the two people placed there");
+        assert!(world.routes.iter().all(|route| !route.open), "no open way back to the empty commons");
     }
 
     /// Spec test: a seed fault reads Failed with a category and no endpoint
