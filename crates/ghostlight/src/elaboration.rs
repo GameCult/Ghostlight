@@ -630,51 +630,58 @@ impl ElaborationRunner {
                             draft,
                         )
                         .await;
-                    return match submitted {
-                        Ok(_) => Ok(ElaborationOutcome::Committed),
+                    let mismatches = match submitted {
+                        Ok(_) => return Ok(ElaborationOutcome::Committed),
                         Err(MailboxError::Kernel(KernelError::PatchRejected(mismatches))) => {
-                            // A rejected command mutates nothing, so reusing the
-                            // id is correct and the idempotency probe never sees
-                            // a conflicting commit.
-                            refusals.push(Refusal {
-                                after_round: completed.len(),
-                                mismatches,
-                            });
-                            if refusals.len() > MAX_REFUSALS {
-                                let last = refusals.last().map_or_else(String::new, |refusal| {
-                                    render_refusal_sites(&refusal.mismatches)
-                                });
-                                tracing::error!(
-                                    command_id = ?command_id,
-                                    refusals = refusals.len(),
-                                    last_refusal = %last,
-                                    "elaboration session abandoned: the world kept refusing its patch"
-                                );
-                                self.persist(ElaborationCheckpoint::NoPatch {
-                                    command_id,
-                                    session,
-                                    agent_prompt,
-                                    refusals,
-                                    completed,
-                                    gaps: vec![ControllerNeed {
-                                        detail: format!(
-                                            "The world refused the patch {} times; last refusal: {last}",
-                                            MAX_REFUSALS + 1
-                                        ),
-                                    }],
-                                })
-                                .await?;
-                                return Ok(ElaborationOutcome::Abandoned);
-                            }
-                            self.persist_repair(command_id, &session, &agent_prompt, &refusals, &completed)
-                                .await?;
-                            Ok(ElaborationOutcome::Rejected)
+                            mismatches
+                        }
+                        // The patch resolved and the answer still stands: the
+                        // kernel names no site, so the repair is told what the
+                        // answer needs.
+                        Err(MailboxError::Kernel(KernelError::AnswerNotSatisfied)) => {
+                            vec![unsatisfied_answer(snapshot, &session.answer)]
                         }
                         Err(MailboxError::Kernel(KernelError::AnswerNotDerived)) => {
-                            Ok(ElaborationOutcome::Superseded)
+                            return Ok(ElaborationOutcome::Superseded);
                         }
-                        Err(error) => Err(snapshot_error(error)),
+                        Err(error) => return Err(snapshot_error(error)),
                     };
+                    // A rejected command mutates nothing, so reusing the
+                    // id is correct and the idempotency probe never sees
+                    // a conflicting commit.
+                    refusals.push(Refusal {
+                        after_round: completed.len(),
+                        mismatches,
+                    });
+                    if refusals.len() > MAX_REFUSALS {
+                        let last = refusals.last().map_or_else(String::new, |refusal| {
+                            render_refusal_sites(&refusal.mismatches)
+                        });
+                        tracing::error!(
+                            command_id = ?command_id,
+                            refusals = refusals.len(),
+                            last_refusal = %last,
+                            "elaboration session abandoned: the world kept refusing its patch"
+                        );
+                        self.persist(ElaborationCheckpoint::NoPatch {
+                            command_id,
+                            session,
+                            agent_prompt,
+                            refusals,
+                            completed,
+                            gaps: vec![ControllerNeed {
+                                detail: format!(
+                                    "The world refused the patch {} times; last refusal: {last}",
+                                    MAX_REFUSALS + 1
+                                ),
+                            }],
+                        })
+                        .await?;
+                        return Ok(ElaborationOutcome::Abandoned);
+                    }
+                    self.persist_repair(command_id, &session, &agent_prompt, &refusals, &completed)
+                        .await?;
+                    return Ok(ElaborationOutcome::Rejected);
                 }
             }
         }
@@ -1260,6 +1267,28 @@ pub(super) fn render_jurisdiction(snapshot: &WorldSnapshot, jurisdiction: Jurisd
                 |entry| entry.label.clone(),
             ),
         JurisdictionKey::Uncovered => "everything no declared root covers".to_owned(),
+    }
+}
+
+/// What the world still lacks when a clean patch did not answer. The wording
+/// follows each boundary's own predicate: the repair is a patch that makes the
+/// predicate stop holding.
+fn unsatisfied_answer(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Mismatch {
+    let needs = match answer {
+        PatchAnswer::Boundary(CausalBoundary::MissingStructure { .. }) => {
+            "the promise's counterparty must be able to command the promisor (grant_authority over it) or the promisor must fall under a standing forum (open_forum with standing over the counterparty); declaring more subjects or facts does not answer it"
+        }
+        PatchAnswer::Boundary(CausalBoundary::UnelaboratedDestination { .. }) => {
+            "the place must stop being a dead end: put something in it, or give it a second route"
+        }
+        PatchAnswer::Boundary(_) => "the boundary's own structure must change",
+        PatchAnswer::Deficit(_) => {
+            "more subjects must qualify in this jurisdiction: each needs a controller, an affordance grant, a position inside it and a held goal"
+        }
+    };
+    Mismatch::AnswerNotSatisfied {
+        answered: render_answer(snapshot, answer),
+        needs: needs.to_owned(),
     }
 }
 

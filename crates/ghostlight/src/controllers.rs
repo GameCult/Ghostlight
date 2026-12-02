@@ -14383,6 +14383,43 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// A patch the resolver admits but that leaves its boundary standing is
+    /// refused with no site. The session is repaired like any refusal, and the
+    /// repair turn says what the answer needs; it does not fail the session.
+    #[tokio::test]
+    async fn a_patch_that_leaves_its_boundary_standing_is_repaired_with_what_it_needs() {
+        let (_directory, mailbox, task, commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let good = shed_on_the_named_road(vec![("The Unwalked Road", roads[0])]);
+        let port = Arc::new(SweepPort::new(move |call, request| {
+            if call == 0 {
+                // Admissible, and nowhere near the dead end.
+                shed_round(
+                    json!({"ref": "existing", "value": serde_json::to_value(commons).unwrap()}),
+                    "The Shed Elsewhere",
+                    "elsewhere",
+                )
+            } else {
+                good(call, request)
+            }
+        }));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let first = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!((first.rejected, first.failed.len()), (1, 0), "{first:?}");
+        let second = runner.sweep(pool(1), 1).await.unwrap();
+        assert_eq!(second.committed, 1, "{second:?}");
+        let repair = wire_of(&port.seen.lock().unwrap()[1]);
+        assert!(repair.contains(REFUSAL_TURN) && repair.contains("dead end"), "{repair}");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
     /// A session the world keeps refusing ends after `MAX_REFUSALS` repairs, is
     /// stored without a patch, counted in the report, and takes no slot after.
     #[tokio::test]

@@ -1444,6 +1444,15 @@ pub(crate) fn check_patch_caps(patch: &WorldPatch) -> Result<(), PatchDecodeErro
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "mismatch", rename_all = "snake_case")]
 pub enum Mismatch {
+    /// The patch resolved cleanly and was admitted, and the boundary or deficit
+    /// it answered still stands, so the world refused it with
+    /// `KernelError::AnswerNotSatisfied`. That refusal names no site, so the
+    /// elaboration runner states what the answer needs here, and the repair
+    /// round has something to author against.
+    AnswerNotSatisfied {
+        answered: String,
+        needs: String,
+    },
     EmptyHandle {
         position: usize,
     },
