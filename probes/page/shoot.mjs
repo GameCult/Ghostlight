@@ -55,7 +55,7 @@ await waitFor("document.body.innerText.includes('lost the thread')"); await slee
 await clickText("Retry"); await waitFor("document.body.innerText.includes('lost the thread')"); await sleep(800); await shot("09-fault-after-retry");
 // A refusal needs a dispatch the world refuses; the scripted model cannot make one cheaply, so the
 // turn view the daemon would send is handed to the page's own renderer.
-await js(`onTurn({timeline:S.timeline,turn:{id:'probe-refusal',state:'closed',narration:null,question:null,refusal:'The world refuses that: the toll woman is not within your reach.',fault:null,resolving:false}})`);
+await js(`S.history.push({seq:999,turn_id:'probe-refusal',submission:1,text:'I reach for the toll woman.',narration:null,question:null,refusal:'The world refuses that: the toll woman is not within your reach.',fault:null,status:'refused',superseded_by:null}); render()`);
 await sleep(300); await shot("10-refusal-line");
 // Seeding and failed rows come from the daemon's timeline status; stub the list to see them rendered.
 await js(`window.fetch=(u,o)=>String(u).endsWith('api/timelines')?Promise.resolve(new Response(JSON.stringify({timelines:[{timeline:'t1',status:'seeding',title:'Zyphos, a long first evening',current:true,createdAt:new Date().toISOString()},{timeline:'t2',status:'failed',reason:'the storyteller was unavailable',title:'Delvehold',createdAt:new Date().toISOString()},{timeline:'t3',status:'ready',parent:'t0',title:'Ashfall',createdAt:new Date().toISOString()}]}),{status:200})):Promise.reject(new Error('stub'));`);
