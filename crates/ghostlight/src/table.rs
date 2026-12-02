@@ -1591,7 +1591,7 @@ pub fn table_view(snapshot: &WorldSnapshot) -> String {
         "\n  Clock: the world reads {} fictional minutes.",
         snapshot.now.0
     ));
-    out.push_str(&format!("\n  Brief: {}\n", snapshot.brief));
+    out.push_str(&format!("\n  Guidance: {}\n", snapshot.guidance().replace('\n', " ")));
     out
 }
 

@@ -344,6 +344,7 @@ async fn the_dungeon_ingress_still_creates_an_unbound_world() {
                 targets: BTreeMap::new(),
                 jurisdictions: Vec::new(),
                 lens_weights: stock_weights(),
+                era: None,
             },
             &principal,
         )

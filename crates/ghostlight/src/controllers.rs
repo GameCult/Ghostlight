@@ -3407,7 +3407,7 @@ impl ControllerRunner {
             typed_view: &typed_view,
             available_tools: &catalog_signatures("", &selected.granted),
             decision_pressure: "Choose whether this decision owner should speak now.",
-            domain_guidance: &selected.snapshot.brief,
+            domain_guidance: &selected.snapshot.guidance(),
             step_budget: TOOL_STEP_BUDGET,
         });
         let initial_conversation =
@@ -3713,12 +3713,11 @@ impl ControllerRunner {
                 tool_signatures: &view.tool_signatures,
             })
             .collect();
+        let guidance = selected.first().map(|first| first.snapshot.guidance()).unwrap_or_default();
         let agent_prompt = build_grouped_agent_prompt(&GroupedAgentPrompt {
             views: &labeled,
             decision_pressure: "Choose whether each decision owner should act now.",
-            domain_guidance: selected
-                .first()
-                .map_or("", |first| first.snapshot.brief.as_str()),
+            domain_guidance: &guidance,
             step_budget: CELL_TOOL_STEP_BUDGET,
         });
         let initial_conversation = match evaluate_grouped_loop(&agent_prompt, &constituents, &[])? {
@@ -6716,7 +6715,7 @@ fn build_projector_invocation(
     let typed_view = selected.typed_view()?;
     let projector_context = selected.projector_context()?;
     let visible_stimulus = selected.visible_stimulus()?;
-    let guidance = selected.snapshot.brief.clone();
+    let guidance = selected.snapshot.guidance();
     let projector_prompt = build_projector_prompt(&ProjectorPrompt {
         identity: &identity,
         typed_context: &projector_context,
@@ -8261,6 +8260,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -8385,6 +8385,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -8654,6 +8655,11 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: Some(crate::WorldEra {
+                        id: "late-sol".into(),
+                        label: "Late Sol".into(),
+                        description: "The collapse of the old institutions.".into(),
+                    }),
                 },
                 &authenticated,
             )
@@ -8812,6 +8818,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -9209,6 +9216,13 @@ mod tests {
         let persona_request = &prepared[1];
         assert_eq!(persona_request.provider.input.len(), 1);
         let persona_text = request_text(persona_request);
+        for lane in [&prepared[0], persona_request] {
+            let text = request_text(lane);
+            assert!(
+                text.contains("Era: Late Sol. The collapse of the old institutions.\nSpeak plainly."),
+                "a lane's domain guidance starts with the world's era, then its brief"
+            );
+        }
 
         let selected = select_one(&snapshot, &opportunity).unwrap();
         let subject_id = encoded_id(&mara).unwrap();
@@ -9239,7 +9253,7 @@ mod tests {
         let expected = build_persona_prompt(&PersonaPrompt {
             identity: &selected.persona_identity(),
             lived_stream: projector_prose,
-            domain_guidance: &selected.snapshot.brief,
+            domain_guidance: &selected.snapshot.guidance(),
             word_budget: PERSONA_WORD_BUDGET,
         });
         assert_eq!(persona_text, expected);
@@ -10055,6 +10069,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -10220,6 +10235,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -10724,6 +10740,7 @@ mod tests {
         };
         let snapshot = WorldSnapshot {
             grammar: None,
+            era: None,
             lens_weights: crate::tests::stock_weights(),
             world_id: opportunity.world_id,
             revision: opportunity.revision,
@@ -11766,6 +11783,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -12393,6 +12411,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &owner_caller,
             )
@@ -12917,6 +12936,7 @@ mod tests {
                         },
                     },
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -14623,6 +14643,7 @@ mod tests {
                     },
                     scale_intent,
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -15611,6 +15632,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -16395,6 +16417,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -16867,6 +16890,7 @@ mod tests {
                         jurisdictions: BTreeMap::from([(DraftHandle::new("sere"), 1000)]),
                     },
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -17584,6 +17608,7 @@ mod tests {
             .create(
                 CreateWorldIntent {
                     lens_weights: crate::tests::stock_weights(),
+                    era: None,
                     id: CommandId::new(),
                     title: "The Whole Road".into(),
                     brief: String::new(),
@@ -17784,6 +17809,7 @@ mod tests {
             },
             scale_intent: intent,
             grammar: None,
+            era: None,
         };
 
         let (mailbox, task) = WorldMailbox::open(directory.path().join("two-roots.cc")).unwrap();
@@ -19303,6 +19329,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
@@ -19833,6 +19860,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )

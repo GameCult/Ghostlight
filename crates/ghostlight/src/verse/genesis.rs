@@ -135,6 +135,7 @@ impl CreateVerseWorldIntent {
             },
             lens_weights: self.lens_weights,
             grammar: Some(self.catalog.grammar),
+            era: None,
         })
     }
 }

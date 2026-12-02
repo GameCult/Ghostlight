@@ -145,7 +145,7 @@ pub use table::{
 };
 pub use vault::{
     ImportOutcome, SnapshotId, VAULT_PROFILE_SCHEMA, VAULT_SNAPSHOT_SCHEMA, VaultError,
-    VaultEvidenceSource, VaultProfile, VaultSnapshot, production_profile, production_vault_names,
+    VaultEra, VaultEvidenceSource, VaultProfile, VaultSnapshot, production_eras, production_profile, production_vault_names,
 };
 pub use verse::{
     CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, CreateVerseWorldIntent, ProviderCallRecord,
@@ -453,6 +453,20 @@ struct CreateWorld {
     /// open-catalog world. Authored here and nowhere else: genesis installs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grammar: Option<GrammarBinding>,
+    /// The era the world is pinned to, authored here and nowhere else: no
+    /// `CommandBody` carries a `WorldEra`, so it is write-once by command
+    /// shape, as `scale_intent` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    era: Option<WorldEra>,
+}
+
+/// The period of its lore a world is set in. Authored at genesis by the
+/// consumer that knows what periods its lore has, and never replaced.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorldEra {
+    pub id: String,
+    pub label: String,
+    pub description: String,
 }
 
 /// Unattributed creation intent. World ingress derives ownership, controller
@@ -477,6 +491,9 @@ pub struct CreateWorldIntent {
     /// Required. The library holds no default weights; a consumer states the
     /// world's flavor or is refused.
     pub lens_weights: LensWeights,
+    /// The era the world is set in, or none. Pinned at genesis and never
+    /// replaced.
+    pub era: Option<WorldEra>,
 }
 
 /// One jurisdiction root as ingress states it. The handle is a string here and
@@ -865,6 +882,10 @@ struct WorldState {
     /// grammars existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grammar: Option<GrammarBinding>,
+    /// Pinned by genesis and never written again; absent from a world with no
+    /// era, whose state and digests are what they were before eras existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    era: Option<WorldEra>,
     draft_approvals: BTreeSet<PrincipalId>,
     subjects: BTreeMap<SubjectId, SubjectState>,
     entities: BTreeMap<EntityId, EntityRecord>,
@@ -1239,6 +1260,8 @@ pub struct WorldSnapshot {
     pub owner: PrincipalId,
     pub title: String,
     pub brief: String,
+    /// The era the world was pinned to at genesis; none for a world with no era.
+    pub era: Option<WorldEra>,
     /// The bound grammar's identity; none for a world with an open catalog.
     pub grammar: Option<GrammarIdentity>,
     pub draft_approvals: BTreeSet<PrincipalId>,
@@ -1270,6 +1293,20 @@ pub struct WorldSnapshot {
     pub lens_weights: LensWeights,
     pub state_digest: String,
     pub last_commit_digest: Option<String>,
+}
+
+impl WorldSnapshot {
+    /// What every lane reads as the world's guidance: the era line, then the
+    /// owner's brief verbatim, either omitted when empty. Derived on every
+    /// read; no prompt reads `brief` directly.
+    pub fn guidance(&self) -> String {
+        let era = self
+            .era
+            .as_ref()
+            .map(|era| format!("Era: {}. {}", era.label, era.description));
+        let brief = (!self.brief.is_empty()).then(|| self.brief.clone());
+        [era, brief].into_iter().flatten().collect::<Vec<_>>().join("\n")
+    }
 }
 
 /// One committed act as the human operator's story feed reads it. It is the
@@ -1480,6 +1517,13 @@ fn prepare_creation(
     }
     let title = normalize_title(&input.title)?;
     let brief = input.brief.trim().to_owned();
+    if input
+        .era
+        .as_ref()
+        .is_some_and(|era| [&era.id, &era.label, &era.description].iter().any(|text| text.trim().is_empty()))
+    {
+        return Err(KernelError::Invariant("a world era states an id, a label and a description".into()));
+    }
     // The world's own identity is not world structure, and it feeds every
     // derived ID, so it is minted before resolution rather than by it.
     let world_id = WorldId::issue();
@@ -2011,6 +2055,7 @@ impl WorldState {
             title,
             brief: String::new(),
             grammar,
+            era: None,
             draft_approvals: BTreeSet::new(),
             subjects: BTreeMap::new(),
             entities: BTreeMap::new(),
@@ -2070,6 +2115,7 @@ impl WorldState {
         // equality replace a field-by-field binding zip.
         let mut state = Self::empty(world_id, owner.clone(), title.clone(), command.grammar.clone());
         state.brief = brief.clone();
+        state.era = command.era.clone();
         let expected = patch::resolve_patch(
             &state,
             command.id,
@@ -4247,6 +4293,7 @@ fn snapshot(state: &WorldState) -> Result<WorldSnapshot, KernelError> {
         owner: state.owner.clone(),
         title: state.title.clone(),
         brief: state.brief.clone(),
+        era: state.era.clone(),
         grammar: state.grammar.as_ref().map(GrammarBinding::identity),
         draft_approvals: state.draft_approvals.clone(),
         required_approvers: required_approvers(state),
@@ -5722,6 +5769,7 @@ mod tests {
             scale_intent: WorldScaleIntentRef::default(),
             lens_weights: stock_weights(),
             grammar: None,
+            era: None,
         }
     }
 
@@ -15248,6 +15296,53 @@ mod clock_tests {
         let replayed = WorldKernel::open(&path, world_id).unwrap();
         assert_eq!(replayed.snapshot().unwrap(), created);
         assert_eq!(replayed.state.state_digest, created.state_digest);
+    }
+
+    fn late_sol() -> WorldEra {
+        WorldEra { id: "late-sol".into(), label: "Late Sol".into(), description: "The old order fails.".into() }
+    }
+
+    /// Genesis pins the era, replay restores it, and the only command that
+    /// can touch a world's flavor afterward leaves it alone: no `CommandBody`
+    /// carries a `WorldEra`.
+    #[test]
+    fn genesis_pins_the_era_and_nothing_replaces_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.cc");
+        let mut input = creation(CommandId::new(), "Pinned");
+        input.era = Some(late_sol());
+        let (kernel, _) = WorldKernel::create(&path, input, &auth_principal(owner())).unwrap();
+        let created = kernel.snapshot().unwrap();
+        assert_eq!(created.era, Some(late_sol()));
+        let world_id = created.world_id;
+        drop(kernel);
+        let replayed = WorldKernel::open(&path, world_id).unwrap();
+        assert_eq!(replayed.snapshot().unwrap().era, Some(late_sol()));
+        assert_eq!(replayed.state.state_digest, created.state_digest);
+
+        let mut blank = creation(CommandId::new(), "Blank Era");
+        blank.era = Some(WorldEra { description: " ".into(), ..late_sol() });
+        let refused = WorldKernel::create(&directory.path().join("blank.cc"), blank, &auth_principal(owner()));
+        assert!(matches!(refused, Err(KernelError::Invariant(_))));
+    }
+
+    /// Every lane reads this string: era first, then the brief verbatim,
+    /// either omitted when empty; nothing at all when both are.
+    #[test]
+    fn guidance_is_the_era_then_the_brief_and_empty_when_neither() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut snapshots = Vec::new();
+        for (name, era, brief) in [("a", Some(late_sol()), "Speak plainly."), ("b", Some(late_sol()), ""), ("c", None, "Speak plainly."), ("d", None, "")] {
+            let mut input = creation(CommandId::new(), name);
+            input.era = era;
+            input.brief = brief.into();
+            let (kernel, _) = WorldKernel::create(&directory.path().join(format!("{name}.cc")), input, &auth_principal(owner())).unwrap();
+            snapshots.push(kernel.snapshot().unwrap().guidance());
+        }
+        assert_eq!(
+            snapshots,
+            ["Era: Late Sol. The old order fails.\nSpeak plainly.", "Era: Late Sol. The old order fails.", "Speak plainly.", ""]
+        );
     }
 
     #[test]

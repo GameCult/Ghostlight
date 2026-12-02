@@ -301,7 +301,7 @@ pub struct EvidenceError {
 /// The referents the answer names, as world labels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvidenceQuery {
-    pub(crate) referents: Vec<String>,
+    pub referents: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1068,13 +1068,15 @@ fn render_refusal(mismatches: &[Mismatch]) -> String {
     text
 }
 
-/// The world's own premise, when it has one. The seed session's optional
-/// sentence rides beside it; the two are not the same thing.
+/// The world's own guidance, when it has any: its era and its premise. The
+/// seed session's optional sentence rides beside it; the two are not the same
+/// thing.
 fn render_brief(snapshot: &WorldSnapshot) -> String {
-    if snapshot.brief.is_empty() {
+    let guidance = snapshot.guidance();
+    if guidance.is_empty() {
         String::new()
     } else {
-        format!("Brief: {}\n", snapshot.brief)
+        format!("World guidance:\n{guidance}\n")
     }
 }
 

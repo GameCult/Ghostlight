@@ -1127,6 +1127,7 @@ mod tests {
             }),
             scale_intent: WorldScaleIntentRef::default(),
             grammar: None,
+            era: None,
         };
         let (mut kernel, _) = WorldKernel::create(&path, creation, &authenticated).unwrap();
         let snapshot = kernel.snapshot().unwrap();
@@ -1212,6 +1213,7 @@ mod tests {
             }),
             scale_intent: WorldScaleIntentRef::default(),
             grammar: None,
+            era: None,
         };
         let (mut kernel, _) = WorldKernel::create(&path, creation, &authenticated).unwrap();
         let snapshot = kernel.snapshot().unwrap();
@@ -1780,6 +1782,7 @@ mod tests {
             }),
             scale_intent: WorldScaleIntentRef::default(),
             grammar: None,
+            era: None,
         };
         let (kernel, _) = WorldKernel::create(&path, creation, &authenticated).unwrap();
         let mut forged_head = kernel.state.clone();

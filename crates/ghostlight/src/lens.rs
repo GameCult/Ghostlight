@@ -52,7 +52,7 @@ impl Lens {
     }
 
     /// What kind of structure the lens reaches for.
-    pub(crate) fn reaches_for(self) -> &'static str {
+    pub fn reaches_for(self) -> &'static str {
         match self {
             Lens::Patina => "ordinary objects, customs, nicknames, local jokes",
             Lens::Charter => "government, law, offices, selection, succession, redress",

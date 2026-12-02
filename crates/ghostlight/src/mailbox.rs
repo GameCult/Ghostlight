@@ -212,6 +212,7 @@ impl WorldMailbox {
                 scale_intent,
                 lens_weights: input.lens_weights,
                 grammar: None,
+                era: input.era,
             },
             AuthenticatedCaller::verified_principal(principal_id),
         )
@@ -1083,6 +1084,7 @@ mod tests {
         CreateWorld {
             lens_weights: crate::tests::stock_weights(),
             grammar: None,
+            era: None,
             id,
             owner: PrincipalId::new("owner"),
             title: title.into(),
@@ -1523,6 +1525,7 @@ mod tests {
                     },
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
+                    era: None,
                 },
                 &authenticated,
             )
