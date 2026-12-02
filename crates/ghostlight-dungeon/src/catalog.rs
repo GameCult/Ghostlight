@@ -564,4 +564,51 @@ mod sign_in_tests {
         assert_eq!(account.created_at, now);
         assert!(account_id.starts_with("account:"));
     }
+
+    #[test]
+    fn mint_and_redemption_drop_invites_dead_at_that_very_instant() {
+        let (_d, mut catalog) = catalog();
+        let now = Utc::now();
+        let dying = catalog.mint_invite(now, Duration::hours(1)).unwrap();
+        let at = now + Duration::hours(1);
+        let minted = catalog.mint_invite(at, Duration::hours(1)).unwrap();
+        assert!(!catalog.state.invites.contains_key(&token_hash(&dying)), "mint prunes at the instant");
+        let dying = catalog.mint_invite(at, Duration::hours(1) - Duration::seconds(1)).unwrap();
+        let later = at + Duration::hours(1) - Duration::seconds(1);
+        assert!(catalog.sign_in("a", Some(&minted), later).unwrap().is_ok());
+        assert!(
+            !catalog.state.invites.contains_key(&token_hash(&dying)),
+            "redemption prunes an invite that expires at that instant"
+        );
+    }
+
+    #[test]
+    fn a_store_holding_a_row_of_the_wrong_type_key_or_schema_is_refused() {
+        for (row_type, key, schema) in [
+            ("ghostlight.other.v1", STORE_KEY, STORE_TYPE),
+            (STORE_TYPE, "secondary", STORE_TYPE),
+            (STORE_TYPE, STORE_KEY, "ghostlight.other.v1"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("catalog.cc");
+            let store = OwnedRedbMessagePackBackingStore::new(&path).unwrap();
+            let mut row = envelope(&CatalogState::default()).unwrap();
+            row.r#type = row_type.into();
+            row.key = key.into();
+            row.schema_id = Some(schema.into());
+            assert!(store.compare_and_swap_batch(&[], vec![row]).unwrap());
+            drop(store);
+            assert!(Catalog::open(&path).is_err(), "{row_type} {key} {schema}");
+        }
+    }
+
+    #[test]
+    fn custody_fails_once_the_store_path_is_replaced() {
+        let (directory, catalog) = catalog();
+        catalog.validate_custody().unwrap();
+        let path = directory.path().join("catalog.cc");
+        std::fs::rename(&path, directory.path().join("displaced.cc")).unwrap();
+        std::fs::File::create(&path).unwrap();
+        assert!(catalog.validate_custody().is_err());
+    }
 }

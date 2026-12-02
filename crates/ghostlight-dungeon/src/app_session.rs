@@ -704,6 +704,21 @@ mod tests {
             sites[0]
         );
     }
+    #[test]
+    fn a_cookie_authenticates_until_the_instant_its_access_expires() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("session.key");
+        std::fs::write(&key, [23_u8; 32]).unwrap();
+        let mut owner = AppSessionOwner::open(directory.path().join("app-sessions-v2.cc"), &key).unwrap();
+        let now = Utc::now();
+        let (access, refresh) = (now + chrono::Duration::minutes(5), now + chrono::Duration::days(7));
+        let cookie = owner
+            .create_session(VerifiedSessionAdmission::fixture("a", "s1", 1, access, refresh, "c1"))
+            .unwrap();
+        assert!(owner.account_for_cookie(&cookie, access - chrono::Duration::seconds(1)).unwrap().is_some());
+        assert!(owner.account_for_cookie(&cookie, access).unwrap().is_none(), "dead at the instant");
+        assert!(owner.account_for_cookie("not-a-cookie", now).unwrap().is_none());
+    }
 
     fn session(claim: &str) -> VerifiedSessionAdmission {
         VerifiedSessionAdmission::fixture(

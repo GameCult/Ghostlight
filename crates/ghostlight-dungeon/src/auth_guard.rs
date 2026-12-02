@@ -181,4 +181,14 @@ mod tests {
         assert!(guard.windows.lock().unwrap().len() <= MAX_CLIENTS);
         assert!(!guard.allow("brand-new", later), "a full table refuses a stranger rather than forget everyone");
     }
+
+    #[test]
+    fn a_binding_is_dead_at_its_expiry_instant_and_dropped_by_the_next_start() {
+        let guard = AuthGuard::default();
+        let now = Utc::now();
+        guard.start("old", now + Duration::minutes(1), now).unwrap();
+        let at_expiry = now + Duration::minutes(1);
+        guard.start("new", at_expiry + Duration::minutes(1), at_expiry).unwrap();
+        assert_eq!(guard.pending.lock().unwrap().len(), 1, "expiry is exclusive");
+    }
 }

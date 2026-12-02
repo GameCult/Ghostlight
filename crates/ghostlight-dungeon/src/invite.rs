@@ -199,4 +199,13 @@ mod tests {
         assert!(reply.contains("error"), "{reply}");
         assert!(catalog.lock().await.sign_in("x", Some("anything"), Utc::now()).unwrap().is_err());
     }
+
+    #[tokio::test]
+    async fn a_socket_path_that_cannot_be_inspected_is_an_error_not_a_free_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let error = bind(&file.join("invite.sock")).unwrap_err();
+        assert!(format!("{error:#}").contains("inspecting the invite socket path"), "{error:#}");
+    }
 }

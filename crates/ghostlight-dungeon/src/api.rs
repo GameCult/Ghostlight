@@ -794,6 +794,7 @@ mod tests {
         router: Router,
         state: AppState,
         heimdall: Arc<FakeHeimdall>,
+        fatal_events: std::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>,
         rig: Rig,
         cookies: Vec<String>,
     }
@@ -824,7 +825,7 @@ mod tests {
             })
             .collect();
         let heimdall = Arc::new(FakeHeimdall::default());
-        let (fatal, _) = tokio::sync::mpsc::unbounded_channel();
+        let (fatal, fatal_events) = tokio::sync::mpsc::unbounded_channel();
         let state = AppState {
             catalog: rig.catalog.clone(),
             timelines: rig.timelines.clone(),
@@ -840,6 +841,7 @@ mod tests {
             router: service_router(state.clone()),
             state,
             heimdall,
+            fatal_events: std::sync::Mutex::new(fatal_events),
             rig,
             cookies,
         }
@@ -1264,6 +1266,42 @@ mod tests {
         assert_eq!(client_key(&headers), "direct");
         headers.insert("x-real-ip", HeaderValue::from_static(" 203.0.113.9 "));
         assert_eq!(client_key(&headers), "203.0.113.9");
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused_and_one_under_it_is_not() {
+        let app = app(vec![], &[]).await;
+        let key = |len: usize| json!({"key": "k".repeat(len), "provider": "google"});
+        let (status, _, _) = auth_call(&app, "/api/auth/begin", &[], "198.51.100.3", key(5_000)).await;
+        assert_eq!(status, StatusCode::OK, "a few kilobytes is an ordinary body");
+        let (status, _, _) = auth_call(&app, "/api/auth/begin", &[], "198.51.100.3", key(BODY_LIMIT + 1)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_fatal_custody_signal_reaches_the_runtime_owner_with_its_organ() {
+        let app = app(vec![], &[]).await;
+        signal_fatal(&app.state, "app-session custody", &"the store moved");
+        assert_eq!(
+            app.fatal_events.lock().unwrap().try_recv().unwrap(),
+            "app-session custody: the store moved"
+        );
+    }
+
+    #[tokio::test]
+    async fn playing_an_older_timeline_moves_the_pointer_to_it() {
+        let app = app(vec![], &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let first = begin_one(&app, &cookie).await;
+        let second = begin_one(&app, &cookie).await;
+        let (_, _, me) = call(&app, Method::GET, "/api/me", Some(&cookie), None).await;
+        assert_eq!(me["currentTimeline"], second.as_str());
+        play_text(&app, &cookie, &first, "back to the start", None).await;
+        let (_, _, me) = call(&app, Method::GET, "/api/me", Some(&cookie), None).await;
+        assert_eq!(me["currentTimeline"], first.as_str());
+        play_text(&app, &cookie, &first, "and again", None).await;
+        let (_, _, me) = call(&app, Method::GET, "/api/me", Some(&cookie), None).await;
+        assert_eq!(me["currentTimeline"], first.as_str(), "playing the current timeline leaves it");
     }
 
     #[tokio::test]
