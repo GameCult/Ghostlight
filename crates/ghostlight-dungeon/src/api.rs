@@ -454,10 +454,10 @@ async fn auth_begin(State(state): State<AppState>, Json(body): Json<AuthBeginBod
 struct AuthCompleteBody {
     handle: String,
     key: String,
-}
     /// The invite token the sign-in link carried, if any.
     #[serde(default)]
     invite: Option<String>,
+}
 
 async fn auth_complete(
     State(state): State<AppState>,

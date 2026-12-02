@@ -138,7 +138,8 @@ async fn refresh_due_sessions(
 #[cfg(test)]
 mod refresh_loop_tests {
     use super::*;
-    use crate::heimdall::{AuthCompletionReceipt, VerificationUnavailable, VerifiedSessionRefresh};
+    use crate::heimdall::{AuthCompletionReceipt, HeimdallClient, VerifiedSessionRefresh};
+    use anyhow::bail;
     use std::{collections::VecDeque, sync::Mutex as StdMutex};
 
     enum Reply {
