@@ -260,6 +260,17 @@ impl Catalog {
         Ok(Ok(identity.to_owned()))
     }
 
+    /// Links a second external identity to the account `principal` names.
+    /// Test-only until a second-identity link is a designed feature.
+    #[cfg(test)]
+    pub(crate) fn link_identity(&mut self, principal: &str, identity: &str) -> anyhow::Result<()> {
+        let account_id = self.state.identities[principal].clone();
+        let mut next = self.state.clone();
+        next.identities.insert(identity.to_owned(), account_id.clone());
+        next.accounts.get_mut(&account_id).unwrap().identities.push(identity.to_owned());
+        self.commit(next)
+    }
+
     pub(crate) fn timeline(&self, id: &str) -> Option<&Timeline> {
         self.state.timelines.get(id)
     }

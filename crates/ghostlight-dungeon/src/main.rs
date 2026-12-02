@@ -1,5 +1,6 @@
 mod api;
 mod app_session;
+mod auth_guard;
 mod begin;
 mod catalog;
 mod heimdall;

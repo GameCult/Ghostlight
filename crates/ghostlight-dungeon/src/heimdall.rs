@@ -135,13 +135,145 @@ impl SessionRefresher for HeimdallClient {
     }
 }
 
+/// A sign-in provider Heimdall may be asked to authenticate with. The Dungeon
+/// owns which of them it offers; Heimdall's app profile owns which it accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthProvider {
+    Google,
+    Discord,
+    Twitch,
+}
+
+impl AuthProvider {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "google" => Some(Self::Google),
+            "discord" => Some(Self::Discord),
+            "twitch" => Some(Self::Twitch),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Discord => "discord",
+            Self::Twitch => "twitch",
+        }
+    }
+
+    /// The offered set from `GHOSTLIGHT_AUTH_PROVIDERS`, a comma list. An
+    /// unnamed provider is a startup error, not a silent drop.
+    fn set_from(value: &str) -> anyhow::Result<Vec<Self>> {
+        let mut set = Vec::new();
+        for name in value.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+            let provider = Self::parse(name)
+                .with_context(|| format!("GHOSTLIGHT_AUTH_PROVIDERS names an unknown provider {name:?}"))?;
+            if !set.contains(&provider) {
+                set.push(provider);
+            }
+        }
+        anyhow::ensure!(!set.is_empty(), "GHOSTLIGHT_AUTH_PROVIDERS names no provider");
+        Ok(set)
+    }
+}
+
+/// The sign-in half of Heimdall the HTTP handlers use, as a port so a scripted
+/// Heimdall can stand in for the real one. The refresh loop's half is the
+/// supertrait.
+#[async_trait::async_trait]
+pub(crate) trait HeimdallPort: SessionRefresher + Send + Sync {
+    /// The provider named, if the Dungeon offers it.
+    fn offered(&self, name: &str) -> Option<AuthProvider>;
+
+    async fn begin(
+        &self,
+        provider: AuthProvider,
+        idempotency_key: &str,
+    ) -> anyhow::Result<AuthBeginReceipt>;
+
+    async fn complete(
+        &self,
+        handle: &str,
+        idempotency_key: &str,
+    ) -> anyhow::Result<AuthCompletionReceipt>;
+
+    async fn verify_completion(
+        &self,
+        completion: AuthCompletionReceipt,
+    ) -> anyhow::Result<VerifiedSessionAdmission>;
+
+    async fn logout(
+        &self,
+        refresh_token: &str,
+        idempotency_key: &str,
+    ) -> anyhow::Result<AuthLogoutReceipt>;
+}
+
+#[async_trait::async_trait]
+impl HeimdallPort for HeimdallClient {
+    fn offered(&self, name: &str) -> Option<AuthProvider> {
+        AuthProvider::parse(name).filter(|provider| self.providers.contains(provider))
+    }
+
+    async fn begin(
+        &self,
+        provider: AuthProvider,
+        idempotency_key: &str,
+    ) -> anyhow::Result<AuthBeginReceipt> {
+        HeimdallClient::begin(self, provider, idempotency_key).await
+    }
+
+    async fn complete(
+        &self,
+        handle: &str,
+        idempotency_key: &str,
+    ) -> anyhow::Result<AuthCompletionReceipt> {
+        HeimdallClient::complete(self, handle, idempotency_key).await
+    }
+
+    async fn verify_completion(
+        &self,
+        completion: AuthCompletionReceipt,
+    ) -> anyhow::Result<VerifiedSessionAdmission> {
+        HeimdallClient::verify_completion(self, completion).await
+    }
+
+    async fn logout(
+        &self,
+        refresh_token: &str,
+        idempotency_key: &str,
+    ) -> anyhow::Result<AuthLogoutReceipt> {
+        HeimdallClient::logout(self, refresh_token, idempotency_key).await
+    }
+}
+#[derive(Clone)]
+struct DiscordGate {
+    guild_id: String,
+    role_id: String,
+}
+
+impl DiscordGate {
+    fn policy(&self) -> DiscordRolePolicy<'_> {
+        DiscordRolePolicy {
+            kind: "discord_role_access",
+            guild_id: &self.guild_id,
+            allowed_role_ids: [&self.role_id],
+        }
+    }
+}
+
+
 #[derive(Clone)]
 pub struct HeimdallClient {
     http: Client,
     issuer: String,
     public_app_url: String,
-    discord_guild_id: String,
-    discord_role_id: String,
+    providers: Vec<AuthProvider>,
+    /// The Discord guild-role policy Heimdall's ghostlight profile demands with a
+    /// Discord sign-in. It gates Discord only; the Dungeon's invite and account
+    /// gate every other provider.
+    discord: Option<DiscordGate>,
     boundary_locator: HeimdallBoundaryLocator,
     runtime_id: String,
     shared_secret: String,
@@ -248,7 +380,8 @@ struct BeginCommand<'a> {
     provider: &'a str,
     mode: &'a str,
     return_to: &'a str,
-    entitlement_policy: DiscordRolePolicy<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entitlement_policy: Option<DiscordRolePolicy<'a>>,
 }
 
 #[derive(Serialize)]
@@ -256,7 +389,8 @@ struct BeginCommand<'a> {
 struct RefreshCommand<'a> {
     schema: &'static str,
     refresh_token: &'a str,
-    entitlement_policy: DiscordRolePolicy<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entitlement_policy: Option<DiscordRolePolicy<'a>>,
 }
 
 #[derive(Serialize)]
@@ -472,6 +606,26 @@ impl HeimdallClient {
         if shared_secret.is_empty() {
             bail!("Ghostlight's Heimdall app secret is empty");
         }
+        let providers = AuthProvider::set_from(
+            &std::env::var("GHOSTLIGHT_AUTH_PROVIDERS").unwrap_or_else(|_| "discord".into()),
+        )?;
+        // Heimdall's ghostlight profile demands the Discord role policy on
+        // every begin and refresh, so it is required when Discord is offered
+        // and still carried on refresh when it is configured without it.
+        let discord = if providers.contains(&AuthProvider::Discord) {
+            Some(DiscordGate {
+                guild_id: required_env("GHOSTLIGHT_DISCORD_GUILD_ID")?,
+                role_id: required_env("GHOSTLIGHT_DISCORD_ROLE_ID")?,
+            })
+        } else {
+            match (
+                required_env("GHOSTLIGHT_DISCORD_GUILD_ID"),
+                required_env("GHOSTLIGHT_DISCORD_ROLE_ID"),
+            ) {
+                (Ok(guild_id), Ok(role_id)) => Some(DiscordGate { guild_id, role_id }),
+                _ => None,
+            }
+        };
         Ok(Self {
             http: Client::builder().timeout(Duration::from_secs(10)).build()?,
             issuer: std::env::var("GHOSTLIGHT_HEIMDALL_BASE_URL")
@@ -480,8 +634,8 @@ impl HeimdallClient {
                 .into(),
             public_app_url: std::env::var("GHOSTLIGHT_PUBLIC_APP_URL")
                 .unwrap_or_else(|_| "https://yggdrasil.gamecult.org/ghostlight/".into()),
-            discord_guild_id: required_env("GHOSTLIGHT_DISCORD_GUILD_ID")?,
-            discord_role_id: required_env("GHOSTLIGHT_DISCORD_ROLE_ID")?,
+            providers,
+            discord,
             boundary_locator: HeimdallBoundaryLocator::Odin {
                 endpoint: odin_endpoint,
                 expected,
@@ -498,8 +652,11 @@ impl HeimdallClient {
             http: Client::new(),
             issuer: "https://heimdall.invalid".into(),
             public_app_url: "https://ghostlight.invalid/".into(),
-            discord_guild_id: "guild-kltst".into(),
-            discord_role_id: "role-kltst".into(),
+            providers: vec![AuthProvider::Google, AuthProvider::Discord, AuthProvider::Twitch],
+            discord: Some(DiscordGate {
+                guild_id: "guild-kltst".into(),
+                role_id: "role-kltst".into(),
+            }),
             boundary_locator: HeimdallBoundaryLocator::Fixed(ResolvedHeimdallBoundary {
                 endpoint: "127.0.0.1:9".parse().unwrap(),
                 daemon_id: "yggdrasil-heimdall".into(),
@@ -523,17 +680,26 @@ impl HeimdallClient {
         self
     }
 
-    pub async fn begin(&self, idempotency_key: &str) -> anyhow::Result<AuthBeginReceipt> {
-        let payload = BeginCommand {
-            provider: "discord",
+    fn begin_command(&self, provider: AuthProvider) -> BeginCommand<'_> {
+        BeginCommand {
+            provider: provider.as_str(),
             mode: "sign_in",
             return_to: &self.public_app_url,
-            entitlement_policy: DiscordRolePolicy {
-                kind: "discord_role_access",
-                guild_id: &self.discord_guild_id,
-                allowed_role_ids: [&self.discord_role_id],
-            },
-        };
+            // The Discord role gate rides the Discord sign-in only.
+            entitlement_policy: self
+                .discord
+                .as_ref()
+                .filter(|_| provider == AuthProvider::Discord)
+                .map(DiscordGate::policy),
+        }
+    }
+
+    pub async fn begin(
+        &self,
+        provider: AuthProvider,
+        idempotency_key: &str,
+    ) -> anyhow::Result<AuthBeginReceipt> {
+        let payload = self.begin_command(provider);
         self.invoke(
             "heimdall.auth.begin",
             "heimdall.auth_begin_command.v1",
@@ -567,11 +733,7 @@ impl HeimdallClient {
         let payload = RefreshCommand {
             schema: "heimdall.auth_refresh_command.v1",
             refresh_token,
-            entitlement_policy: DiscordRolePolicy {
-                kind: "discord_role_access",
-                guild_id: &self.discord_guild_id,
-                allowed_role_ids: [&self.discord_role_id],
-            },
+            entitlement_policy: self.discord.as_ref().map(DiscordGate::policy),
         };
         self.invoke(
             "heimdall.auth.refresh",
@@ -1674,5 +1836,67 @@ mod tests {
             .to_string()
             .contains("does not outlive access")
         );
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn the_discord_role_policy_rides_the_discord_begin_alone() {
+        let client = HeimdallClient::fixture();
+        let discord = serde_json::to_value(client.begin_command(AuthProvider::Discord)).unwrap();
+        assert_eq!(
+            discord,
+            serde_json::json!({
+                "provider": "discord",
+                "mode": "sign_in",
+                "returnTo": "https://ghostlight.invalid/",
+                "entitlementPolicy": {
+                    "kind": "discord_role_access",
+                    "guildId": "guild-kltst",
+                    "allowedRoleIds": ["role-kltst"],
+                },
+            })
+        );
+        for (provider, name) in [(AuthProvider::Google, "google"), (AuthProvider::Twitch, "twitch")] {
+            let command = serde_json::to_value(client.begin_command(provider)).unwrap();
+            assert_eq!(
+                command,
+                serde_json::json!({
+                    "provider": name,
+                    "mode": "sign_in",
+                    "returnTo": "https://ghostlight.invalid/",
+                }),
+                "the Discord role gate must not gate {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_offered_set_is_the_configured_set() {
+        let mut client = HeimdallClient::fixture();
+        client.providers = vec![AuthProvider::Discord, AuthProvider::Google];
+        assert_eq!(client.offered("google"), Some(AuthProvider::Google));
+        assert_eq!(client.offered("discord"), Some(AuthProvider::Discord));
+        assert_eq!(client.offered("twitch"), None);
+        assert_eq!(client.offered("Google"), None);
+        assert_eq!(client.offered("patreon"), None);
+    }
+
+    #[test]
+    fn the_provider_list_names_only_known_providers_and_at_least_one() {
+        assert_eq!(
+            AuthProvider::set_from("google, discord,google").unwrap(),
+            vec![AuthProvider::Google, AuthProvider::Discord]
+        );
+        assert_eq!(AuthProvider::set_from("twitch").unwrap(), vec![AuthProvider::Twitch]);
+        for bad in ["", " , ", "github", "discord,patreon"] {
+            assert!(AuthProvider::set_from(bad).is_err(), "{bad:?}");
+        }
+        for provider in [AuthProvider::Google, AuthProvider::Discord, AuthProvider::Twitch] {
+            assert_eq!(AuthProvider::parse(provider.as_str()), Some(provider));
+        }
     }
 }

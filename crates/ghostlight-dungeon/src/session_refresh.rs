@@ -17,7 +17,7 @@ const SESSION_REFRESH_PERIOD: Duration = Duration::from_secs(60);
 /// spent upstream whose verification could not yet be judged.
 pub(crate) async fn run_refresh_loop(
     sessions: &Mutex<AppSessionOwner>,
-    heimdall: &impl SessionRefresher,
+    heimdall: &(impl SessionRefresher + ?Sized),
 ) -> anyhow::Result<()> {
     let mut interval = tokio::time::interval(SESSION_REFRESH_PERIOD);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -34,7 +34,7 @@ pub(crate) async fn run_refresh_loop(
 /// fetched: the next pass verifies it instead of refreshing again.
 async fn refresh_due_sessions(
     sessions: &Mutex<AppSessionOwner>,
-    heimdall: &impl SessionRefresher,
+    heimdall: &(impl SessionRefresher + ?Sized),
     unverified: &mut HashMap<String, heimdall::AuthCompletionReceipt>,
 ) -> anyhow::Result<()> {
     let candidates = sessions
