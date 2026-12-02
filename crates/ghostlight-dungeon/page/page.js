@@ -103,7 +103,7 @@ function signInView(message) {
 
 async function beginSignIn(provider, invite, out) {
   out.replaceChildren(el("p", { class: "note pulse" }, "Asking " + provider + " for a sign-in"));
-  const { status, body } = await post("auth/begin", { key: uuid(), provider });
+  const { status, body } = await post("auth/begin", invite ? { key: uuid(), provider, invite } : { key: uuid(), provider });
   if (status !== 200) return out.replaceChildren(errorLine(body.error || "Sign-in could not begin (" + status + ")."));
   let target = null;
   try {
@@ -111,7 +111,7 @@ async function beginSignIn(provider, invite, out) {
     if ((body.allowedOrigins || []).includes(url.origin) && url.protocol === "https:") target = url.href;
   } catch { target = null; }
   if (!target) return out.replaceChildren(errorLine("The sign-in address was not one this page will open."));
-  S.signIn = { handle: body.handle, invite, target, until: Date.now() + 9 * 60 * 1000 };
+  S.signIn = { handle: body.handle, target, until: Date.now() + 9 * 60 * 1000 };
   window.open(target, "_blank", "noopener");
   resumeSignIn(out);
 }
@@ -124,7 +124,7 @@ async function resumeSignIn(out) {
   while (S.signIn === attempt && Date.now() < attempt.until) {
     await new Promise((r) => setTimeout(r, 2500));
     if (S.signIn !== attempt) return;
-    const { status, body } = await post("auth/complete", { handle: attempt.handle, key: uuid(), invite: attempt.invite || null });
+    const { status, body } = await post("auth/complete", { handle: attempt.handle, key: uuid() });
     if (status === 202) continue;
     S.signIn = null;
     if (status === 200 && body.status === "authenticated") { history.replaceState(null, "", location.pathname); return boot(); }

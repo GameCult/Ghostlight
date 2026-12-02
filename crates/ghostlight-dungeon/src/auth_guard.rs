@@ -29,6 +29,9 @@ const MAX_CLIENTS: usize = 8192;
 struct Pending {
     secret_hash: String,
     expires_at: DateTime<Utc>,
+    /// The invite the browser presented at begin, held in memory only and for
+    /// no longer than the attempt lives. Spent by `catalog.sign_in` at complete.
+    invite: Option<String>,
 }
 
 #[derive(Default)]
@@ -40,7 +43,13 @@ pub(crate) struct AuthGuard {
 impl AuthGuard {
     /// Opens a binding for `handle` and returns the secret for the browser's
     /// cookie, or `None` when too many sign-ins are already open.
-    pub(crate) fn start(&self, handle: &str, expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Option<String> {
+    pub(crate) fn start(
+        &self,
+        handle: &str,
+        invite: Option<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
         let mut pending = self.pending.lock().expect("auth guard");
         pending.retain(|_, attempt| attempt.expires_at > now);
         if pending.len() >= MAX_PENDING {
@@ -54,6 +63,7 @@ impl AuthGuard {
             Pending {
                 secret_hash: secret_hash(&secret),
                 expires_at,
+                invite,
             },
         );
         Some(secret)
@@ -68,17 +78,18 @@ impl AuthGuard {
             .is_some_and(|attempt| attempt.expires_at > now && attempt.secret_hash == secret_hash(secret))
     }
 
-    /// Spends the binding: true exactly once for a live, matching secret.
-    pub(crate) fn consume(&self, handle: &str, secret: &str, now: DateTime<Utc>) -> bool {
+    /// Spends the binding: `Some` exactly once for a live, matching secret,
+    /// carrying the invite bound at begin; `None` when this is not that
+    /// browser's attempt.
+    pub(crate) fn consume(&self, handle: &str, secret: &str, now: DateTime<Utc>) -> Option<Option<String>> {
         let mut pending = self.pending.lock().expect("auth guard");
         if !pending
             .get(handle)
             .is_some_and(|attempt| attempt.expires_at > now && attempt.secret_hash == secret_hash(secret))
         {
-            return false;
+            return None;
         }
-        pending.remove(handle);
-        true
+        pending.remove(handle).map(|attempt| attempt.invite)
     }
 
     /// Counts one request from `client`; false once it has used its window.
@@ -109,20 +120,33 @@ mod tests {
     fn a_binding_is_spent_once_and_only_by_its_own_secret_and_handle() {
         let guard = AuthGuard::default();
         let now = Utc::now();
-        let secret = guard.start("handle-a", now + Duration::minutes(5), now).unwrap();
-        let other = guard.start("handle-b", now + Duration::minutes(5), now).unwrap();
+        let secret = guard.start("handle-a", None, now + Duration::minutes(5), now).unwrap();
+        let other = guard.start("handle-b", None, now + Duration::minutes(5), now).unwrap();
         assert_ne!(secret, other);
         assert_eq!(secret.len(), 64);
         assert!(guard.matches("handle-a", &secret, now));
         assert!(!guard.matches("handle-a", &other, now), "another begin's secret");
         assert!(!guard.matches("handle-a", "", now));
         assert!(!guard.matches("handle-unknown", &secret, now));
-        assert!(!guard.consume("handle-a", &other, now));
+        assert!(guard.consume("handle-a", &other, now).is_none());
         assert!(guard.matches("handle-a", &secret, now), "a refused spend keeps the binding");
-        assert!(guard.consume("handle-a", &secret, now));
-        assert!(!guard.consume("handle-a", &secret, now), "single use");
+        assert!(guard.consume("handle-a", &secret, now).is_some());
+        assert!(guard.consume("handle-a", &secret, now).is_none(), "single use");
         assert!(!guard.matches("handle-a", &secret, now));
-        assert!(guard.consume("handle-b", &other, now), "the other binding is untouched");
+        assert!(guard.consume("handle-b", &other, now).is_some(), "the other binding is untouched");
+    }
+
+    #[test]
+    fn the_invite_bound_at_begin_comes_back_once_to_the_beginning_browser_alone() {
+        let guard = AuthGuard::default();
+        let now = Utc::now();
+        let soon = now + Duration::minutes(5);
+        let secret = guard.start("h", Some("tok".into()), soon, now).unwrap();
+        let other = guard.start("g", None, soon, now).unwrap();
+        assert_eq!(guard.consume("h", &other, now), None, "another browser gets nothing and spends nothing");
+        assert_eq!(guard.consume("h", &secret, now), Some(Some("tok".into())));
+        assert_eq!(guard.consume("h", &secret, now), None);
+        assert_eq!(guard.consume("g", &other, now), Some(None), "no invite bound is still this browser's");
     }
 
     #[test]
@@ -130,11 +154,11 @@ mod tests {
         let guard = AuthGuard::default();
         let now = Utc::now();
         let expiry = now + Duration::minutes(5);
-        let secret = guard.start("h", expiry, now).unwrap();
+        let secret = guard.start("h", None, expiry, now).unwrap();
         assert!(guard.matches("h", &secret, expiry - Duration::seconds(1)));
         assert!(!guard.matches("h", &secret, expiry));
-        assert!(!guard.consume("h", &secret, expiry));
-        assert!(!guard.consume("h", &secret, expiry + Duration::hours(1)));
+        assert!(guard.consume("h", &secret, expiry).is_none());
+        assert!(guard.consume("h", &secret, expiry + Duration::hours(1)).is_none());
     }
 
     #[test]
@@ -142,11 +166,11 @@ mod tests {
         let guard = AuthGuard::default();
         let now = Utc::now();
         for index in 0..MAX_PENDING {
-            assert!(guard.start(&format!("h{index}"), now + Duration::minutes(1), now).is_some());
+            assert!(guard.start(&format!("h{index}"), None, now + Duration::minutes(1), now).is_some());
         }
-        assert!(guard.start("one-too-many", now + Duration::minutes(1), now).is_none());
+        assert!(guard.start("one-too-many", None, now + Duration::minutes(1), now).is_none());
         let later = now + Duration::minutes(2);
-        assert!(guard.start("after-expiry", later + Duration::minutes(1), later).is_some());
+        assert!(guard.start("after-expiry", None, later + Duration::minutes(1), later).is_some());
         assert_eq!(guard.pending.lock().unwrap().len(), 1);
     }
 
@@ -186,9 +210,9 @@ mod tests {
     fn a_binding_is_dead_at_its_expiry_instant_and_dropped_by_the_next_start() {
         let guard = AuthGuard::default();
         let now = Utc::now();
-        guard.start("old", now + Duration::minutes(1), now).unwrap();
+        guard.start("old", None, now + Duration::minutes(1), now).unwrap();
         let at_expiry = now + Duration::minutes(1);
-        guard.start("new", at_expiry + Duration::minutes(1), at_expiry).unwrap();
+        guard.start("new", None, at_expiry + Duration::minutes(1), at_expiry).unwrap();
         assert_eq!(guard.pending.lock().unwrap().len(), 1, "expiry is exclusive");
     }
 }

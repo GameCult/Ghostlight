@@ -524,6 +524,10 @@ struct AuthBeginBody {
     key: String,
     /// One of the providers the daemon offers (`GHOSTLIGHT_AUTH_PROVIDERS`).
     provider: String,
+    /// The invite the browser presents for a first sign-in, if any. Checked
+    /// against the catalog now, bound to this attempt, spent at complete.
+    #[serde(default)]
+    invite: Option<String>,
 }
 
 /// The throttle's key: the address nginx sets in `X-Real-IP`. Behind the proxy
@@ -567,7 +571,13 @@ async fn auth_begin(
     let Some(provider) = state.heimdall.offered(&body.provider) else {
         return refuse(StatusCode::BAD_REQUEST, "that sign-in provider is not offered");
     };
-    let receipt = match state.heimdall.begin(provider, &body.key).await {
+    let invite = body.invite.map(|token| token.trim().to_owned()).filter(|token| !token.is_empty());
+    if let Some(token) = &invite
+        && !state.catalog.lock().await.invite_is_live(token, now)
+    {
+        return refuse(StatusCode::FORBIDDEN, "that invite is spent or expired");
+    }
+    let receipt = match state.heimdall.begin(provider, invite.is_some(), &body.key).await {
         Ok(receipt) => receipt,
         Err(error) => {
             tracing::warn!(%error, "Heimdall refused to begin a sign-in");
@@ -578,7 +588,7 @@ async fn auth_begin(
         return refuse(StatusCode::BAD_GATEWAY, "Heimdall returned an invalid authentication attempt.");
     };
     let expiry = expiry.min(now + chrono::Duration::seconds(BEGIN_TTL_SECONDS));
-    let Some(secret) = state.auth.start(&receipt.handle, expiry, now) else {
+    let Some(secret) = state.auth.start(&receipt.handle, invite, expiry, now) else {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "too many sign-ins are open; try again shortly");
     };
     let mut response = reply(
@@ -601,9 +611,6 @@ async fn auth_begin(
 struct AuthCompleteBody {
     handle: String,
     key: String,
-    /// The invite token the sign-in link carried, if any.
-    #[serde(default)]
-    invite: Option<String>,
 }
 
 async fn auth_complete(
@@ -635,9 +642,9 @@ async fn auth_complete(
         return reply(StatusCode::ACCEPTED, json!({"status": "pending"}));
     }
     // Any other outcome ends the attempt: the binding is spent here, once.
-    if !state.auth.consume(&body.handle, secret, now) {
+    let Some(invite) = state.auth.consume(&body.handle, secret, now) else {
         return refuse(StatusCode::FORBIDDEN, "this browser did not begin that sign-in");
-    }
+    };
     let spent = |mut response: Response| {
         response.headers_mut().append(header::SET_COOKIE, begin_cookie("", 0));
         response
@@ -665,7 +672,7 @@ async fn auth_complete(
         .catalog
         .lock()
         .await
-        .sign_in(admission.account_id(), body.invite.as_deref(), Utc::now())
+        .sign_in(admission.account_id(), invite.as_deref(), Utc::now())
     {
         Ok(Ok(principal)) => principal,
         Ok(Err(refusal)) => {
@@ -788,6 +795,8 @@ mod tests {
     #[derive(Default)]
     struct FakeHeimdall {
         begun: std::sync::Mutex<Vec<AuthProvider>>,
+        /// Whether each begin carried the first-login grant, in order.
+        grants: std::sync::Mutex<Vec<bool>>,
         completed: std::sync::Mutex<usize>,
         authenticated: std::sync::Mutex<std::collections::HashMap<String, (String, String)>>,
         /// Overrides the next begin: an invalid receipt or a failure.
@@ -835,9 +844,10 @@ mod tests {
             AuthProvider::parse(name).filter(|provider| *provider != AuthProvider::Twitch)
         }
 
-        async fn begin(&self, provider: AuthProvider, _: &str) -> anyhow::Result<AuthBeginReceipt> {
+        async fn begin(&self, provider: AuthProvider, grant: bool, _: &str) -> anyhow::Result<AuthBeginReceipt> {
             let mut begun = self.begun.lock().unwrap();
             begun.push(provider);
+            self.grants.lock().unwrap().push(grant);
             if let Some(forced) = self.begin_override.lock().unwrap().take() {
                 return forced;
             }
@@ -1304,12 +1314,17 @@ mod tests {
 
     /// Begins a sign-in from a browser; returns its handle and begin secret.
     async fn begin_sign_in(app: &App, provider: &str, real_ip: &str) -> (String, String) {
+        begin_with_invite(app, provider, real_ip, None).await
+    }
+
+    /// Begins a sign-in presenting `invite`, the way the page does at begin.
+    async fn begin_with_invite(app: &App, provider: &str, real_ip: &str, invite: Option<&str>) -> (String, String) {
         let (status, cookies, body) = auth_call(
             app,
             "/api/auth/begin",
             &[],
             real_ip,
-            json!({"key": Uuid::new_v4(), "provider": provider}),
+            json!({"key": Uuid::new_v4(), "provider": provider, "invite": invite}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1317,13 +1332,13 @@ mod tests {
         (body["handle"].as_str().unwrap().to_owned(), secret)
     }
 
-    async fn complete(app: &App, handle: &str, jar: &[(&str, &str)], invite: Option<&str>) -> (StatusCode, Vec<String>, Value) {
+    async fn complete(app: &App, handle: &str, jar: &[(&str, &str)]) -> (StatusCode, Vec<String>, Value) {
         auth_call(
             app,
             "/api/auth/complete",
             jar,
             A_BROWSER,
-            json!({"handle": handle, "key": Uuid::new_v4(), "invite": invite}),
+            json!({"handle": handle, "key": Uuid::new_v4()}),
         )
         .await
     }
@@ -1417,7 +1432,7 @@ mod tests {
     async fn a_handle_begun_in_one_browser_cannot_be_completed_from_another() {
         let app = app(vec![], &[]).await;
         let invite = invite(&app).await;
-        let (handle, victim_secret) = begin_sign_in(&app, "google", "198.51.100.1").await;
+        let (handle, victim_secret) = begin_with_invite(&app, "google", "198.51.100.1", Some(&invite)).await;
         let (_, attacker_secret) = begin_sign_in(&app, "google", "198.51.100.2").await;
         app.heimdall.finish(&handle, "authenticated", "victim");
         for jar in [
@@ -1426,13 +1441,14 @@ mod tests {
             vec![("ghostlight_auth", attacker_secret.as_str())],
             vec![("ghostlight_session", victim_secret.as_str())],
         ] {
-            let (status, cookies, _) = complete(&app, &handle, &jar, Some(&invite)).await;
+            let (status, cookies, _) = complete(&app, &handle, &jar).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{jar:?}");
             assert!(cookies.is_empty(), "no session for {jar:?}");
         }
         assert_eq!(*app.heimdall.completed.lock().unwrap(), 0, "Heimdall is not even asked");
+        assert!(app.state.catalog.lock().await.invite_is_live(&invite, Utc::now()), "a refused completion spends no invite");
         let (status, cookies, body) =
-            complete(&app, &handle, &[("ghostlight_auth", &victim_secret)], Some(&invite)).await;
+            complete(&app, &handle, &[("ghostlight_auth", &victim_secret)]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(cookie_named(&cookies, "ghostlight_session").is_some());
     }
@@ -1441,14 +1457,14 @@ mod tests {
     async fn a_binding_is_single_use_and_spent_with_the_attempt() {
         let app = app(vec![], &[]).await;
         let invite = invite(&app).await;
-        let (handle, secret) = begin_sign_in(&app, "discord", A_BROWSER).await;
+        let (handle, secret) = begin_with_invite(&app, "discord", A_BROWSER, Some(&invite)).await;
         let jar = [("ghostlight_auth", secret.as_str())];
-        let (status, cookies, _) = complete(&app, &handle, &jar, Some(&invite)).await;
+        let (status, cookies, _) = complete(&app, &handle, &jar).await;
         assert_eq!(status, StatusCode::ACCEPTED, "Heimdall says pending");
         assert!(cookies.is_empty());
-        assert_eq!(complete(&app, &handle, &jar, Some(&invite)).await.0, StatusCode::ACCEPTED, "pending keeps the binding");
+        assert_eq!(complete(&app, &handle, &jar).await.0, StatusCode::ACCEPTED, "pending keeps the binding");
         app.heimdall.finish(&handle, "authenticated", "deru");
-        let (status, cookies, body) = complete(&app, &handle, &jar, Some(&invite)).await;
+        let (status, cookies, body) = complete(&app, &handle, &jar).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let session = cookie_named(&cookies, "ghostlight_session").unwrap();
         for flag in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/ghostlight/"] {
@@ -1456,7 +1472,7 @@ mod tests {
         }
         let spent = cookie_named(&cookies, "ghostlight_auth").expect("the begin cookie is cleared");
         assert!(spent.contains("Max-Age=0"), "{spent}");
-        let (status, cookies, _) = complete(&app, &handle, &jar, None).await;
+        let (status, cookies, _) = complete(&app, &handle, &jar).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "replay");
         assert!(cookies.is_empty());
         let (_, _, me) = call(&app, Method::GET, "/api/me", Some(&cookie_secret(session)), None).await;
@@ -1469,13 +1485,13 @@ mod tests {
         let (handle, secret) = begin_sign_in(&app, "discord", A_BROWSER).await;
         let jar = [("ghostlight_auth", secret.as_str())];
         app.heimdall.finish(&handle, "denied", "");
-        let (status, cookies, body) = complete(&app, &handle, &jar, None).await;
+        let (status, cookies, body) = complete(&app, &handle, &jar).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["status"], "denied");
         assert_eq!(body["error"], "the role is missing", "Heimdall's own denial reaches the player");
         assert!(cookie_named(&cookies, "ghostlight_session").is_none());
         app.heimdall.finish(&handle, "authenticated", "deru");
-        assert_eq!(complete(&app, &handle, &jar, None).await.0, StatusCode::FORBIDDEN, "spent");
+        assert_eq!(complete(&app, &handle, &jar).await.0, StatusCode::FORBIDDEN, "spent");
     }
 
     #[tokio::test]
@@ -1483,10 +1499,10 @@ mod tests {
         let app = app(vec![], &[]).await;
         let (handle, secret) = begin_sign_in(&app, "discord", A_BROWSER).await;
         *app.heimdall.fail_complete.lock().unwrap() = true;
-        let (status, _, body) = complete(&app, &handle, &[("ghostlight_auth", &secret)], None).await;
+        let (status, _, body) = complete(&app, &handle, &[("ghostlight_auth", &secret)]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!body.to_string().contains("10.0.0.7"), "{body}");
-        let (status, _, _) = complete(&app, "", &[("ghostlight_auth", &secret)], None).await;
+        let (status, _, _) = complete(&app, "", &[("ghostlight_auth", &secret)]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
@@ -1495,19 +1511,90 @@ mod tests {
         let app = app(vec![], &[]).await;
         let (handle, secret) = begin_sign_in(&app, "google", A_BROWSER).await;
         app.heimdall.finish(&handle, "authenticated", "deru");
-        let (status, cookies, body) = complete(&app, &handle, &[("ghostlight_auth", &secret)], None).await;
+        let (status, cookies, body) = complete(&app, &handle, &[("ghostlight_auth", &secret)]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["status"], "refused");
         assert!(cookie_named(&cookies, "ghostlight_session").is_none());
         let invite = invite(&app).await;
-        let (handle, secret) = begin_sign_in(&app, "google", A_BROWSER).await;
+        let (handle, secret) = begin_with_invite(&app, "google", A_BROWSER, Some(&invite)).await;
         app.heimdall.finish(&handle, "authenticated", "deru");
         let jar = [("ghostlight_auth", secret.as_str())];
-        assert_eq!(complete(&app, &handle, &jar, Some(&invite)).await.0, StatusCode::OK);
+        assert_eq!(complete(&app, &handle, &jar).await.0, StatusCode::OK);
+        assert!(!app.state.catalog.lock().await.invite_is_live(&invite, Utc::now()), "complete spent the invite");
         let (handle, secret) = begin_sign_in(&app, "google", A_BROWSER).await;
         app.heimdall.finish(&handle, "authenticated", "deru");
-        let (status, _, _) = complete(&app, &handle, &[("ghostlight_auth", &secret)], None).await;
+        let (status, _, _) = complete(&app, &handle, &[("ghostlight_auth", &secret)]).await;
         assert_eq!(status, StatusCode::OK, "the second device needs no invite");
+        assert_eq!(*app.heimdall.grants.lock().unwrap().last().unwrap(), false, "and asks for no grant");
+        let catalog = app.state.catalog.lock().await;
+        assert_eq!(catalog.sign_in("deru", None, Utc::now()).unwrap().unwrap(), "deru", "the same account, whichever device");
+    }
+
+    #[tokio::test]
+    async fn begin_with_a_live_invite_grants_and_consumes_nothing_and_without_one_does_not() {
+        let app = app(vec![], &[]).await;
+        let invite = invite(&app).await;
+        begin_with_invite(&app, "google", "198.51.100.1", Some(&invite)).await;
+        begin_with_invite(&app, "google", "198.51.100.2", Some(&format!("  {invite}  "))).await;
+        begin_with_invite(&app, "discord", "198.51.100.3", Some("")).await;
+        begin_sign_in(&app, "google", "198.51.100.4").await;
+        assert_eq!(*app.heimdall.grants.lock().unwrap(), vec![true, true, false, false]);
+        assert!(app.state.catalog.lock().await.invite_is_live(&invite, Utc::now()), "begin spends nothing");
+    }
+
+    #[tokio::test]
+    async fn a_dead_invite_is_refused_at_begin_before_heimdall_is_asked() {
+        let app = app(vec![], &[]).await;
+        let spent = invite(&app).await;
+        let (handle, secret) = begin_with_invite(&app, "google", A_BROWSER, Some(&spent)).await;
+        app.heimdall.finish(&handle, "authenticated", "deru");
+        assert_eq!(complete(&app, &handle, &[("ghostlight_auth", &secret)]).await.0, StatusCode::OK);
+        let expired = app
+            .state
+            .catalog
+            .lock()
+            .await
+            .mint_invite(Utc::now() - chrono::Duration::hours(2), chrono::Duration::hours(1))
+            .unwrap();
+        let asked = app.heimdall.begun.lock().unwrap().len();
+        for dead in [spent.as_str(), expired.as_str(), "never-minted"] {
+            let (status, cookies, body) = auth_call(
+                &app,
+                "/api/auth/begin",
+                &[],
+                A_BROWSER,
+                json!({"key": Uuid::new_v4(), "provider": "google", "invite": dead}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{dead}");
+            assert_eq!(body["error"], "that invite is spent or expired");
+            assert!(cookies.is_empty());
+        }
+        assert_eq!(app.heimdall.begun.lock().unwrap().len(), asked, "Heimdall saw no begin");
+    }
+
+    #[tokio::test]
+    async fn a_first_google_login_with_no_live_invite_is_refused_and_a_complete_body_cannot_carry_one() {
+        let app = app(vec![], &[]).await;
+        let invite = invite(&app).await;
+        let (handle, secret) = begin_sign_in(&app, "google", A_BROWSER).await;
+        app.heimdall.finish(&handle, "authenticated", "stranger");
+        let jar = [("ghostlight_auth", secret.as_str())];
+        let (status, _, body) = auth_call(
+            &app,
+            "/api/auth/complete",
+            &jar,
+            A_BROWSER,
+            json!({"handle": handle, "key": Uuid::new_v4(), "invite": invite}),
+        )
+        .await;
+        assert!(status.is_client_error(), "an invite at complete is not a field: {status}");
+        assert_ne!(body["status"], "authenticated");
+        let (status, cookies, body) = complete(&app, &handle, &jar).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["status"], "refused");
+        assert!(cookie_named(&cookies, "ghostlight_session").is_none());
+        assert!(app.state.catalog.lock().await.invite_is_live(&invite, Utc::now()), "the live invite was not redeemed by a browser that never presented it");
     }
 
     #[tokio::test]
@@ -1521,7 +1608,7 @@ mod tests {
         }
         let (handle, secret) = begin_sign_in(&app, "google", A_BROWSER).await;
         app.heimdall.finish(&handle, "authenticated", "second");
-        let (status, cookies, body) = complete(&app, &handle, &[("ghostlight_auth", &secret)], None).await;
+        let (status, cookies, body) = complete(&app, &handle, &[("ghostlight_auth", &secret)]).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(cookie_named(&cookies, "ghostlight_session").is_none());
     }
@@ -1541,7 +1628,7 @@ mod tests {
         }
         assert!(throttled.is_some_and(|attempt| attempt >= 30), "{throttled:?}");
         assert_eq!(begin("198.51.100.8").await.0, StatusCode::OK, "another address is not throttled");
-        let (status, _, _) = complete(&app, "x", &[], None).await;
+        let (status, _, _) = complete(&app, "x", &[]).await;
         assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "A_BROWSER has its own count");
     }
 

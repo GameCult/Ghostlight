@@ -220,6 +220,16 @@ impl Catalog {
         Ok(token)
     }
 
+    /// Whether `token` names an invite that is live at `now`. Read-only: it
+    /// spends nothing, so a begin can ask it before Heimdall is.
+    pub(crate) fn invite_is_live(&self, token: &str, now: DateTime<Utc>) -> bool {
+        self.hash_is_live(&token_hash(token), now)
+    }
+
+    fn hash_is_live(&self, hash: &str, now: DateTime<Utc>) -> bool {
+        self.state.invites.get(hash).is_some_and(|expires| *expires > now)
+    }
+
     /// The account an authenticated external identity lands on. A known
     /// identity reaches its account, on any device. An unknown one needs a
     /// live invite, which is consumed in the same write that creates the
@@ -236,13 +246,9 @@ impl Catalog {
             let account = &self.state.accounts[account];
             return Ok(Ok(account.identities[0].clone()));
         }
-        let Some(hash) = invite.map(token_hash) else {
+        let Some(hash) = invite.map(token_hash).filter(|hash| self.hash_is_live(hash, now)) else {
             return Ok(Err(SignInRefusal::NoInvite));
         };
-        match self.state.invites.get(&hash) {
-            Some(expires) if *expires > now => {}
-            _ => return Ok(Err(SignInRefusal::NoInvite)),
-        }
         let mut next = self.state.clone();
         next.invites.remove(&hash);
         next.invites.retain(|_, expires| *expires > now);
