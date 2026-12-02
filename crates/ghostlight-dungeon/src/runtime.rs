@@ -242,6 +242,7 @@ pub(crate) async fn run(state_root_binding: Option<PathBuf>) -> anyhow::Result<(
         (None, None) => None,
         _ => bail!("managed runtime health authority is partial"),
     };
+    let invite_socket = crate::invite::bind(&crate::invite::socket_path(&runtime_root))?;
     let app = service_router(state.clone());
     tracing::info!(address = %bound_address, "Ghostlight Dungeon serving");
     let server = axum::serve(
@@ -250,6 +251,10 @@ pub(crate) async fn run(state_root_binding: Option<PathBuf>) -> anyhow::Result<(
     );
     tokio::select! {
         result = server => result.context("Ghostlight HTTP server stopped"),
+        result = crate::invite::serve(invite_socket, state.catalog.clone()) => {
+            result?;
+            bail!("invite socket owner stopped while the daemon was serving")
+        }
         result = maintain_runtime_health(state.clone()) => {
             result?;
             bail!("runtime readiness owner stopped while the daemon was serving")

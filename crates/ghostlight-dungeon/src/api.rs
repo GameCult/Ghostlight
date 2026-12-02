@@ -11,7 +11,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -23,7 +23,7 @@ use chrono::{DateTime, Utc};
 use ghostlight::{CommandId, VerifiedPrincipalEvidence};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use std::{convert::Infallible, time::Duration};
 use tokio::sync::broadcast;
 
 pub(crate) const COOKIE_NAME: &str = "ghostlight_session";
@@ -49,7 +49,6 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/auth/begin", post(auth_begin))
         .route("/api/auth/complete", post(auth_complete))
         .route("/api/auth/logout", post(auth_logout))
-        .route("/admin/invite", post(mint_invite))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -564,39 +563,6 @@ async fn auth_logout(headers: HeaderMap, State(state): State<AppState>) -> Respo
     response
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InviteBody {
-    hours: u32,
-}
-
-/// The operator's mint: loopback only, like the daemon's other service doors.
-/// Returns the token once; the catalog keeps only its hash.
-async fn mint_invite(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<AppState>,
-    Json(body): Json<InviteBody>,
-) -> Response {
-    if !peer.ip().is_loopback() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if body.hours == 0 || body.hours > 24 * 30 {
-        return refuse(StatusCode::BAD_REQUEST, "an invite lives between 1 hour and 30 days");
-    }
-    match state
-        .catalog
-        .lock()
-        .await
-        .mint_invite(Utc::now(), chrono::Duration::hours(i64::from(body.hours)))
-    {
-        Ok(token) => reply(StatusCode::OK, json!({"invite": token})),
-        Err(error) => {
-            tracing::error!(%error, "an invite could not be minted");
-            refuse(StatusCode::INTERNAL_SERVER_ERROR, "the invite could not be minted")
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,30 +927,28 @@ mod tests {
         assert_eq!(response.headers()[header::CONTENT_TYPE], "text/event-stream");
     }
 
+    /// Invites are minted on the operator's socket; the HTTP router has no
+    /// invite path, from any peer, so the reverse proxy has nothing to forward.
     #[tokio::test]
-    async fn the_invite_mint_is_loopback_only_and_its_token_enrols_once() {
+    async fn no_http_path_mints_an_invite_even_from_loopback() {
         let app = app(vec![], &[]).await;
-        let mint = |peer: &str| {
-            let mut request = Request::builder()
-                .method(Method::POST)
-                .uri("/admin/invite")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"hours": 2}).to_string()))
-                .unwrap();
-            request
-                .extensions_mut()
-                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
-            request
-        };
-        let refused = app.router.clone().oneshot(mint("203.0.113.9:1234")).await.unwrap();
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-        let minted = app.router.clone().oneshot(mint("127.0.0.1:1234")).await.unwrap();
-        assert_eq!(minted.status(), StatusCode::OK);
-        let body: Value = serde_json::from_slice(&to_bytes(minted.into_body(), 1 << 20).await.unwrap()).unwrap();
-        let token = body["invite"].as_str().unwrap();
-        let mut catalog = app.state.catalog.lock().await;
-        assert!(catalog.sign_in("google:deru", Some(token), Utc::now()).unwrap().is_ok());
-        assert!(catalog.sign_in("google:other", Some(token), Utc::now()).unwrap().is_err());
+        for peer in ["127.0.0.1:1234", "203.0.113.9:1234"] {
+            for uri in ["/admin/invite", "/invite", "/api/invite", "/api/admin/invite", "/admin"] {
+                for method in [Method::POST, Method::GET] {
+                    let mut request = Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({"hours": 2}).to_string()))
+                        .unwrap();
+                    request.extensions_mut().insert(axum::extract::ConnectInfo(
+                        peer.parse::<std::net::SocketAddr>().unwrap(),
+                    ));
+                    let response = app.router.clone().oneshot(request).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri} from {peer}");
+                }
+            }
+        }
     }
 
     #[test]
