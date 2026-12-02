@@ -142,6 +142,8 @@ pub(crate) struct Options {
     worlds: Option<Vec<String>>,
     wall_minutes: Option<u64>,
     plan: Option<PathBuf>,
+    /// The dated directory's name, so a launcher can print it before the run makes it.
+    stamp: Option<String>,
 }
 
 impl Options {
@@ -161,6 +163,7 @@ impl Options {
                 .map(|text| text.split(',').map(|id| id.trim().to_owned()).collect()),
             wall_minutes: number("GHOSTLIGHT_PLAYTEST_WALL_MINUTES")?,
             plan: std::env::var_os("GHOSTLIGHT_PLAYTEST_PLAN").map(PathBuf::from),
+            stamp: std::env::var("GHOSTLIGHT_PLAYTEST_STAMP").ok().filter(|text| !text.trim().is_empty()),
         })
     }
 }
@@ -976,7 +979,8 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<PathBuf> {
     }
     let turns = options.turns.unwrap_or(plan.turns_per_character);
     let wall = Duration::from_secs(options.wall_minutes.unwrap_or(plan.wall_minutes) * 60);
-    let root = options.out.join(Utc::now().format("%Y-%m-%dT%H%MZ").to_string());
+    let stamp = options.stamp.clone().unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H%MZ").to_string());
+    let root = options.out.join(stamp);
     std::fs::create_dir_all(root.join("state"))?;
     let root = std::fs::canonicalize(&root)?;
     let state_root = root.join("state");
