@@ -144,6 +144,7 @@ const PLAY_TOOLS: &[&str] = &[
 ];
 
 const DISPATCH_TOOL: &str = "dispatch";
+const REACT_TOOL: &str = "react";
 const ADVANCE_TIME_TOOL: &str = "advance_time";
 pub(crate) const ASK_PLAYER_TOOL: &str = "ask_player";
 pub(crate) const END_TURN_TOOL: &str = "end_turn";
@@ -175,10 +176,12 @@ stop the turn there.\n\
 - A fact you invent uses `declare_fact` with `ruled` standing; you reach a subject's knowledge of it \
 through `witness` or `acquire_knowledge`.\n\
 - You may `mint` quantity into existence; nothing else may.\n\
-- Call `dispatch` with the subjects who should act this round before calling their tools, naming each \
-subject by its full id exactly as table_view prints it in brackets — never the short <handle>__ prefix \
-an actor tool's own name carries. An id naming no dispatchable subject is refused, quoting the text \
-given, rather than silently doing nothing.\n\
+- The player's line is yours to turn into state: commit it through the player's own tool first. People \
+are not furniture. When the player speaks to someone, give that person their own turn with `dispatch` \
+(by full id as table_view prints it in brackets), and when others stand watching, let the room react in \
+one `react` call. A person's turn comes back as prose that is only a draft: it is in the world, and so \
+heard by the player, only once you commit what they said and did through their own `<handle>__speak` \
+tool, each `text` an exact quote from their prose. Commit every answer before you end the turn.\n\
 - Call `end_turn` when the round's consequences are settled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2107,7 +2110,7 @@ impl PlayTable {
                 return Ok(RoundOutcome::AwaitingPlayer);
             }
 
-            if name == DISPATCH_TOOL {
+            if name == DISPATCH_TOOL || name == REACT_TOOL {
                 // PA.f136: the recorded body decides, exactly like every
                 // other door's own `recorded` match
                 // (`commit_authoring_run`/`execute_advance_time`/
@@ -2155,7 +2158,7 @@ impl PlayTable {
                 };
                 self.fire_before_submit_hook().await;
                 let (outcome, dispatch_summary) =
-                    self.execute_dispatch(turn, round, this_slot, &subjects).await?;
+                    self.execute_dispatch(turn, round, this_slot, &subjects, name == REACT_TOOL).await?;
                 // PA.f98, PA.f114: bad input — an unknown id, a non-string
                 // entry, a malformed body, or a missing `subjects` key — is
                 // refused in the tool result, quoting what was given, never
@@ -2578,6 +2581,7 @@ impl PlayTable {
         round: usize,
         call_slot: usize,
         subjects: &[SubjectId],
+        grouped: bool,
     ) -> Result<(RoundOutcome, String), PlayError> {
         // PA.f125: snapshotted before this call's own subjects run, so a
         // subject *this* call adds to `persona_turns` later in this same
@@ -2642,7 +2646,7 @@ impl PlayTable {
                         }
                     };
                     let label = subject_label(&snapshot, *subject);
-                    summary_slots[index] = Some(format!("{label}: {prose}"));
+                    summary_slots[index] = Some(format!("{label} (draft, not yet in the world; commit through `{}__speak`): {prose}", handle_for(*subject)));
                 } else {
                     // PA.f124: printed through the library's own `id_text`,
                     // the same printer `table_view` and `dispatch`'s own
@@ -2707,29 +2711,53 @@ impl PlayTable {
         // Tokio actually schedules every pending subject's turn as soon as
         // its permit is free rather than only interleaving at await points
         // inside one task.
-        let mut handles = Vec::with_capacity(pending.len());
-        for entry in &pending {
+        let mut results: Vec<Result<PersonaTurn, String>> = Vec::with_capacity(pending.len());
+        if grouped && !pending.is_empty() {
+            // One call for the whole room (the Gestalt round): a single permit,
+            // one inference, every onlooker's reaction back together. The first
+            // subject's command id names the call.
             let personas = self.personas.clone();
             let permits = self.permits.clone();
-            let command_id = entry.command_id;
-            let opportunity = entry.opportunity.clone();
-            handles.push(tokio::spawn(async move {
-                let permit = permits
-                    .acquire_owned()
-                    .await
-                    .expect("permit semaphore is never closed");
-                let result = personas.turn(command_id, &opportunity).await;
+            let command_id = pending[0].command_id;
+            let opportunities: Vec<DecisionOpportunity> =
+                pending.iter().map(|entry| entry.opportunity.clone()).collect();
+            let call = tokio::spawn(async move {
+                let permit = permits.acquire_owned().await.expect("permit semaphore is never closed");
+                let result = personas.gestalt(command_id, &opportunities).await;
                 drop(permit);
                 result
-            }));
-        }
-        let mut results = Vec::with_capacity(handles.len());
-        for handle in handles {
-            results.push(
-                handle
-                    .await
-                    .expect("a dispatched Persona's own turn task never panics"),
-            );
+            });
+            match call.await.expect("the Gestalt call never panics") {
+                Ok(turns) => results.extend(turns.into_iter().map(Ok)),
+                Err(error) => {
+                    results.extend(pending.iter().map(|_| Err(error.to_string())));
+                }
+            }
+        } else {
+            let mut handles = Vec::with_capacity(pending.len());
+            for entry in &pending {
+                let personas = self.personas.clone();
+                let permits = self.permits.clone();
+                let command_id = entry.command_id;
+                let opportunity = entry.opportunity.clone();
+                handles.push(tokio::spawn(async move {
+                    let permit = permits
+                        .acquire_owned()
+                        .await
+                        .expect("permit semaphore is never closed");
+                    let result = personas.turn(command_id, &opportunity).await;
+                    drop(permit);
+                    result
+                }));
+            }
+            for handle in handles {
+                results.push(
+                    handle
+                        .await
+                        .expect("a dispatched Persona's own turn task never panics")
+                        .map_err(|error| error.to_string()),
+                );
+            }
         }
 
         for (entry, result) in pending.into_iter().zip(results) {
@@ -2742,7 +2770,7 @@ impl PlayTable {
                     // already generic over every call's recorded `result`,
                     // so recording the prose here is the whole fix.
                     let prose = persona_turn.source_prose().to_owned();
-                    summary_slots[entry.index] = Some(format!("{label}: {prose}"));
+                    summary_slots[entry.index] = Some(format!("{label} (draft, not yet in the world; commit through `{}__speak`): {prose}", handle_for(entry.subject)));
                     turn.persona_turns.push((entry.subject, persona_turn));
                     // PA.f123: `execute_dispatch` was the only call kind that
                     // did not persist at its own site — every other tool
@@ -2817,7 +2845,10 @@ impl PlayTable {
             .acquire_owned()
             .await
             .expect("permit semaphore is never closed");
-        let narration = self.personas.narrate(command_id, &opportunity).await;
+        let player_turn = turn.player_prose.join("
+
+");
+        let narration = self.personas.narrate(command_id, &opportunity, &player_turn).await;
         drop(permit);
         Ok(narration?)
     }
@@ -2963,9 +2994,25 @@ fn control_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: DISPATCH_TOOL.into(),
-            description: "Dispatch one or more subjects to act this round, each named by its full id \
-exactly as table_view prints it in brackets — never the short <handle>__ prefix an actor tool's own \
-name carries. An id naming no dispatchable subject is refused, quoting the text given."
+            description: "Give a person their own turn: the character reads their own slice of the world, \
+decides, and answers or acts in their own voice, which you get back as prose. This is how a person in the \
+story speaks for themselves, so use it whenever the player speaks to someone, asks, offers, threatens or \
+acts on a person, or when someone has a reason of their own to move; people with goals will push back, \
+bargain, take offence and make enemies if you let them. Name each person by its full id exactly as \
+table_view prints it in brackets, never the short <handle>__ prefix an actor tool's own name carries. An id \
+naming no dispatchable subject is refused, quoting the text given. What comes back is only that person's \
+draft: it is in the world once you commit it through their own `<handle>__speak` tool."
+                .into(),
+            parameters_json: r#"{"type":"object","properties":{"subjects":{"type":"array","items":{"type":"string"}}},"required":["subjects"]}"#.into(),
+        },
+        ToolDefinition {
+            name: REACT_TOOL.into(),
+            description: "The room reacts: one call in which every person you name, together, decides how \
+they take what just happened, each from their own view, and may speak, show it, act or stay silent. Use it \
+for the onlookers when the player speaks or acts in front of others who are not the one addressed, so the \
+room is never frozen around a conversation; give the person addressed their own turn with `dispatch`. \
+Names are full ids as table_view prints them in brackets. Like `dispatch`, what comes back is draft prose \
+for you to commit through each person's own `<handle>__speak` tool."
                 .into(),
             parameters_json: r#"{"type":"object","properties":{"subjects":{"type":"array","items":{"type":"string"}}},"required":["subjects"]}"#.into(),
         },

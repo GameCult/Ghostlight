@@ -79,6 +79,9 @@ pub(super) const CELL_TOOL_STEP_BUDGET: usize = 2;
 /// carried by tool identity, never by a model-written argument.
 const HANDLE_SEPARATOR: &str = "__";
 const PERSONA_WORD_BUDGET: usize = 180;
+/// The storyteller carries the replies of several people in their own voices
+/// beside the scene, so it is given more room than a Persona turn.
+const NARRATOR_WORD_BUDGET: usize = 320;
 const CONTROLLER_WORK_ROW: &str = "controller_work.v19";
 /// The `controller-work` state slot's schema. `pub` so a deploy recipe (or a
 /// test pinning one) can check
@@ -4794,6 +4797,86 @@ impl PersonaLane {
         )
     }
 
+    /// One call for a room's onlookers: every named Persona reacts to the same
+    /// moment, each from its own selected slice and only that, in a single
+    /// inference over the Persona model. It stands in for one Persona turn per
+    /// onlooker where the table wants the room to react without paying for each
+    /// separately. Each result is an ordinary `PersonaTurn` (the Projector stage
+    /// is skipped, so its receipt is the call's own), lowered by the caller
+    /// exactly as a `turn` is. The sections are split on a header line the
+    /// prompt itself names, which is framing and not a reading of meaning; a
+    /// person the reply leaves out stays silent.
+    pub async fn gestalt(
+        &self,
+        command_id: CommandId,
+        opportunities: &[DecisionOpportunity],
+    ) -> Result<Vec<PersonaTurn>, ControllerError> {
+        let mut selected = Vec::with_capacity(opportunities.len());
+        for opportunity in opportunities {
+            if opportunity.controller_mode != ControllerMode::NarrativePersona {
+                return Err(ControllerError::NoOpportunity {
+                    expected: ControllerMode::NarrativePersona,
+                });
+            }
+            selected.push(self.select(opportunity).await?);
+        }
+        let Some(first) = selected.first() else {
+            return Ok(Vec::new());
+        };
+        let mut blocks = String::new();
+        for person in &selected {
+            blocks.push_str(&format!(
+                "=== {label} ===\nWho you are:\n{identity}\n\nWhere you stand:\n{context}\n\nWhat you have seen and heard (rows marked new are the most recent):\n{stimulus}\n\n",
+                label = person.subject.label,
+                identity = person.persona_identity(),
+                context = person.projector_context()?,
+                stimulus = person.visible_stimulus()?,
+            ));
+        }
+        let prompt = format!(
+            "Several people stand in one room as something just happened. Below, each person's own view of the moment, and nothing of what anyone else thinks. For each person in turn, be that person and respond only from what their own view establishes: they may speak, react with a look or a movement, act, or stay silent. Do not give anyone a temperament, history or turn of phrase their view did not give them; do not let one person know another's mind; do not announce an outside consequence as already accomplished.\n\nVoice and setting guidance:\n{guidance}\n\n{blocks}Write one section per person, in the order above. Begin each section with its header line exactly as written above (`=== name ===`), then that person's natural response in first-person prose, at most {budget} words each; for a person who does nothing, write only `Silent.` under their header. Return only the sections.",
+            guidance = first.snapshot.guidance(),
+            budget = PERSONA_WORD_BUDGET,
+        );
+        let request = text_request(
+            command_id,
+            InferencePurpose::Persona,
+            &self.persona_model,
+            "Write each person's own response to the moment, in the sections the user message names. Return only those sections.",
+            prompt,
+            3_000,
+        )?;
+        let output = self.infer(self.prepare(request)?).await?;
+        let (reply, receipt) = output.prose_only(InferencePurpose::Persona)?;
+        let headers: Vec<String> = selected
+            .iter()
+            .map(|person| format!("=== {} ===", person.subject.label))
+            .collect();
+        let mut turns = Vec::with_capacity(selected.len());
+        for (index, person) in selected.iter().enumerate() {
+            let prose = reply
+                .find(&headers[index])
+                .map(|at| {
+                    let start = at + headers[index].len();
+                    let end = headers
+                        .iter()
+                        .filter_map(|other| reply[start..].find(other.as_str()).map(|rel| start + rel))
+                        .min()
+                        .unwrap_or(reply.len());
+                    reply[start..end].trim().to_owned()
+                })
+                .filter(|prose| !prose.is_empty())
+                .unwrap_or_else(|| "Silent.".to_owned());
+            turns.push(record_persona_turn(
+                &person.opportunity,
+                receipt.clone(),
+                receipt.clone(),
+                prose,
+            )?);
+        }
+        Ok(turns)
+    }
+
     /// The player's own view: the storyteller over the player's own selected
     /// slice, in second person. Not the Persona lane's Projector, whose
     /// lived stream is written from inside a person (Q11, P6.3).
@@ -4801,6 +4884,7 @@ impl PersonaLane {
         &self,
         command_id: CommandId,
         opportunity: &DecisionOpportunity,
+        player_turn: &str,
     ) -> Result<String, ControllerError> {
         if opportunity.controller_mode != ControllerMode::Human {
             return Err(ControllerError::NoOpportunity {
@@ -4813,6 +4897,7 @@ impl PersonaLane {
             command_id,
             &self.projector_model,
             &selected,
+            player_turn,
         )?;
         let narrator_output = self.infer(narrator).await?;
         let (narration, _receipt) = narrator_output.prose_only(InferencePurpose::Projector)?;
@@ -4870,25 +4955,34 @@ impl SelectedDecision {
     /// out of it with the place it leads to. Who stands beyond an exit is
     /// another subject's position and stays out.
     fn narrator_context(&self) -> Result<String, ControllerError> {
-        serde_json::to_string_pretty(&json!({
-            "world": self.snapshot.title,
-            "player": self.subject.label,
-            "place": self.place_label(self.subject.position),
-            "now": self.snapshot.now,
-            "permission": catalog_permissions(&self.granted),
-            "present": self.present_labels(),
-            "exits": self.narrator_exits(),
-            "material": self.projector_material(),
-            "holdings": self.projector_holdings(),
-            "dependencies": self.projector_dependencies(),
-            "authority": self.projector_authority(),
-            "offices_held": self.projector_offices(&self.subject.offices_held),
-            "offices_granted": self.projector_offices(&self.subject.offices_granted),
-            "redress": self.projector_redress(),
-            "commitments": self.projector_commitments(),
-            "pressures": self.projector_pressures(),
-        }))
-        .map_err(|error| ControllerError::Serialization(error.to_string()))
+        // Facts, not a form: a field the player has nothing under is left out
+        // rather than printed empty, so the storyteller has no blank to read
+        // aloud. The clock is a count of fictional minutes and the permission
+        // map is a menu of affordance kinds; neither is something a person in
+        // the scene would say, so neither is handed over.
+        let fields = [
+            ("world", json!(self.snapshot.title)),
+            ("player", json!(self.subject.label)),
+            ("place", json!(self.place_label(self.subject.position))),
+            ("present", Value::Array(self.present_labels())),
+            ("exits", Value::Array(self.narrator_exits())),
+            ("material", self.projector_material()),
+            ("holdings", self.projector_holdings()),
+            ("dependencies", self.projector_dependencies()),
+            ("authority", self.projector_authority()),
+            ("offices_held", self.projector_offices(&self.subject.offices_held)),
+            ("offices_granted", self.projector_offices(&self.subject.offices_granted)),
+            ("redress", self.projector_redress()),
+            ("commitments", self.projector_commitments()),
+            ("pressures", self.projector_pressures()),
+        ];
+        let present: serde_json::Map<String, Value> = fields
+            .into_iter()
+            .filter(|(_, value)| !is_blank_fact(value))
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        serde_json::to_string_pretty(&Value::Object(present))
+            .map_err(|error| ControllerError::Serialization(error.to_string()))
     }
 
     /// The open routes that leave the subject's place, with where each leads.
@@ -4903,12 +4997,17 @@ impl SelectedDecision {
             .filter_map(|edge_id| self.snapshot.routes.iter().find(|route| route.id == *edge_id))
             .filter(|route| route.from == here && route.open)
             .map(|route| {
-                json!({
+                let mut exit = json!({
                     "label": route.label,
                     "leads_to": self.place_label(Some(route.to)),
-                    "access": route.access,
-                    "cost": route.cost,
-                })
+                });
+                // An ordinary public way needs no remark; only a restricted
+                // one is a fact about the way. Its cost is a number the
+                // storyteller has no business reciting, so it is not handed over.
+                if !matches!(route.access, crate::patch::AccessKind::Public) {
+                    exit["access"] = json!(route.access);
+                }
+                exit
             })
             .collect()
     }
@@ -6785,10 +6884,12 @@ fn build_narrator_invocation(
     command_id: CommandId,
     model: &str,
     selected: &SelectedDecision,
+    player_turn: &str,
 ) -> Result<PreparedInference, ControllerError> {
     let prompt = build_narrator_prompt(&NarratorPrompt {
         player: &selected.subject.label,
         typed_context: &selected.narrator_context()?,
+        player_turn,
         visible_stimulus: &selected.visible_stimulus()?,
         domain_guidance: &selected.snapshot.guidance(),
         word_budget: PERSONA_WORD_BUDGET,
@@ -6797,7 +6898,7 @@ fn build_narrator_invocation(
         command_id,
         InferencePurpose::Projector,
         model,
-        "Narrate the player's present moment to the player, in second person, from the private view in the user message. Return only that narration.",
+        "Tell the player what just happened and where they now stand, as a storyteller would, in second person, from the private view in the user message. Return only that telling.",
         prompt,
         1_200,
     )?)
@@ -7171,6 +7272,18 @@ fn catalog_signatures(prefix: &str, granted: &[AffordanceSnapshot]) -> String {
     signatures.push(format!("{prefix}record_need(detail)"));
     signatures.push(format!("{prefix}finish_without_proposal()"));
     signatures.join(", ")
+}
+
+/// Whether a fact field carries nothing to tell: null, an empty or blank
+/// string, an empty list or map, or a list or map of only such things.
+fn is_blank_fact(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(_) | Value::Number(_) => false,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(items) => items.iter().all(is_blank_fact),
+        Value::Object(fields) => fields.values().all(is_blank_fact),
+    }
 }
 
 /// The typed view's permission block: the granted entries by name, derived from
@@ -9097,7 +9210,7 @@ mod tests {
             "persona-model".into(),
         )
         .unwrap();
-        lane.narrate(CommandId::new(), &human_opportunity)
+        lane.narrate(CommandId::new(), &human_opportunity, "I ask about the hinge.")
             .await
             .unwrap();
         let narrate_projector_text = {
@@ -9235,7 +9348,7 @@ mod tests {
         )
         .unwrap();
 
-        let narrated = lane.narrate(CommandId::new(), &opportunity).await.unwrap();
+        let narrated = lane.narrate(CommandId::new(), &opportunity, "I ask about the hinge.").await.unwrap();
         assert_eq!(narrated, projector_prose);
 
         let prepared = capturing.prepared.lock().unwrap();
@@ -9866,7 +9979,7 @@ mod tests {
 
         let persona_opportunity = fixture_opportunity(ControllerMode::NarrativePersona);
         let error = lane
-            .narrate(CommandId::new(), &persona_opportunity)
+            .narrate(CommandId::new(), &persona_opportunity, "I wait.")
             .await
             .unwrap_err();
         assert!(matches!(
@@ -9929,7 +10042,7 @@ mod tests {
         let mut as_human = opportunity.clone();
         as_human.controller_mode = ControllerMode::Human;
         let narrate_error = lane
-            .narrate(CommandId::new(), &as_human)
+            .narrate(CommandId::new(), &as_human, "I wait.")
             .await
             .unwrap_err();
         assert!(matches!(narrate_error, ControllerError::NoOpportunity { .. }));
