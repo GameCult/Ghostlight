@@ -9358,6 +9358,7 @@ mod tests {
             projector_text.contains(heard.as_str()),
             "the Human's own heard line is missing from its own slice"
         );
+assert!(projector_text.contains("I ask about the hinge."), "the player's own turn is given to the storyteller");        assert!(!projector_text.contains("\"cost\"") && !projector_text.contains("\"permission\""), "no cost or permission menu is handed over");
         for absent in [secret.as_str(), "The Vault Ledger"] {
             assert!(
                 !projector_text.contains(absent),
