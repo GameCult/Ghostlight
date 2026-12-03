@@ -8327,7 +8327,7 @@ mod tests {
     use super::*;
     use crate::elaboration::{ElaboratorSession, EvidenceError, EvidenceQuery, EvidenceReceipt};
     use crate::tests::{operations, opportunity_for};
-    use crate::{CausalBoundary, Focus, Lens, LensWeights};
+    use crate::{CausalBoundary, Focus, Lens, LensWeights, PatchAnswer};
     use crate::patch::{RECORD_GAP_PATCH_TOOL, kernel_speak_entry, kernel_speak_grant};
     use crate::{
         CommitmentKind, CoverBudget, CreateJurisdictionIntent, CreateWorldIntent,
@@ -18221,7 +18221,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 8, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 8).await.unwrap(), SeedOutcome::Clean);
         assert_eq!(
             root_deficit(&fixture.mailbox.snapshot().await.unwrap(), fixture.sere),
             0
@@ -18258,7 +18258,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::NoProgress);
+        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::NoProgress);
         assert_eq!(
             scripted.seen.lock().unwrap().len(),
             1,
@@ -18725,7 +18725,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             models().elaborator,
             None,
         );
-        assert_eq!(runner.sweep(pool(1), 3, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 3).await.unwrap(), SeedOutcome::Clean);
         let seeded = mailbox.snapshot().await.unwrap();
         assert!(
             seeded.scale_deficit.iter().all(|row| row.deficit == 0),
@@ -19336,7 +19336,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             store.clone(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(resumed.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::NoPatch);
+        assert_eq!(resumed.sweep(pool(1), 4).await.unwrap(), SeedOutcome::NoPatch);
         assert_eq!(
             scripted.seen.lock().unwrap().len(),
             SEED_ROUND_BUDGET,
@@ -19416,7 +19416,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             store.clone(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::Clean);
         let ids: BTreeSet<CommandId> = store.work.lock().unwrap().keys().copied().collect();
         assert_eq!(ids.len(), 2, "two landed sessions shared one derived id");
 
@@ -19579,7 +19579,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::Clean);
         drop(runner);
 
         let authenticated =

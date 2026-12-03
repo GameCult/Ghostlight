@@ -485,7 +485,7 @@ impl Seed {
         // completed request by its id, so asking again cannot spend twice.
         let mut retries = 0;
         loop {
-            match runner.sweep(self.permits.clone(), self.scale.seed_sessions, &ghostlight::Focus::default()).await {
+            match runner.sweep(self.permits.clone(), self.scale.seed_sessions).await {
                 Ok(_) => break,
                 Err(error) if retries < SEED_RETRIES && is_retryable(&error) => {
                     retries += 1;

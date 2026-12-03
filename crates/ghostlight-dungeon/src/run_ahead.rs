@@ -2,12 +2,13 @@
 //!
 //! A world's scale deficit is answered after play starts, not before: one sweep
 //! once Begin activates a seeded world, and one after each closed turn. Each
-//! sweep claims what the player is looking at first (`focus_of`), and starts at most `Scale::sweep_sessions` elaboration sessions and holds
-//! at most `Scale::sweep_permits` permits, and spends in its own post-turn
-//! window: the elaborator calls a provider only through the window's recording
-//! port, which refuses a call that could pass the lane's allowance. The elaborator reads the evidence of the snapshot its
-//! timeline is bound to, the same evidence the seed read; an unseeded world
-//! reads none.
+//! sweep claims what the player is looking at first (`focus_of`), starts at
+//! most `Scale::sweep_sessions` elaboration sessions and holds at most
+//! `Scale::sweep_permits` permits, and spends in its own post-turn window: the
+//! elaborator calls a provider only through the window's recording port, which
+//! refuses a call that could pass the lane's allowance. The elaborator reads
+//! the evidence of the snapshot its timeline is bound to, the same evidence the
+//! seed read; an unseeded world reads none.
 
 use crate::{
     begin::{Scale, Vaults},
