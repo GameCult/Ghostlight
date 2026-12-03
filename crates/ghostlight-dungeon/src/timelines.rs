@@ -10,8 +10,9 @@ use crate::{
     state_layout::prepare_timeline_directory,
 };
 use ghostlight::{
-    ControllerModels, ControllerPort, ControllerRunner, InferencePort, PersonaLane, WorldMailbox,
-    open_controller_work,
+    CallRecordError, CallRecordStore, ControllerModels, ControllerPort, ControllerRunner,
+    InferencePort, LaneTokens, PersonaLane, RecordingInferencePort, RunId, RunStart, WorldMailbox,
+    WorldSnapshot, open_controller_work,
 };
 use anyhow::Context;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -36,6 +37,33 @@ pub(crate) struct TimelineHost {
     pub(crate) changes: broadcast::Sender<()>,
     /// Held while a run-ahead sweep runs: one at a time per timeline.
     pub(crate) sweeping: Mutex<()>,
+    /// The spend ledgers of this timeline's background windows, one run each.
+    /// The play turn's own calls never reach it.
+    pub(crate) background: Arc<CallRecordStore>,
+    inference: Arc<dyn InferencePort>,
+}
+
+impl TimelineHost {
+    /// The port of the post-turn window that follows world revision
+    /// `world.revision`: the one port the background lanes call a provider
+    /// through, reserving each call in the window's ledger first. The window's
+    /// cap is its allowances together. A window at the same revision is the same
+    /// ledger, so a trigger that finds nothing changed spends no new allowance.
+    pub(crate) fn window(
+        &self,
+        world: &WorldSnapshot,
+        allowances: LaneTokens,
+    ) -> Result<RecordingInferencePort, CallRecordError> {
+        let run = RunId::new(&format!("window-{}", world.revision))?;
+        RecordingInferencePort::open(
+            self.inference.clone(),
+            self.background.clone(),
+            run,
+            allowances.total(),
+            allowances,
+            &RunStart::of(world),
+        )
+    }
 }
 
 pub(crate) struct Timelines {
@@ -76,6 +104,10 @@ impl Timelines {
             let _ = fatal.send(format!("world owner of {label} stopped while serving"));
         });
         let work = open_controller_work(directory.join("controller-work.cc"))?;
+        let background = Arc::new(
+            CallRecordStore::open(directory.join("calls.cc"))
+                .context("the background call ledger could not be opened")?,
+        );
         let controllers = ControllerRunner::open(
             world.clone(),
             self.shared.inference.clone(),
@@ -103,6 +135,8 @@ impl Timelines {
             play: Arc::new(play),
             changes,
             sweeping: Mutex::new(()),
+            background,
+            inference: self.shared.inference.clone(),
         });
         hosts.insert(id.to_owned(), host.clone());
         Ok(host)

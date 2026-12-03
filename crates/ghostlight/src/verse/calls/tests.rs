@@ -1,5 +1,6 @@
 use super::*;
 use crate::CommandId;
+use crate::controllers::request_id_prefix;
 use crate::controllers::{
     InferenceFaultClass, InferenceFaultDisposition, RequestShape, tool_request,
 };
@@ -131,6 +132,14 @@ fn start() -> RunStart {
     }
 }
 
+/// Every call these tests make is a wave call, so the wave lane holds the cap.
+fn lanes(cap: u64) -> LaneTokens {
+    LaneTokens {
+        wave: cap,
+        elaboration: 0,
+    }
+}
+
 fn recording(
     inner: &Arc<ScriptedPort>,
     store: &Arc<CallRecordStore>,
@@ -142,6 +151,7 @@ fn recording(
         store.clone(),
         RunId::new(run).unwrap(),
         cap,
+        lanes(cap),
         &start(),
     )
     .expect("the port opens")
@@ -499,6 +509,7 @@ async fn one_run_has_one_ledger_and_one_owner() {
         store.clone(),
         RunId::new("run-own").unwrap(),
         cap,
+        lanes(cap),
         &start(),
     );
     assert_eq!(second.err(), Some(CallRecordError::RunInUse));
@@ -652,6 +663,8 @@ fn sample_record(run: &str, sequence: u64) -> ProviderCallRecord {
         run_id: run.into(),
         sequence,
         purpose: InferencePurpose::Persona,
+        lane: Lane::Wave,
+        request_id: "ghostlight-request-x".into(),
         model: MODEL.into(),
         content_sha256: "ab".into(),
         events: vec![InferenceEvent::Text("t".into())],
@@ -707,8 +720,9 @@ fn spend_row(run: &str, spent: u64) -> CultCacheEnvelope {
         rmp_serde::to_vec_named(&RunLedger {
             run_id: run.into(),
             cap: u64::MAX,
+            allowances: lanes(u64::MAX),
             start: start(),
-            spent,
+            spent: LaneTokens { wave: spent, elaboration: 0 },
         })
         .unwrap(),
     )
@@ -799,8 +813,9 @@ fn the_store_refuses_any_row_that_is_not_a_canonical_v1_record() {
                 rmp_serde::to_vec_named(&RunLedger {
                     run_id: "run-x".into(),
                     cap: u64::MAX,
+                    allowances: lanes(u64::MAX),
                     start: start(),
-                    spent: 1,
+                    spent: LaneTokens { wave: 1, elaboration: 0 },
                 })
                 .unwrap(),
             ),
@@ -815,8 +830,9 @@ fn the_store_refuses_any_row_that_is_not_a_canonical_v1_record() {
                     rmp_serde::to_vec_named(&RunLedger {
                         run_id: "run-x".into(),
                         cap: u64::MAX,
+                        allowances: lanes(u64::MAX),
                         start: start(),
-                        spent: 1,
+                        spent: LaneTokens { wave: 1, elaboration: 0 },
                     })
                     .unwrap(),
                     vec![0xc0],
@@ -1090,7 +1106,7 @@ async fn a_run_reopens_only_under_the_cap_it_began_with() {
     drop(recording(&inner, &store, "run-cap", 5_000));
     let run = RunId::new("run-cap").unwrap();
     let open = |store: &Arc<CallRecordStore>, cap: u64| {
-        RecordingInferencePort::open(inner.clone(), store.clone(), run.clone(), cap, &start())
+        RecordingInferencePort::open(inner.clone(), store.clone(), run.clone(), cap, lanes(cap), &start())
     };
     for other in [4_999, 5_001, u64::MAX] {
         assert_eq!(
@@ -1152,7 +1168,7 @@ async fn replay_runs_against_a_restored_copy_and_refuses_any_other_world_up_fron
     let run = RunId::new("run-world").unwrap();
     let inner = ScriptedPort::new(ok_all(&[reply("one", "r1")]));
     let live =
-        RecordingInferencePort::open(inner.clone(), store.clone(), run.clone(), u64::MAX, &began)
+        RecordingInferencePort::open(inner.clone(), store.clone(), run.clone(), u64::MAX, lanes(u64::MAX), &began)
             .unwrap();
     live.infer(live.prepare(request_for(command, "go", 1_200)).unwrap())
         .await
@@ -1194,4 +1210,217 @@ async fn replay_runs_against_a_restored_copy_and_refuses_any_other_world_up_fron
         Some(CallRecordError::RunMismatch(RunField::StateDigest))
     );
     assert_eq!(inner.calls(), 1, "replay never reached the provider");
+}
+
+fn request_of(
+    command: CommandId,
+    purpose: InferencePurpose,
+    prompt: &str,
+) -> InferenceRequest {
+    tool_request(
+        command,
+        0,
+        purpose,
+        MODEL,
+        "Respond only in prose.",
+        vec![InputItem::UserText {
+            text: prompt.into(),
+        }],
+        Vec::<ToolDefinition>::new(),
+        RequestShape {
+            max_output_tokens: 1_200,
+            parallel_tool_calls: false,
+        },
+    )
+    .expect("the request builds")
+}
+
+#[tokio::test]
+async fn a_lane_allowance_refuses_before_the_provider_is_called() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = store_in(&directory);
+    let command = CommandId::new();
+    let wave = PreparedInference::prepare(
+        "verse-test",
+        4_102_444_800_000,
+        request_of(command, InferencePurpose::Persona, "act"),
+    )
+    .unwrap();
+    let elaboration = PreparedInference::prepare(
+        "verse-test",
+        4_102_444_800_000,
+        request_of(command, InferencePurpose::Elaboration, "deepen"),
+    )
+    .unwrap();
+    let inner = ScriptedPort::new(vec![Ok(reply("acted", "r1")), Ok(reply("deepened", "r2"))]);
+    let run = RunId::new("run-lanes").unwrap();
+    let allowances = LaneTokens {
+        wave: u64::MAX,
+        elaboration: bound_of(&elaboration) - 1,
+    };
+    let port = RecordingInferencePort::open(
+        inner.clone(),
+        store.clone(),
+        run.clone(),
+        u64::MAX,
+        allowances,
+        &start(),
+    )
+    .unwrap();
+
+    let fault = port
+        .infer(elaboration.clone())
+        .await
+        .expect_err("the elaboration lane cannot hold this call");
+    assert_eq!(fault.class(), InferenceFaultClass::BudgetExhausted);
+    assert_eq!(inner.calls(), 0, "refused before the provider was called");
+    assert_eq!(port.lane_spent(), LaneTokens::default(), "nothing was reserved");
+    assert!(store.records(&run).unwrap().is_empty());
+
+    // The wave lane still runs, and the refusal did not touch its ledger.
+    port.infer(wave.clone()).await.unwrap();
+    assert_eq!(inner.calls(), 1);
+    let records = store.records(&run).unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.lane(), Lane::Wave);
+    assert_eq!(
+        record.request_id(),
+        wave.invocation.request.request_id,
+        "the record names the request it answered"
+    );
+    assert!(
+        record
+            .request_id()
+            .starts_with(&request_id_prefix(command).unwrap()),
+        "and the command it ran under"
+    );
+    assert_eq!(
+        port.lane_spent(),
+        LaneTokens {
+            wave: record.charged(),
+            elaboration: 0
+        }
+    );
+
+    // An allowance that holds the bound lets the lane through.
+    drop(port);
+    let roomy = RecordingInferencePort::open(
+        inner.clone(),
+        store.clone(),
+        RunId::new("run-roomy").unwrap(),
+        u64::MAX,
+        LaneTokens {
+            wave: 0,
+            elaboration: bound_of(&elaboration),
+        },
+        &start(),
+    )
+    .unwrap();
+    roomy.infer(elaboration).await.unwrap();
+    let roomy_records = store.records(&RunId::new("run-roomy").unwrap()).unwrap();
+    assert_eq!(roomy_records[0].lane(), Lane::Elaboration);
+    assert_eq!(wave_refused(&roomy, &wave).await, InferenceFaultClass::BudgetExhausted);
+}
+
+async fn wave_refused(port: &RecordingInferencePort, call: &PreparedInference) -> InferenceFaultClass {
+    port.infer(call.clone()).await.expect_err("refused").class()
+}
+
+#[tokio::test]
+async fn the_room_lane_never_reserves_in_a_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = store_in(&directory);
+    let inner = ScriptedPort::new(vec![Ok(reply("never", "r"))]);
+    let port = recording(&inner, &store, "run-room", u64::MAX);
+    let play = PreparedInference::prepare(
+        "verse-test",
+        4_102_444_800_000,
+        request_of(CommandId::new(), InferencePurpose::Play, "look"),
+    )
+    .unwrap();
+    let fault = port.infer(play).await.expect_err("the room lane is not metered here");
+    assert_eq!(
+        fault.disposition(),
+        InferenceFaultDisposition::IntegrityViolation
+    );
+    assert_eq!(inner.calls(), 0);
+    assert_eq!(port.spent(), 0, "no reservation was made");
+}
+
+#[test]
+fn a_run_reopens_only_under_the_allowances_it_began_with() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = store_in(&directory);
+    let inner = ScriptedPort::new(Vec::new());
+    let run = RunId::new("run-allow").unwrap();
+    let open = |allowances: LaneTokens| {
+        RecordingInferencePort::open(
+            inner.clone(),
+            store.clone(),
+            run.clone(),
+            u64::MAX,
+            allowances,
+            &start(),
+        )
+    };
+    let began = LaneTokens {
+        wave: 10,
+        elaboration: 20,
+    };
+    drop(open(began).unwrap());
+    for other in [
+        LaneTokens {
+            wave: 11,
+            elaboration: 20,
+        },
+        LaneTokens {
+            wave: 10,
+            elaboration: 19,
+        },
+        LaneTokens::default(),
+    ] {
+        assert_eq!(
+            open(other).err(),
+            Some(CallRecordError::RunMismatch(RunField::Allowances))
+        );
+    }
+    assert!(open(began).is_ok());
+}
+
+#[tokio::test]
+async fn each_lane_spend_survives_a_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, path) = store_in(&directory);
+    let prepared = PreparedInference::prepare(
+        "verse-test",
+        4_102_444_800_000,
+        request_of(CommandId::new(), InferencePurpose::Elaboration, "deepen"),
+    )
+    .unwrap();
+    let inner = ScriptedPort::new(vec![Ok(reply("deepened", "r"))]);
+    let allowances = LaneTokens {
+        wave: 5,
+        elaboration: u64::MAX,
+    };
+    let open = |store: &Arc<CallRecordStore>| {
+        RecordingInferencePort::open(
+            inner.clone(),
+            store.clone(),
+            RunId::new("run-restart").unwrap(),
+            u64::MAX,
+            allowances,
+            &start(),
+        )
+        .unwrap()
+    };
+    let port = open(&store);
+    port.infer(prepared.clone()).await.unwrap();
+    let spent = port.lane_spent();
+    assert_eq!(spent.wave, 0);
+    assert_eq!(spent.elaboration, bound_of(&prepared));
+    drop((port, store));
+
+    let reopened = Arc::new(CallRecordStore::open(&path).unwrap());
+    assert_eq!(open(&reopened).lane_spent(), spent, "no restart returns budget");
 }

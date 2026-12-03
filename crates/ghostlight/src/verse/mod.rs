@@ -9,11 +9,12 @@ mod run;
 
 pub use genesis::{CreateVerseWorldIntent, VerseGenesisError};
 pub use calls::{
-    CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, ProviderCallRecord,
-    RecordingInferencePort, ReplayInferencePort, RunField, RunId, RunStart,
+    CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, Lane, LaneTokens, NodeSpend,
+    ProviderCallRecord, RecordingInferencePort, ReplayInferencePort, RunField, RunId, RunStart,
+    WaveSpend,
 };
 pub use run::{
-    RUN_RECORD_SCHEMA, NodeReport, RecordedKnobs, RunClaim, RunOutcome, RunStatus,
+    RUN_RECORD_SCHEMA, DeferredNode, NodeReport, RecordedKnobs, RunClaim, RunOutcome, RunStatus,
     TickCheckpoint, TickReport, VerseRunConfig, VerseRunError, VerseRunRecord, VerseRunStore,
     call_run_id, run_manual,
 };

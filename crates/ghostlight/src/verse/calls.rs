@@ -21,9 +21,11 @@
 //! run's spend never passes the cap unnoticed. One port at a time owns a run.
 
 use crate::controllers::{
-    InferenceEvent, InferenceFault, InferenceOutput, InferencePort, InferencePurpose,
-    InferenceRequest, PreparedInference, REQUEST_EXPIRY, TokenUsage, ToolResultOracle, unix_ms,
+    ControllerError, InferenceEvent, InferenceFault, InferenceOutput, InferencePort,
+    InferencePurpose, InferenceRequest, PreparedInference, REQUEST_EXPIRY, TokenUsage,
+    ToolResultOracle, request_id_prefix, unix_ms,
 };
+use crate::{FrozenCell, NodeId, TickIndex, WorldId};
 use async_trait::async_trait;
 use chrono::Utc;
 use model_connector::ProviderRequest;
@@ -37,14 +39,14 @@ use std::{
 };
 use thiserror::Error;
 
-const CALL_RECORD_ROW: &str = "verse_provider_call.v1";
-const RUN_LEDGER_ROW: &str = "verse_run_ledger.v1";
+const CALL_RECORD_ROW: &str = "verse_provider_call.v2";
+const RUN_LEDGER_ROW: &str = "verse_run_ledger.v2";
 /// The run ledger document's schema.
-const RUN_LEDGER_SCHEMA: &str = "ghostlight.verse_run_ledger.v1";
+const RUN_LEDGER_SCHEMA: &str = "ghostlight.verse_run_ledger.v2";
 /// The call record document's schema. A store holding any other row type or
 /// schema is refused at open: this store is not migrated from, or shared with,
 /// another document.
-pub const CALL_RECORD_SCHEMA: &str = "ghostlight.verse_provider_call.v1";
+pub const CALL_RECORD_SCHEMA: &str = "ghostlight.verse_provider_call.v2";
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum CallRecordError {
@@ -62,6 +64,8 @@ pub enum CallRecordError {
     RunInUse,
     #[error("the call could pass the run's token cap")]
     OverCap,
+    #[error("the call could pass its lane's allowance")]
+    OverAllowance,
     #[error("the run was recorded with a different {0}")]
     RunMismatch(RunField),
 }
@@ -71,6 +75,8 @@ pub enum CallRecordError {
 pub enum RunField {
     /// The token cap the run was opened with.
     Cap,
+    /// The lane allowances the run was opened with.
+    Allowances,
     /// The identity of the world the run started from.
     WorldId,
     /// The state digest of the world the run started from.
@@ -81,9 +87,60 @@ impl std::fmt::Display for RunField {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Cap => "token cap",
+            Self::Allowances => "lane allowances",
             Self::WorldId => "world id",
             Self::StateDigest => "world state digest",
         })
+    }
+}
+
+/// The background lane a metered call spends in. The room lane, the DM's play
+/// turn, is in no window: it is never reserved here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Lane {
+    /// A node turn of a Gestalt wave.
+    Wave,
+    /// An elaborator session.
+    Elaboration,
+}
+
+impl Lane {
+    /// The lane a call of this purpose spends in; the play agent has none.
+    pub fn of(purpose: InferencePurpose) -> Option<Self> {
+        match purpose {
+            InferencePurpose::Play => None,
+            InferencePurpose::Elaboration => Some(Self::Elaboration),
+            _ => Some(Self::Wave),
+        }
+    }
+}
+
+/// Tokens by lane: a window's allowances, or what its lanes have reserved or
+/// been charged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneTokens {
+    pub wave: u64,
+    pub elaboration: u64,
+}
+
+impl LaneTokens {
+    pub fn of(&self, lane: Lane) -> u64 {
+        match lane {
+            Lane::Wave => self.wave,
+            Lane::Elaboration => self.elaboration,
+        }
+    }
+
+    fn set(&mut self, lane: Lane, tokens: u64) {
+        match lane {
+            Lane::Wave => self.wave = tokens,
+            Lane::Elaboration => self.elaboration = tokens,
+        }
+    }
+
+    /// Every lane together.
+    pub fn total(&self) -> u64 {
+        self.wave.saturating_add(self.elaboration)
     }
 }
 
@@ -135,6 +192,8 @@ pub struct ProviderCallRecord {
     run_id: String,
     sequence: u64,
     purpose: InferencePurpose,
+    lane: Lane,
+    request_id: String,
     model: String,
     content_sha256: String,
     events: Vec<InferenceEvent>,
@@ -154,6 +213,17 @@ impl ProviderCallRecord {
 
     pub fn purpose(&self) -> InferencePurpose {
         self.purpose
+    }
+
+    /// The lane this call spent in.
+    pub fn lane(&self) -> Lane {
+        self.lane
+    }
+
+    /// The provider request id, which carries the command id it ran under: the
+    /// join from a call to the wave cell that made it.
+    pub fn request_id(&self) -> &str {
+        &self.request_id
     }
 
     pub fn model(&self) -> &str {
@@ -239,8 +309,10 @@ fn content_digest(request: &ProviderRequest) -> Result<String, InferenceFault> {
 struct RunLedger {
     run_id: String,
     cap: u64,
+    allowances: LaneTokens,
     start: RunStart,
-    spent: u64,
+    /// Tokens reserved or charged, by lane. The run's spend is their sum.
+    spent: LaneTokens,
 }
 
 enum DecodedRow {
@@ -320,13 +392,13 @@ impl CallRecordStore {
         let rows = store.pull_all().map_err(|_| CallRecordError::Store)?;
         let mut runs: BTreeMap<String, RunTally> = BTreeMap::new();
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-        let mut charged: BTreeMap<String, u64> = BTreeMap::new();
+        let mut charged: BTreeMap<String, LaneTokens> = BTreeMap::new();
         for row in &rows {
             match decode_row(row)? {
                 DecodedRow::Call(record) => {
                     *counts.entry(record.run_id.clone()).or_default() += 1;
                     let total = charged.entry(record.run_id.clone()).or_default();
-                    *total = total.saturating_add(record.charged);
+                    total.set(record.lane, total.of(record.lane).saturating_add(record.charged));
                     let tally = runs.entry(record.run_id).or_default();
                     tally.last_sequence = tally.last_sequence.max(record.sequence);
                 }
@@ -342,11 +414,10 @@ impl CallRecordStore {
         // that covers what they charged.
         for (run, tally) in &runs {
             let rows = counts.get(run).copied().unwrap_or(0);
-            let recorded = charged.get(run).copied().unwrap_or(0);
-            let covered = tally
-                .ledger
-                .as_ref()
-                .is_some_and(|ledger| ledger.spent >= recorded);
+            let recorded = charged.get(run).copied().unwrap_or_default();
+            let covered = tally.ledger.as_ref().is_some_and(|ledger| {
+                ledger.spent.wave >= recorded.wave && ledger.spent.elaboration >= recorded.elaboration
+            });
             if rows != tally.last_sequence || !covered {
                 return Err(CallRecordError::Corrupt);
             }
@@ -381,28 +452,48 @@ impl CallRecordStore {
             .runs
             .get(run.as_str())
             .and_then(|tally| tally.ledger.as_ref())
-            .map_or(0, |ledger| ledger.spent))
+            .map_or(0, |ledger| ledger.spent.total()))
+    }
+
+    /// What each lane of this run has reserved or been charged.
+    pub fn lane_spent(&self, run: &RunId) -> Result<LaneTokens, CallRecordError> {
+        Ok(self
+            .lock()?
+            .runs
+            .get(run.as_str())
+            .and_then(|tally| tally.ledger.as_ref())
+            .map_or_else(LaneTokens::default, |ledger| ledger.spent))
     }
 
     /// Takes the run's ledger for one port, or refuses when another holds it.
     /// The first claim of a run writes its ledger: the cap it is opened under
-    /// and the world it starts from. A later claim must name the same cap; the
-    /// start is not compared, because a resumed world has moved on.
-    fn claim(&self, run: &RunId, cap: u64, start: &RunStart) -> Result<(), CallRecordError> {
+    /// the lane allowances, and the world it starts from. A later claim must name
+    /// the same cap and allowances; the start is not compared, because a resumed world has moved on.
+    fn claim(
+        &self,
+        run: &RunId,
+        cap: u64,
+        allowances: LaneTokens,
+        start: &RunStart,
+    ) -> Result<(), CallRecordError> {
         let mut state = self.lock()?;
         if !state.owned.insert(run.as_str().to_owned()) {
             return Err(CallRecordError::RunInUse);
         }
         let begun = match state.runs.get(run.as_str()).and_then(|t| t.ledger.as_ref()) {
-            Some(ledger) if ledger.cap == cap => Ok(()),
-            Some(_) => Err(CallRecordError::RunMismatch(RunField::Cap)),
+            Some(ledger) if ledger.cap != cap => Err(CallRecordError::RunMismatch(RunField::Cap)),
+            Some(ledger) if ledger.allowances != allowances => {
+                Err(CallRecordError::RunMismatch(RunField::Allowances))
+            }
+            Some(_) => Ok(()),
             None => Self::write_ledger(
                 &mut state,
                 RunLedger {
                     run_id: run.as_str().to_owned(),
                     cap,
+                    allowances,
                     start: start.clone(),
-                    spent: 0,
+                    spent: LaneTokens::default(),
                 },
             ),
         };
@@ -444,8 +535,13 @@ impl CallRecordStore {
         Ok(())
     }
 
-    /// Persists `spent` as the run's spend; the run must have been claimed.
-    fn write_spent(state: &mut StoreState, run: &str, spent: u64) -> Result<(), CallRecordError> {
+    /// Persists `spent` as what the run's lanes hold; the run must have been
+    /// claimed.
+    fn write_spent(
+        state: &mut StoreState,
+        run: &str,
+        spent: LaneTokens,
+    ) -> Result<(), CallRecordError> {
         let mut ledger = state
             .runs
             .get(run)
@@ -455,24 +551,37 @@ impl CallRecordStore {
         Self::write_ledger(state, ledger)
     }
 
-    fn held(state: &StoreState, run: &RunId) -> u64 {
+    fn held(state: &StoreState, run: &RunId) -> LaneTokens {
         state
             .runs
             .get(run.as_str())
             .and_then(|tally| tally.ledger.as_ref())
-            .map_or(0, |ledger| ledger.spent)
+            .map_or_else(LaneTokens::default, |ledger| ledger.spent)
     }
 
-    /// Charges `bound` to the run's persisted ledger, or refuses with
-    /// `OverCap` when the ledger plus the bound would pass `cap`. The check and
-    /// the write hold one lock, so calls on the wire hold their bounds.
-    fn reserve(&self, run: &RunId, bound: u64, cap: u64) -> Result<(), CallRecordError> {
+    /// Charges `bound` to the run's persisted ledger under `lane`, or refuses
+    /// with `OverCap` when the run would pass `cap`, or `OverAllowance` when
+    /// the lane would pass its allowance. The check and the write hold one
+    /// lock, so calls on the wire hold their bounds.
+    fn reserve(
+        &self,
+        run: &RunId,
+        lane: Lane,
+        bound: u64,
+        cap: u64,
+        allowance: u64,
+    ) -> Result<(), CallRecordError> {
         let mut state = self.lock()?;
-        let after = Self::held(&state, run).saturating_add(bound);
-        if after > cap {
+        let mut held = Self::held(&state, run);
+        let after = held.of(lane).saturating_add(bound);
+        if held.total().saturating_add(bound) > cap {
             return Err(CallRecordError::OverCap);
         }
-        Self::write_spent(&mut state, run.as_str(), after)
+        if after > allowance {
+            return Err(CallRecordError::OverAllowance);
+        }
+        held.set(lane, after);
+        Self::write_spent(&mut state, run.as_str(), held)
     }
 
     /// Replaces a reservation of `bound` with what the call was charged. With
@@ -481,6 +590,7 @@ impl CallRecordStore {
     fn settle(
         &self,
         run: &RunId,
+        lane: Lane,
         bound: u64,
         charged: u64,
         record: Option<&ProviderCallRecord>,
@@ -489,10 +599,9 @@ impl CallRecordStore {
         if let Some(record) = record {
             Self::push_record(&mut state, record)?;
         }
-        let settled = Self::held(&state, run)
-            .saturating_sub(bound)
-            .saturating_add(charged);
-        Self::write_spent(&mut state, run.as_str(), settled)
+        let mut held = Self::held(&state, run);
+        held.set(lane, held.of(lane).saturating_sub(bound).saturating_add(charged));
+        Self::write_spent(&mut state, run.as_str(), held)
     }
 
     fn append(&self, record: &ProviderCallRecord) -> Result<(), CallRecordError> {
@@ -554,26 +663,30 @@ pub struct RecordingInferencePort {
     store: Arc<CallRecordStore>,
     run: RunId,
     cap: u64,
+    allowances: LaneTokens,
 }
 
 impl RecordingInferencePort {
     /// Takes ownership of the run's ledger, which resumes from the store. The
-    /// first open of a run records its cap and the world it starts from; a
-    /// reopen with another cap is refused with `RunMismatch(Cap)`. A second
+    /// first open of a run records its cap, its lane allowances and the world it
+    /// starts from; a reopen with another cap or allowances is refused with
+    /// `RunMismatch`. A second
     /// port on a run whose first is alive is refused with `RunInUse`.
     pub fn open(
         inner: Arc<dyn InferencePort>,
         store: Arc<CallRecordStore>,
         run: RunId,
         cap_tokens: u64,
+        allowances: LaneTokens,
         start: &RunStart,
     ) -> Result<Self, CallRecordError> {
-        store.claim(&run, cap_tokens, start)?;
+        store.claim(&run, cap_tokens, allowances, start)?;
         Ok(Self {
             inner,
             store,
             run,
             cap: cap_tokens,
+            allowances,
         })
     }
 
@@ -592,6 +705,19 @@ impl RecordingInferencePort {
         self.store.spent(&self.run).unwrap_or(u64::MAX)
     }
 
+    /// Tokens reserved or charged so far, by lane.
+    pub fn lane_spent(&self) -> LaneTokens {
+        self.store.lane_spent(&self.run).unwrap_or(LaneTokens {
+            wave: u64::MAX,
+            elaboration: u64::MAX,
+        })
+    }
+
+    /// The run's call records in sequence.
+    pub fn records(&self) -> Result<Vec<ProviderCallRecord>, CallRecordError> {
+        self.store.records(&self.run)
+    }
+
     /// The most this request can cost: its serialized bytes plus its output
     /// allowance. The v4 request type cannot omit the allowance, so every
     /// request has a bound.
@@ -604,8 +730,9 @@ impl RecordingInferencePort {
 
     fn settle(
         &self,
+        lane: Lane,
         bound: u64,
-        identity: (InferencePurpose, String, String),
+        identity: Identity,
         result: Result<InferenceOutput, InferenceFault>,
     ) -> Result<InferenceOutput, InferenceFault> {
         // A fault leaves its reservation charged: the request may have run.
@@ -616,15 +743,22 @@ impl RecordingInferencePort {
         };
         if charged > bound {
             self.store
-                .settle(&self.run, bound, charged, None)
+                .settle(&self.run, lane, bound, charged, None)
                 .map_err(unrecorded)?;
             return Err(InferenceFault::budget_exhausted());
         }
-        let (purpose, model, content_sha256) = identity;
+        let Identity {
+            purpose,
+            model,
+            content_sha256,
+            request_id,
+        } = identity;
         let record = ProviderCallRecord {
             run_id: self.run.as_str().to_owned(),
             sequence: self.store.next_sequence(&self.run).map_err(unrecorded)?,
             purpose,
+            lane,
+            request_id,
             model,
             content_sha256,
             events: output.events.clone(),
@@ -633,10 +767,18 @@ impl RecordingInferencePort {
             charged,
         };
         self.store
-            .settle(&self.run, bound, charged, Some(&record))
+            .settle(&self.run, lane, bound, charged, Some(&record))
             .map_err(unrecorded)?;
         Ok(output)
     }
+}
+
+/// What a call is recorded as, known before the provider is called.
+struct Identity {
+    purpose: InferencePurpose,
+    model: String,
+    content_sha256: String,
+    request_id: String,
 }
 
 impl Drop for RecordingInferencePort {
@@ -657,23 +799,104 @@ impl InferencePort for RecordingInferencePort {
 
     async fn infer(&self, request: PreparedInference) -> Result<InferenceOutput, InferenceFault> {
         let bound = Self::bound(&request)?;
-        let identity = (
-            request.purpose,
-            request.invocation.request.model.clone(),
-            content_digest(&request.invocation.request)?,
-        );
+        // The room lane is no window's: a play call that reached this port
+        // would spend background budget.
+        let Some(lane) = Lane::of(request.purpose) else {
+            return Err(InferenceFault::integrity_violation(
+                "the room lane is not metered by a background window",
+            ));
+        };
+        let identity = Identity {
+            purpose: request.purpose,
+            model: request.invocation.request.model.clone(),
+            content_sha256: content_digest(&request.invocation.request)?,
+            request_id: request.invocation.request.request_id.clone(),
+        };
         self.store
-            .reserve(&self.run, bound, self.cap)
+            .reserve(&self.run, lane, bound, self.cap, self.allowances.of(lane))
             .map_err(|error| match error {
-                CallRecordError::OverCap => InferenceFault::budget_exhausted(),
+                CallRecordError::OverCap | CallRecordError::OverAllowance => {
+                    InferenceFault::budget_exhausted()
+                }
                 _ => unrecorded(error),
             })?;
         let result = self.inner.infer(request).await;
-        self.settle(bound, identity, result)
+        self.settle(lane, bound, identity, result)
     }
 
     fn lend_tool_results(&self, prepared: &PreparedInference, oracle: Box<dyn ToolResultOracle>) {
         self.inner.lend_tool_results(prepared, oracle);
+    }
+}
+
+/// What the calls of one wave cost, by lane and by node. The port never learns
+/// which node a call served: a record's request id begins with the command id
+/// it ran under, and the frozen wave names the command ids of each node's
+/// cells, so attribution is this join and nothing the port keeps. Only settled
+/// calls have records; a call that faulted left its reservation in the ledger
+/// and no record here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaveSpend {
+    /// Tokens charged by the wave's joined calls, by lane.
+    pub lanes: LaneTokens,
+    /// Per node, in the order the frozen cells first name them. A node whose
+    /// cells made no recorded call is listed with zero.
+    pub nodes: Vec<NodeSpend>,
+}
+
+/// One node's settled calls in a wave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSpend {
+    pub node: NodeId,
+    /// The node's hierarchy distance from the focus when it was planned.
+    pub distance: u8,
+    pub calls: u32,
+    pub charged: u64,
+}
+
+impl WaveSpend {
+    /// The records of wave `ordinal` of `world`: every record whose request id
+    /// begins with a command id of one of `frozen`'s cells. Records of other
+    /// waves or lanes are not this wave's and are left out.
+    pub fn of(
+        records: &[ProviderCallRecord],
+        world: WorldId,
+        ordinal: TickIndex,
+        frozen: &[FrozenCell],
+    ) -> Result<Self, ControllerError> {
+        let mut spend = Self::default();
+        let mut prefixes: Vec<(String, usize)> = Vec::new();
+        for cell in frozen {
+            let at = match spend.nodes.iter().position(|node| node.node == cell.node) {
+                Some(at) => at,
+                None => {
+                    spend.nodes.push(NodeSpend {
+                        node: cell.node,
+                        distance: cell.distance,
+                        calls: 0,
+                        charged: 0,
+                    });
+                    spend.nodes.len() - 1
+                }
+            };
+            for command in cell.command_ids(world, ordinal) {
+                prefixes.push((request_id_prefix(command)?, at));
+            }
+        }
+        for record in records {
+            let Some(&(_, at)) = prefixes
+                .iter()
+                .find(|(prefix, _)| record.request_id.starts_with(prefix))
+            else {
+                continue;
+            };
+            let node = &mut spend.nodes[at];
+            node.calls += 1;
+            node.charged = node.charged.saturating_add(record.charged);
+            let lane = spend.lanes.of(record.lane).saturating_add(record.charged);
+            spend.lanes.set(record.lane, lane);
+        }
+        Ok(spend)
     }
 }
 

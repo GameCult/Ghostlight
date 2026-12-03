@@ -118,12 +118,16 @@ pub struct NodeTurn {
     pub oversubscribed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Deferral {
     /// Its band's period has not passed since its most neglected voice.
     NotDue,
     /// Due, but the wave's node-turn bound ran out first.
     OverBound,
+    /// Planned, but a call could pass the window's allowance before the node
+    /// finished. The planner never returns this; a run that stops on budget
+    /// does.
+    Allowance,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +420,19 @@ pub struct FrozenCell {
 }
 
 impl FrozenCell {
+    /// The command ids this cell submits under in wave `tick`: the group's one,
+    /// or one per constituent of a singleton, as `run_cell` derives them.
+    pub fn command_ids(&self, world: WorldId, tick: TickIndex) -> Vec<CommandId> {
+        if self.group {
+            vec![CommandId::for_cell(world, self.id, tick)]
+        } else {
+            self.members
+                .iter()
+                .map(|member| CommandId::for_cell_constituent(world, self.id, *member, tick))
+                .collect()
+        }
+    }
+
     pub(crate) fn of(cell: &Cell, node: NodeId, distance: u8) -> Self {
         let (id, group) = match cell {
             Cell::Singleton { id, .. } => (*id, false),
@@ -671,8 +688,6 @@ pub struct NodeOutcome {
     pub committed: Vec<CommandId>,
     pub refusals: Vec<Refusal>,
     pub unattributed: Vec<UnattributedCall>,
-    /// What `spent` charged while the node's cells ran.
-    pub spent: u64,
 }
 
 /// A wave as it ran: per node, in the order the nodes first appear in the
@@ -688,14 +703,13 @@ pub struct WaveOutcome {
 /// each cell's outcome into its node, and nothing else: the cells decide, the
 /// kernel admits, and the driver owns time. A cell that did not finish ends
 /// the wave with the stop that names why; its unreached members are not
-/// refusals. `spent` reads the driver's running token total, so each node can
-/// report what its cells cost.
+/// refusals. What a node's calls cost is the ledger's to say, joined through
+/// [`FrozenCell::command_ids`].
 pub async fn run_frozen_cells(
     mailbox: &WorldMailbox,
     runner: &ControllerRunner,
     ordinal: TickIndex,
     frozen: &[FrozenCell],
-    spent: impl Fn() -> u64,
 ) -> WaveOutcome {
     let mut nodes: Vec<NodeOutcome> = Vec::new();
     let mut stop = None;
@@ -710,7 +724,6 @@ pub async fn run_frozen_cells(
                     committed: Vec::new(),
                     refusals: Vec::new(),
                     unattributed: Vec::new(),
-                    spent: 0,
                 });
                 nodes.len() - 1
             }
@@ -732,7 +745,6 @@ pub async fn run_frozen_cells(
         let Some(cell) = cell else {
             continue;
         };
-        let before = spent();
         let result = runner.run_cell(&cell).await;
         let ended = absorb(
             result,
@@ -742,7 +754,6 @@ pub async fn run_frozen_cells(
             &mut node.refusals,
             &mut node.unattributed,
         );
-        node.spent += spent().saturating_sub(before);
         if ended.is_some() {
             stop = ended;
             break;

@@ -3283,14 +3283,19 @@ impl ControllerRunner {
         })
     }
 
-    /// The authoring lane, built from the same ports the decision lanes use,
-    /// reading the evidence the caller's timeline is bound to. A world with no
-    /// vault passes `NullEvidenceSource`, whose bound is stated where it is
-    /// defined; there is no mode flag choosing between them.
-    pub fn elaborator(&self, evidence: Arc<dyn EvidenceSource>) -> ElaborationRunner {
+    /// The authoring lane, over the mailbox the decision lanes use, reading the
+    /// evidence the caller's timeline is bound to and calling the provider only
+    /// through `inference`: the port of the window the sweep spends in. A world
+    /// with no vault passes `NullEvidenceSource`, whose bound is stated where it
+    /// is defined; there is no mode flag choosing between them.
+    pub fn elaborator(
+        &self,
+        inference: Arc<dyn InferencePort>,
+        evidence: Arc<dyn EvidenceSource>,
+    ) -> ElaborationRunner {
         ElaborationRunner::new(
             self.elaboration.clone(),
-            Arc::clone(&self.inference),
+            inference,
             evidence,
             Arc::clone(&self.work),
             self.models.elaborator.clone(),
@@ -7646,6 +7651,12 @@ pub(super) fn decode_catalog_call(
 /// its completed response, while a repair round that re-prompts under the
 /// same command and round names a different request instead of colliding
 /// with the connector's replay record for the first attempt.
+/// What every request id of `command_id` begins with: the join from a provider
+/// call back to the command it ran under.
+pub(crate) fn request_id_prefix(command_id: CommandId) -> Result<String, ControllerError> {
+    Ok(format!("ghostlight-request-{}-", encoded_id(&command_id)?))
+}
+
 pub(super) fn provider_request_id(
     command_id: CommandId,
     purpose: InferencePurpose,
@@ -7655,8 +7666,8 @@ pub(super) fn provider_request_id(
 ) -> Result<String, ControllerError> {
     let content = request_content_digest(instructions, input)?;
     Ok(format!(
-        "ghostlight-request-{}-{}-{round}-{content}",
-        encoded_id(&command_id)?,
+        "{}{}-{round}-{content}",
+        request_id_prefix(command_id)?,
         purpose_name(purpose)
     ))
 }

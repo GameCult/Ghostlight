@@ -7,13 +7,13 @@ use crate::controllers::{
 };
 use crate::cover::derive_cover;
 use crate::controllers::{CellRun, ConstituentRefusalReason, ControllerError};
-use crate::cover::CellId;
+use crate::cover::{CellId, TickIndex};
 use crate::wave::{CellEnd, absorb, classify, pending_code, refreshed};
 use crate::{Cell, CoverBudget, CoverBudgetError, EntityId, SubmitReceipt};
 use crate::tests::stock_weights;
 use crate::verse::{
-    CallRecordStore, CreateVerseWorldIntent, RecordingInferencePort, ReplayInferencePort,
-    RunStart,
+    CallRecordStore, CreateVerseWorldIntent, LaneTokens, RecordingInferencePort,
+    ReplayInferencePort, RunStart, WaveSpend,
 };
 use crate::{
     BoundRole, CommandBody, ControllerMode, FictionalMinutes, KernelError,
@@ -267,6 +267,7 @@ impl Harness {
                 self.calls.clone(),
                 call_run_id(sequence),
                 cap,
+                LaneTokens { wave: cap, elaboration: 0 },
                 &RunStart::of(&world),
             )
             .unwrap(),
@@ -765,6 +766,8 @@ fn the_operator_reads_refusals_and_how_a_run_ended() {
             }],
             tokens: 7,
         },
+        deferred: Vec::new(),
+        spend: WaveSpend::default(),
         nodes: vec![NodeReport {
             label: "Ironmarket Guild".into(),
             distance: Some(1),
@@ -1068,6 +1071,7 @@ fn port_and_runner(
             verse.calls.clone(),
             call_run_id(sequence),
             cap,
+            LaneTokens { wave: cap, elaboration: 0 },
             &RunStart::of(world),
         )
         .unwrap(),
@@ -1342,6 +1346,7 @@ async fn a_start_refused_after_the_claim_leaves_the_next_run_free_to_choose_its_
         verse.calls.clone(),
         call_run_id(claim.sequence()),
         1_000,
+        LaneTokens { wave: 1_000, elaboration: 0 },
         &RunStart::of(&world),
     )
     .unwrap();
@@ -1714,6 +1719,7 @@ fn tick_doc(world: WorldId, ordinal: u64) -> VerseTick {
         knobs: RecordedKnobs::of(&flat_knobs(two_cells())),
         oversubscribed: false,
         cells: Vec::new(),
+        deferred: Vec::new(),
         opened_by_run: 1,
         closed: None,
     }
@@ -1790,7 +1796,7 @@ fn the_tick_store_opens_once_closes_once_and_refuses_non_canonical_rows() {
     let named = rmp_serde::to_vec_named(&good).unwrap();
     let cases = [
         envelope(tick_key(world, 9), TICK_ROW, TICK_RECORD_SCHEMA, named.clone()),
-        envelope(tick_key(world, 0), TICK_ROW, "ghostlight.verse_tick.v3", named.clone()),
+        envelope(tick_key(world, 0), TICK_ROW, "ghostlight.verse_tick.v4", named.clone()),
         envelope(tick_key(world, 0), TICK_ROW, TICK_RECORD_SCHEMA, vec![0xc0]),
         envelope(
             tick_key(world, 0),
@@ -2138,6 +2144,7 @@ async fn open_tick_with(verse: &Harness, cells: Vec<FrozenCell>) {
             knobs: RecordedKnobs::of(&flat_knobs(two_cells())),
             oversubscribed: false,
             cells,
+            deferred: Vec::new(),
             opened_by_run: 1,
             closed: None,
         })
@@ -2978,6 +2985,30 @@ async fn a_tick_report_groups_acts_and_refusals_by_node() {
         report.nodes.iter().map(|node| node.spent).sum::<u64>(),
         report.checkpoint.tokens
     );
+    // The spend report is the join of the run's records to the frozen cells:
+    // every call lands in the wave lane and in exactly one node, and the
+    // nodes' sum is what the port charged.
+    let records = verse.calls.records(&call_run_id(1)).unwrap();
+    assert!(!records.is_empty());
+    assert_eq!(report.spend.lanes.wave, report.checkpoint.tokens);
+    assert_eq!(report.spend.lanes.elaboration, 0);
+    assert_eq!(
+        report.spend.nodes.iter().map(|node| u64::from(node.calls)).sum::<u64>(),
+        records.len() as u64
+    );
+    for node in &report.nodes {
+        let joined = report
+            .spend
+            .nodes
+            .iter()
+            .find(|spent| spent.distance == node.distance.unwrap() && spent.charged == node.spent)
+            .expect("a node's spent is its joined records");
+        assert!(joined.calls > 0);
+    }
+    // Another wave ordinal names other command ids: none of these calls is its.
+    let world = verse.mailbox.snapshot().await.unwrap().world_id;
+    let elsewhere = WaveSpend::of(&records, world, TickIndex(tick.ordinal + 1), &tick.cells).unwrap();
+    assert_eq!(elsewhere.lanes, LaneTokens::default());
     // The refusal is in the second node's report alone.
     let refused: Vec<(&str, usize)> = report
         .nodes
@@ -3131,4 +3162,62 @@ async fn a_node_is_labelled_by_what_it_stands_on() {
         "-",
         "a node the hierarchy does not hold has no label"
     );
+}
+
+/// G6: a node that took no turn is in the report with why, whether the plan
+/// left it out (frozen in the tick) or the window's allowance stopped the wave
+/// inside or before it. A node that ran to its end is not deferred.
+#[tokio::test]
+async fn a_tick_report_lists_deferred_nodes_with_their_reasons() {
+    let (_probe_dir, probe) = Harness::fresh().await;
+    let measuring = ScriptedPort::speaking();
+    probe.run_quietly(measuring.clone(), u64::MAX, 1).await;
+    let first_bound = measuring.bounds()[0];
+
+    let (_dir, verse) = Harness::fresh().await;
+    let config = deep_config(1);
+    let mut tick = opened_tick(&verse, &config).await;
+    let world = tick.world_id;
+    tick.deferred.push((NodeId::of(world, &NodeAnchor::World), Deferral::NotDue));
+    verse.runs.put_tick(&tick).unwrap();
+
+    let mut reports = Vec::new();
+    let ended = verse
+        .run_under(ScriptedPort::speaking(), first_bound + 64, config, |report| {
+            reports.push(report.clone());
+            ControlFlow::Continue(())
+        })
+        .await;
+    assert_eq!(ended.record.status, RunStatus::BudgetExhausted);
+    let [report] = reports.as_slice() else {
+        panic!("one tick reported")
+    };
+    let ran = report.nodes.iter().find(|node| node.acts.len() == 1).unwrap();
+    let stopped = report.nodes.iter().find(|node| node.acts.is_empty()).unwrap();
+    // Each node's spend is its own join: the one that ran paid, the one the
+    // allowance refused made no recorded call.
+    assert!(ran.spent > 0);
+    assert_eq!(stopped.spent, 0);
+    assert_eq!(
+        report.deferred,
+        vec![
+            DeferredNode {
+                label: "world".into(),
+                reason: Deferral::NotDue
+            },
+            DeferredNode {
+                label: stopped.label.clone(),
+                reason: Deferral::Allowance
+            },
+        ],
+        "the plan's deferral and the node the allowance stopped in; not {}",
+        ran.label
+    );
+    let text = report.to_string();
+    assert!(text.contains("  deferred (not due): world\n"), "{text}");
+    assert!(
+        text.contains(&format!("  deferred (past the allowance): {}\n", stopped.label)),
+        "{text}"
+    );
+    assert!(!text.contains("over the node-turn bound"), "{text}");
 }

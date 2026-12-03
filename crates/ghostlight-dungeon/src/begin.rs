@@ -20,7 +20,7 @@ use crate::{
 use chrono::Utc;
 use ghostlight::{
     CommandBody, CommandId, ControllerError, CreateJurisdictionIntent, CreateWorldIntent,
-    EvidenceSource, Lens, LensWeights, MailboxError, PrincipalCommandIntent, SeedPort, SubjectKind,
+    EvidenceSource, LaneTokens, Lens, LensWeights, MailboxError, PrincipalCommandIntent, SeedPort, SubjectKind,
     VerifiedPrincipalEvidence, WorldEra, WorldPhase, WorldSnapshot,
 };
 use sha2::{Digest, Sha256};
@@ -48,6 +48,10 @@ pub(crate) struct Scale {
     pub(crate) sweep_sessions: usize,
     /// Permits one run-ahead sweep may hold at once.
     pub(crate) sweep_permits: usize,
+    /// What each background lane may spend in one post-turn window, in tokens.
+    /// Unset is unbounded: the ruled credit burn spends without a cap, and the
+    /// ledger reports.
+    pub(crate) window: LaneTokens,
 }
 
 const DEFAULT_PERSON_TARGET: u32 = 8;
@@ -81,6 +85,10 @@ impl Scale {
             seed_sessions: number(&read, "GHOSTLIGHT_BEGIN_SEED_SESSIONS", DEFAULT_SEED_SESSIONS),
             sweep_sessions: number(&read, "GHOSTLIGHT_SWEEP_SESSIONS", DEFAULT_SWEEP_SESSIONS),
             sweep_permits: number(&read, "GHOSTLIGHT_SWEEP_PERMITS", DEFAULT_SWEEP_PERMITS).max(1),
+            window: LaneTokens {
+                wave: number(&read, "GHOSTLIGHT_WINDOW_WAVE_TOKENS", u64::MAX),
+                elaboration: number(&read, "GHOSTLIGHT_WINDOW_ELABORATION_TOKENS", u64::MAX),
+            },
         }
     }
 }
@@ -902,6 +910,35 @@ pub(crate) mod tests {
                 .find(|request| prompt_text(request).contains(NOTE))
         })
         .await;
+        // The sweep spent in its own post-turn window of the timeline's ledger,
+        // in the elaboration lane alone: the request on the wire holds its bound.
+        let window = ghostlight::RunId::new(&format!("window-{}", host.world.snapshot().await.unwrap().revision)).unwrap();
+        let spent = host.background.lane_spent(&window).unwrap();
+        assert!(spent.elaboration > 0, "the window reserved the elaborator's call");
+        assert_eq!(spent.wave, 0);
+    }
+
+    /// A window whose elaboration allowance is nothing holds no elaborator call:
+    /// the sweep is refused at the window's port, before a provider is called,
+    /// and the lane's ledger stays empty.
+    #[tokio::test]
+    async fn an_exhausted_elaboration_allowance_refuses_the_sweep_before_the_provider() {
+        let mut rig = deferred_rig();
+        rig.scale = Arc::new(Scale { window: LaneTokens { wave: u64::MAX, elaboration: 0 }, ..(*rig.scale).clone() });
+        let begun = begin_vault(&rig, Uuid::new_v4()).await;
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
+        rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
+        eventually(async || {
+            let world = host.world.snapshot().await.unwrap();
+            (world.phase == WorldPhase::Active && rig.status(&begun.timeline).await.is_none()).then_some(())
+        })
+        .await;
+        eventually(async || rig.port.seen_requests().into_iter().skip(2).find(|request| prompt_text(request).contains(NOTE))).await;
+        let revision = host.world.snapshot().await.unwrap().revision;
+        let window = ghostlight::RunId::new(&format!("window-{revision}")).unwrap();
+        assert_eq!(host.background.lane_spent(&window).unwrap(), LaneTokens { wave: 0, elaboration: 0 });
     }
 
     /// Genesis stands the player at the commons, which no seed populates: a

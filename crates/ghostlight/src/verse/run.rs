@@ -22,10 +22,10 @@
 //! A run starts only when it is invoked: nothing here waits, schedules or
 //! repeats.
 
-use super::calls::{RecordingInferencePort, canonical};
+use super::calls::{RecordingInferencePort, WaveSpend, canonical};
 use crate::cover::TickIndex;
 use crate::wave::{
-    FrozenCell, Focus, GestaltKnobs, GestaltKnobsError, Refusal, RefusalReason, UnattributedCall,
+    Deferral, FrozenCell, Focus, GestaltKnobs, GestaltKnobsError, Refusal, RefusalReason, UnattributedCall,
     WaveClock, WaveOutcome, WaveStop, plan_wave, run_frozen_cells,
 };
 use crate::{
@@ -43,12 +43,16 @@ use thiserror::Error;
 pub const RUN_RECORD_SCHEMA: &str = "ghostlight.verse_run.v2";
 const RUN_ROW: &str = "verse_run.v2";
 /// The tick document's schema.
-pub const TICK_RECORD_SCHEMA: &str = "ghostlight.verse_tick.v2";
-const TICK_ROW: &str = "verse_tick.v2";
-/// The schemas the knobs replaced the flat cover budget under. No store holding
-/// one is read: the verse store has never held a live run, so there is no
-/// migration, and a v1 row is refused by name.
-const RETIRED_SCHEMAS: [&str; 2] = ["ghostlight.verse_run.v1", "ghostlight.verse_tick.v1"];
+pub const TICK_RECORD_SCHEMA: &str = "ghostlight.verse_tick.v3";
+const TICK_ROW: &str = "verse_tick.v3";
+/// The schemas later ones replaced. No store holding one is read: the verse store
+/// has never held a live run, so there is no migration, and a retired row is
+/// refused by name.
+const RETIRED_SCHEMAS: [&str; 3] = [
+    "ghostlight.verse_run.v1",
+    "ghostlight.verse_tick.v1",
+    "ghostlight.verse_tick.v2",
+];
 const CLOCK_NAMESPACE: &str = "ghostlight.verse.clock";
 
 /// Why a run could not be recorded or started. Every variant names a kind of
@@ -149,7 +153,7 @@ pub enum TickClose {
     World,
 }
 
-/// What a tick decided when it opened. Document `ghostlight.verse_tick.v2`,
+/// What a tick decided when it opened. Document `ghostlight.verse_tick.v3`,
 /// keyed (world, ordinal). Written once before the tick's first cell, closed
 /// once, never reopened or deleted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +166,10 @@ pub struct VerseTick {
     pub knobs: RecordedKnobs,
     pub oversubscribed: bool,
     pub cells: Vec<FrozenCell>,
+    /// The nodes the plan left out, with why: not due, or past the node-turn
+    /// bound. Written with the cells so a resumed tick reports what its wave
+    /// left out, not what a re-plan would.
+    pub deferred: Vec<(NodeId, Deferral)>,
     pub opened_by_run: u64,
     pub closed: Option<TickClose>,
 }
@@ -214,6 +222,13 @@ pub struct NodeReport {
     pub spent: u64,
 }
 
+/// A node that took no turn, or not all of it, as the operator reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredNode {
+    pub label: String,
+    pub reason: Deferral,
+}
+
 /// A tick as the operator reads it, including the one a run ended inside.
 #[derive(Clone, Debug)]
 pub struct TickReport {
@@ -223,6 +238,11 @@ pub struct TickReport {
     /// The labels of the subjects the checkpoint's refusals name, from the
     /// snapshot the tick opened on.
     pub labels: BTreeMap<SubjectId, String>,
+    /// What this invocation's calls for the tick's cells cost, by lane and node.
+    pub spend: WaveSpend,
+    /// Nodes that took no turn this tick, and why: the plan left them out, or
+    /// the window's allowance ran out first.
+    pub deferred: Vec<DeferredNode>,
     pub spent: u64,
     pub remaining: u64,
 }
@@ -303,6 +323,21 @@ impl std::fmt::Display for TickReport {
         }
         for call in &checkpoint.unattributed {
             writeln!(f, "  note: cell {} call names no handle: tool {:?}", call.cell, call.tool)?;
+        }
+        for (reason, name) in [
+            (Deferral::NotDue, "not due"),
+            (Deferral::OverBound, "over the node-turn bound"),
+            (Deferral::Allowance, "past the allowance"),
+        ] {
+            let labels: Vec<&str> = self
+                .deferred
+                .iter()
+                .filter(|node| node.reason == reason)
+                .map(|node| node.label.as_str())
+                .collect();
+            if !labels.is_empty() {
+                writeln!(f, "  deferred ({name}): {}", labels.join(", "))?;
+            }
         }
         writeln!(
             f,
@@ -784,7 +819,7 @@ where
         return (TickEnd::Open(failed("run_store")), None);
     };
 
-    let outcome = run_frozen_cells(mailbox, runner, index, &tick.cells, || port.spent()).await;
+    let outcome = run_frozen_cells(mailbox, runner, index, &tick.cells).await;
     let mut open = outcome.stop.map(status_of);
 
     // The act listing is the tick's report to the operator: a tick whose log
@@ -794,6 +829,20 @@ where
         None => {
             open = Some(failed("operator_log_unavailable"));
             Vec::new()
+        }
+    };
+
+    // So is a tick whose calls cannot be read back: its nodes' spend is the
+    // report's, and the ledger and the world must agree before time moves.
+    let spend = match port
+        .records()
+        .ok()
+        .and_then(|records| WaveSpend::of(&records, world, index, &tick.cells).ok())
+    {
+        Some(spend) => spend,
+        None => {
+            open = Some(failed("call_records_unavailable"));
+            WaveSpend::default()
         }
     };
 
@@ -840,7 +889,9 @@ where
         })
         .collect();
     let report = TickReport {
-        nodes: node_reports(&tick.cells, &outcome, acts, &snapshot, &hierarchy),
+        nodes: node_reports(&tick.cells, &outcome, acts, &spend, &snapshot, &hierarchy),
+        deferred: deferred_nodes(&tick, &outcome, &snapshot, &hierarchy),
+        spend,
         checkpoint,
         labels,
         spent,
@@ -857,6 +908,7 @@ fn node_reports(
     frozen: &[FrozenCell],
     outcome: &WaveOutcome,
     acts: Vec<OperatorEvent>,
+    spend: &WaveSpend,
     snapshot: &WorldSnapshot,
     hierarchy: &Hierarchy,
 ) -> Vec<NodeReport> {
@@ -881,7 +933,11 @@ fn node_reports(
                 distance: Some(*distance),
                 acts: Vec::new(),
                 refusals: ran.map(|ran| ran.refusals.clone()).unwrap_or_default(),
-                spent: ran.map_or(0, |ran| ran.spent),
+                spent: spend
+                    .nodes
+                    .iter()
+                    .find(|spent| spent.node == *node)
+                    .map_or(0, |spent| spent.charged),
             }
         })
         .collect();
@@ -912,6 +968,39 @@ fn node_reports(
         });
     }
     kept
+}
+
+/// The nodes of the tick that took no turn: the plan's deferrals, frozen with
+/// the tick, and, when the run stopped on its allowance, the nodes it never
+/// reached and the one it stopped inside. A fault stop defers nothing.
+fn deferred_nodes(
+    tick: &VerseTick,
+    outcome: &WaveOutcome,
+    snapshot: &WorldSnapshot,
+    hierarchy: &Hierarchy,
+) -> Vec<DeferredNode> {
+    let mut deferred: Vec<(NodeId, Deferral)> = tick.deferred.clone();
+    if outcome.stop == Some(WaveStop::Budget) {
+        let entered: Vec<NodeId> = outcome.nodes.iter().map(|node| node.node).collect();
+        let stopped_in = entered.last().copied();
+        let mut seen: Vec<NodeId> = Vec::new();
+        for cell in &tick.cells {
+            if seen.contains(&cell.node) {
+                continue;
+            }
+            seen.push(cell.node);
+            if !entered.contains(&cell.node) || Some(cell.node) == stopped_in {
+                deferred.push((cell.node, Deferral::Allowance));
+            }
+        }
+    }
+    deferred
+        .into_iter()
+        .map(|(node, reason)| DeferredNode {
+            label: node_label(node, snapshot, hierarchy),
+            reason,
+        })
+        .collect()
 }
 
 /// What the operator calls a node: its anchor's label in the snapshot, `world`
@@ -996,6 +1085,7 @@ fn open_or_find(
         knobs: RecordedKnobs::of(&config.knobs),
         oversubscribed: wave.turns.iter().any(|turn| turn.oversubscribed),
         cells: wave.frozen(),
+        deferred: wave.deferred,
         opened_by_run: sequence,
         closed: None,
     };
