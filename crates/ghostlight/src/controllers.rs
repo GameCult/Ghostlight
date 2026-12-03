@@ -3283,6 +3283,20 @@ impl ControllerRunner {
         })
     }
 
+    /// This runner's decision lanes over another inference port: the port of a
+    /// window whose ledger the calls reserve in. The mailbox, the work store and
+    /// the models are this runner's own, so a wave run through it resumes the
+    /// same controller-work rows.
+    pub fn through(&self, inference: Arc<dyn InferencePort>) -> Self {
+        Self {
+            mailbox: self.mailbox.clone(),
+            elaboration: self.elaboration.clone(),
+            inference,
+            work: Arc::clone(&self.work),
+            models: self.models.clone(),
+        }
+    }
+
     /// The authoring lane, over the mailbox the decision lanes use, reading the
     /// evidence the caller's timeline is bound to and calling the provider only
     /// through `inference`: the port of the window the sweep spends in. A world

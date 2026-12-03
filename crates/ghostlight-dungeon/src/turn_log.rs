@@ -105,6 +105,11 @@ impl TurnLog {
         Ok(Self { store, entries })
     }
 
+    /// The `seq` of the newest entry; 0 for an empty log.
+    pub(crate) fn last_seq(&self) -> u64 {
+        self.entries.len() as u64
+    }
+
     pub(crate) fn contains(&self, seq: u64) -> bool {
         seq >= 1 && seq <= self.entries.len() as u64
     }
@@ -199,8 +204,10 @@ mod tests {
         let path = directory.path().join("turn-log-v1.cc");
         {
             let mut log = TurnLog::open(&path).unwrap();
+            assert_eq!(log.last_seq(), 0);
             for n in 1..=5 {
                 assert_eq!(log.record(new(&format!("t{n}"), 1, &format!("say {n}"))).unwrap(), Some(n));
+                assert_eq!(log.last_seq(), n);
             }
             assert_eq!(log.record(new("t3", 1, "say 3 again")).unwrap(), None, "a recorded submission is never rewritten");
             let newest = log.page(None, 2);

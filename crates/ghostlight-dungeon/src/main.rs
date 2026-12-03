@@ -20,6 +20,7 @@ mod timelines;
 mod turn_log;
 mod vaults;
 mod verbs;
+mod waves;
 
 use anyhow::bail;
 use std::path::PathBuf;

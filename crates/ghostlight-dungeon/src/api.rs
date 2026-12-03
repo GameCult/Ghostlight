@@ -10,6 +10,7 @@ use crate::{
     begin::{BeginRequest, begin},
     catalog::SeedStatus,
     run_ahead::{evidence_of, run_ahead},
+    waves::run_waves,
     play::{Admission, OpenQuestion, PlayError, PlayRequest, PlayTurnState, PlayTurnView},
     runtime::AppState,
 };
@@ -430,17 +431,19 @@ async fn play(
             tracing::warn!(%error, ?turn_id, "a play turn ended in error");
         }
         let _ = spawned.changes.send(());
-        // The turn is closed: answer some of the world's deficit ahead of play.
+        // The turn is closed: the world moves on what the clock made due, and
+        // then answers some of its deficit ahead of play.
         let closed = ran.is_ok()
             && spawned
                 .play
                 .current_turn_view()
                 .await
                 .is_some_and(|view| view.state == PlayTurnState::Closed);
-        if closed
-            && let Some(evidence) = evidence_of(&state.catalog, state.vaults.as_ref(), &spawned, &timeline).await
-        {
-            run_ahead(&spawned, evidence, &state.scale).await;
+        if closed {
+            run_waves(&spawned, &state.scale, spawned.play.last_logged().await).await;
+            if let Some(evidence) = evidence_of(&state.catalog, state.vaults.as_ref(), &spawned, &timeline).await {
+                run_ahead(&spawned, evidence, &state.scale).await;
+            }
         }
     });
     reply(StatusCode::ACCEPTED, json!({"outcome": "accepted"}))
@@ -1333,6 +1336,74 @@ mod tests {
 
     /// A turn that closes runs the world ahead; a turn that stops to ask the
     /// player does not.
+    /// The route's own wiring of the world wave: the DM declares a Warden and
+    /// lets a day pass, the closed turn runs a wave over it, and the next
+    /// turn's opening view says what moved.
+    #[tokio::test]
+    async fn a_closed_turn_moves_the_world_and_the_next_view_says_so() {
+        let ids = |world: &ghostlight::WorldSnapshot| {
+            let speak = world.affordances.iter().find(|entry| entry.entry.kind.0 == "speak").unwrap().id;
+            let player = world.subjects.iter().find(|subject| subject.human_controller.as_ref() == Some(&world.owner)).unwrap();
+            (serde_json::to_value(speak).unwrap(), serde_json::to_value(world.place_of(player.id).unwrap()).unwrap())
+        };
+        let app = app(vec![], &["alice"]).await;
+        let cookie = app.cookies[0].clone();
+        let timeline = begin_one(&app, &cookie).await;
+        let host = app.state.timelines.host(&timeline).await.unwrap();
+        let (speak, place) = ids(&host.world.snapshot().await.unwrap());
+        app.rig.port.push(Ok(output(
+            "r0",
+            vec![
+                call_event(
+                    "c0",
+                    "declare_subject",
+                    json!({
+                        "handle": "warden",
+                        "label": "Warden",
+                        "kind": "institution",
+                        "controller": {"type": "operational_agent"},
+                        "affordances": [{"ref": "existing", "value": speak}],
+                        "position": {"ref": "existing", "value": place},
+                    }),
+                ),
+                call_event("c1", "advance_time", json!({"minutes": 400})),
+                call_event("c2", END_TURN_TOOL, json!({})),
+            ],
+        )));
+        app.rig.port.push(Ok(output("proj-0", vec![text_event("A day passes.")])));
+        app.rig.port.push(Ok(output("w0", vec![call_event("act", "speak", json!({"text": "The gate holds."}))])));
+        let (status, body) = play_text(&app, &cookie, &timeline, "I wait out the day.", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled_turn(&app, &cookie, &timeline).await;
+        let wave = eventually(async || host.waves.lock().await.wave(1).filter(|wave| wave.report.is_some())).await;
+        assert_eq!(wave.opened_now, 400, "the wave planned over the clock the DM left");
+        assert_eq!(host.world.snapshot().await.unwrap().now.0, 400, "and left it where it was");
+
+        app.rig.port.push(Ok(output(
+            "r1",
+            vec![call_event("c3", "advance_time", json!({"minutes": 100})), call_event("c4", END_TURN_TOOL, json!({}))],
+        )));
+        app.rig.port.push(Ok(output("proj-1", vec![text_event("Nothing stirs.")])));
+        app.rig.port.push(Ok(output("w1", vec![call_event("act", "speak", json!({"text": "The gate still holds."}))])));
+        let (status, body) = play_text(&app, &cookie, &timeline, "I wait again.", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled_turn(&app, &cookie, &timeline).await;
+        let opening = app
+            .rig
+            .port
+            .seen_requests()
+            .iter()
+            .map(|request| serde_json::to_string(request).unwrap())
+            .find(|text| text.contains("I wait again."))
+            .expect("the second turn asked the model");
+        assert!(opening.contains("Off-screen since your last turn") && opening.contains("The gate holds."), "{opening}");
+        // A wave is named by the closed turn that followed it: the second
+        // turn's wave is the second entry of the log, not the first.
+        let second = eventually(async || host.waves.lock().await.wave(2).filter(|wave| wave.report.is_some())).await;
+        assert_eq!(second.opened_now, 500);
+        assert!(second.report.unwrap().nodes[0].acts[0].contains("The gate still holds."));
+    }
+
     #[tokio::test]
     async fn only_a_closed_turn_runs_the_world_ahead() {
         let app = app_over(deferred_rig(), &["alice"]).await;

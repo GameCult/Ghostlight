@@ -33,7 +33,7 @@ pub(crate) async fn run_ahead(host: &TimelineHost, evidence: Arc<dyn EvidenceSou
             return;
         }
     };
-    let window = match host.window(&world, scale.window) {
+    let window = match host.window(world.revision, &world, scale.window) {
         Ok(window) => Arc::new(window),
         Err(error) => {
             tracing::warn!(%error, "run-ahead could not open its window");
@@ -51,7 +51,7 @@ pub(crate) async fn run_ahead(host: &TimelineHost, evidence: Arc<dyn EvidenceSou
 /// stands in. A world with no placed player has no focus, and its sweep keeps
 /// the kernel's order. The timeline's standing focus joins this when the DM
 /// can set one (`dm-gestalt-knobs`).
-fn focus_of(world: &WorldSnapshot) -> Focus {
+pub(crate) fn focus_of(world: &WorldSnapshot) -> Focus {
     let places = world
         .subjects
         .iter()

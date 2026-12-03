@@ -8,6 +8,7 @@ use crate::{
     catalog::timeline_directory_name,
     play::PlayTable,
     state_layout::prepare_timeline_directory,
+    waves::{WaveLog, WaveStore},
 };
 use ghostlight::{
     CallRecordError, CallRecordStore, ControllerModels, ControllerPort, ControllerRunner,
@@ -40,21 +41,27 @@ pub(crate) struct TimelineHost {
     /// The spend ledgers of this timeline's background windows, one run each.
     /// The play turn's own calls never reach it.
     pub(crate) background: Arc<CallRecordStore>,
+    /// The world waves this timeline's closed turns planned, and what the DM
+    /// has been shown of them.
+    pub(crate) waves: WaveLog,
     inference: Arc<dyn InferencePort>,
 }
 
 impl TimelineHost {
     /// The port of the post-turn window that follows world revision
-    /// `world.revision`: the one port the background lanes call a provider
+    /// `revision`: the one port the background lanes call a provider
     /// through, reserving each call in the window's ledger first. The window's
     /// cap is its allowances together. A window at the same revision is the same
-    /// ledger, so a trigger that finds nothing changed spends no new allowance.
+    /// ledger, so a trigger that finds nothing changed spends no new allowance,
+    /// and a wave resumed after a restart reopens the ledger it opened in.
+    /// `world` is the world the window is opened over now.
     pub(crate) fn window(
         &self,
+        revision: u64,
         world: &WorldSnapshot,
         allowances: LaneTokens,
     ) -> Result<RecordingInferencePort, CallRecordError> {
-        let run = RunId::new(&format!("window-{}", world.revision))?;
+        let run = RunId::new(&format!("window-{revision}"))?;
         RecordingInferencePort::open(
             self.inference.clone(),
             self.background.clone(),
@@ -108,6 +115,9 @@ impl Timelines {
             CallRecordStore::open(directory.join("calls.cc"))
                 .context("the background call ledger could not be opened")?,
         );
+        let waves: WaveLog = Arc::new(Mutex::new(
+            WaveStore::open(directory.join("waves.cc")).context("the wave store could not be opened")?,
+        ));
         let controllers = ControllerRunner::open(
             world.clone(),
             self.shared.inference.clone(),
@@ -127,7 +137,8 @@ impl Timelines {
             self.shared.play_model.clone(),
             self.shared.permits.clone(),
             directory.join("play-turn-v1.cc"),
-        )?;
+        )?
+        .with_waves(waves.clone());
         let (changes, _) = broadcast::channel(16);
         let host = Arc::new(TimelineHost {
             world,
@@ -136,6 +147,7 @@ impl Timelines {
             changes,
             sweeping: Mutex::new(()),
             background,
+            waves,
             inference: self.shared.inference.clone(),
         });
         hosts.insert(id.to_owned(), host.clone());
