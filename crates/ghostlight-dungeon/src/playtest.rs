@@ -42,6 +42,10 @@ use std::{
 use tokio::sync::{Mutex, mpsc};
 use tower::ServiceExt;
 
+// A sibling file, not a subdirectory: two api tests read every entry of src/ as a file.
+#[path = "playtest_atlas.rs"]
+mod atlas;
+
 const PLAN_JSON: &str = include_str!("../playtest/plan.json");
 const HISTORY_IN_PROMPT: usize = 12;
 const CRITIC_CHUNK: usize = 10;
@@ -1152,6 +1156,56 @@ fn render_index(plan: &Plan, outcomes: &[WorldOutcome], total: &BTreeMap<String,
 
 /// Plays the selected worlds in parallel, writes every report and the index,
 /// and returns the dated output directory.
+/// What every harness run stands on: the imported vault snapshots, the one
+/// counting port over the connector, and the signed-in test sessions.
+pub(super) struct Harness {
+    pub(super) global: Arc<CountingPort>,
+    pub(super) state: AppState,
+    pub(super) router: Router,
+    pub(super) cookies: Vec<String>,
+    /// What each vault import reported, one line per profile.
+    pub(super) imports: Vec<String>,
+}
+
+/// Opens a run's state under `root/state`: imports `vaults`, counts every
+/// inference the lanes make, and signs in one session per account. `wrap`
+/// decorates the counted port before the lanes see it.
+pub(super) fn open_harness(
+    root: &Path,
+    vaults: &[&str],
+    scale: Scale,
+    accounts: &[String],
+    wrap: impl FnOnce(Arc<dyn InferencePort>) -> Arc<dyn InferencePort>,
+) -> anyhow::Result<Harness> {
+    let state_root = root.join("state");
+    std::fs::create_dir_all(&state_root)?;
+    prepare_admitted_state_layout(&state_root)?;
+    let mut imports = Vec::new();
+    for vault in vaults {
+        let line = crate::vaults::import(&state_root, vault)?;
+        println!("import {line}");
+        imports.push(line);
+    }
+    let shared = open_shared()?;
+    let global = CountingPort::new(shared.inference.clone());
+    let shared = Shared { inference: wrap(global.clone()), ..shared };
+    let (fatal, _fatal_events) = mpsc::unbounded_channel();
+    let timelines = Arc::new(Timelines::new(state_root.clone(), shared, fatal));
+    let catalog = Arc::new(Mutex::new(Catalog::open(state_root.join("catalog.cc"))?));
+    let account_refs: Vec<&str> = accounts.iter().map(String::as_str).collect();
+    let (state, cookies, _assembled_fatal) = assemble(
+        &state_root,
+        catalog,
+        timelines,
+        Arc::new(scale),
+        Arc::new(SnapshotVaults::new(&state_root)),
+        Arc::new(HeimdallClient::fixture()),
+        &account_refs,
+    );
+    let router = service_router(state.clone());
+    Ok(Harness { global, state, router, cookies, imports })
+}
+
 pub(crate) async fn run(options: Options) -> anyhow::Result<PathBuf> {
     let mut plan = match &options.plan {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?).context("the plan file did not parse")?,
@@ -1170,33 +1224,12 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<PathBuf> {
     let wall = Duration::from_secs(options.wall_minutes.unwrap_or(plan.wall_minutes) * 60);
     let stamp = options.stamp.clone().unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H%MZ").to_string());
     let root = options.out.join(stamp);
-    std::fs::create_dir_all(root.join("state"))?;
+    std::fs::create_dir_all(&root)?;
     let root = std::fs::canonicalize(&root)?;
-    let state_root = root.join("state");
-    prepare_admitted_state_layout(&state_root)?;
-    let vaults: BTreeSet<&str> = plan.worlds.iter().map(|world| world.vault.as_str()).collect();
-    for vault in vaults {
-        println!("import {}", crate::vaults::import(&state_root, vault)?);
-    }
-
-    let shared = open_shared()?;
-    let global = CountingPort::new(shared.inference.clone());
-    let shared = Shared { inference: global.clone(), ..shared };
-    let (fatal, _fatal_events) = mpsc::unbounded_channel();
-    let timelines = Arc::new(Timelines::new(state_root.clone(), shared, fatal));
-    let catalog = Arc::new(Mutex::new(Catalog::open(state_root.join("catalog.cc"))?));
     let accounts: Vec<String> = plan.worlds.iter().map(|world| format!("playtest-{}", world.id)).collect();
-    let account_refs: Vec<&str> = accounts.iter().map(String::as_str).collect();
-    let (state, cookies, _assembled_fatal) = assemble(
-        &state_root,
-        catalog,
-        timelines,
-        Arc::new(Scale::from_env()),
-        Arc::new(SnapshotVaults::new(&state_root)),
-        Arc::new(HeimdallClient::fixture()),
-        &account_refs,
-    );
-    let router = service_router(state.clone());
+    let vaults: BTreeSet<&str> = plan.worlds.iter().map(|world| world.vault.as_str()).collect();
+    let vaults: Vec<&str> = vaults.into_iter().collect();
+    let Harness { global, state, router, cookies, .. } = open_harness(&root, &vaults, Scale::from_env(), &accounts, |port| port)?;
     let run = Arc::new(Run {
         plan: plan.clone(),
         turns,
