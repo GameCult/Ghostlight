@@ -176,8 +176,9 @@ spelled by key removal, and three operations (`advance`, `reduce`,
 `resolve`). `order_opportunities` is total: pressure, then time since last
 opportunity, then `SubjectId`. `derive_boundaries` is pure over state and
 yields `CausalBoundary::{UnelaboratedDestination, MissingStructure}` with a
-`BoundaryDigest` over structure only, never the clock; `IndividuationRequired`
-and `PolityInCausalRange` are representable and not yet derived.
+`BoundaryDigest` over structure only, never the clock. Depth demand is a
+separate derivation, `derive_hunger` in `coverage.rs`, read from
+`WorldSnapshot::hunger`.
 `derive_scale_deficit` reads the write-once `WorldScaleIntent` set at genesis
 and counts every subject in exactly one jurisdiction row (`Uncovered` for a
 subject under no root, placed or not). In Active, a patch
@@ -647,8 +648,8 @@ commitment creates or advances `Pressure`. Unresolved pressure on a subject
 becomes that subject's next decision opportunity. That is the whole internal
 flow: obligation → pressure → opportunity, propagating along typed relations
 with no narrator and no wave planner. A population slice under enough pressure
-with no person-shaped subject to bear it derives an `IndividuationRequired`
-boundary.
+with no person-shaped subject to bear it is a design intent; no boundary
+derives it yet.
 
 An institution that also needs a person-shaped public voice gets a separate
 `NarrativePersona` controller on a person subject bound by `Selection`. Two
@@ -663,8 +664,6 @@ authored seed request opens a scope. Both are answered by the same patch.
 ```text
 CausalBoundary
   UnelaboratedDestination { route, place, scope }
-  PolityInCausalRange     { subject, scope }
-  IndividuationRequired   { population, scope }
   MissingStructure        { subject, key, scope }   // a commitment has no authority,
                                         //   channel, or redress path that could resolve it
 
@@ -820,8 +819,6 @@ consumer's concept enters this vocabulary. The Session Zero design
   (distance for `ByDistance`), then by the kernel's boundary order. A session's
   confinement ground is the place subtree of the demand it answers. Under a
   rule that reads positions, a subject moving changes demand without a commit.
-  `IndividuationRequired` derives for a population whose place's level asks
-  for persons.
 - **Sessions.** Up to the caller's elaboration ceiling run at once (L1, in
   Active). Running in Draft and answering the head of rule-driven demand are
   not implemented (L3). Each world binds one evidence source, which every
@@ -856,8 +853,7 @@ none of which is a second identity layer:
    budget, giving singleton cells to the highest-pressure and highest-debt
    subjects and grouping the rest by adjacency. The cover is derived and
    disposable; the kernel never sees it. Populations and institutions are
-   subjects in their own right, and `IndividuationRequired` still fires when
-   a pressure needs a person no slice can bear.
+   subjects in their own right.
 2. **Zero-inference motion.** `Time.advance` applies every due clock
    deterministically: a `Routine` commitment whose preconditions hold
    auto-fulfills, so ordinary life proceeds for unattended subjects; an
@@ -1030,8 +1026,6 @@ Beyond the existing kernel proofs, focused tests must prove:
 
 12. A defaulted commitment advances pressure on its subject; the subject then
     derives an opportunity; a place, resource, fact, or channel never does.
-13. A population slice under pressure with no person to bear it derives
-    `IndividuationRequired`, and answering it clears exactly that boundary.
 
 **Elaboration**
 

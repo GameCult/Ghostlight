@@ -44,8 +44,7 @@ under a hard token cap, then nightly under a monthly cap), `grouped-record-and-c
   structure is typed: offices with incumbents (`selection`, `lib.rs:921`),
   authority grants over a subject or a place subtree (`authority`, `lib.rs:915`,
   `patch.rs AuthorityTarget`). Places form a containment tree. There is no
-  population membership (`CausalBoundary::IndividuationRequired` is "declared,
-  never derived", `lib.rs:4358`).
+  population membership.
 - **The flat cover.** `cover.rs` partitions every active opportunity into
   Singleton and Group cells under `CoverBudget {cells, constituent_cap,
   urgency_slots}`, with a rotation window that guarantees every subject a
@@ -393,6 +392,126 @@ next view says "nothing stirred" at it.
 A wave gives no turn to a subject standing in the player's place: the room is
 the DM's `react`. The DM's focus on an institution opens its node for waves;
 the elaborator's claim order reads only the places.
+
+## Demand for depth: lens hunger (pass `depth-demand-map`)
+
+Cut specs, questions, research and ideas are in the mind:
+`huginn pass ghostlight-verse depth-demand-map`.
+
+### Why
+
+Operator, 2026-12-03: "Each elaborator needs a heuristic measure of how much its
+goal is being met in the setting. If the nations aren't defined, that should
+have the elaborator that cares about that bouncing in its seat."
+
+The Zyphos atlas run (2026-12-03T0433Z, $17.85) committed 35 patches and grew
+nothing: no place, subject, route or fact. The machine has two sources of
+demand, and both are closure demands. `MissingStructure` asks that a promise be
+enforceable; the scale deficit asks for a headcount. Once those hold, the
+world is "done". Nothing owns *resolution*: no derived quantity says that a
+realm with no polities, an institution with no offices, or a district with no
+traditions is thin. The seed instructions paper over this by ordering every
+subject to hold an obligation "because a goal ... derives no boundary for the
+world's Active elaborator to answer" (`elaboration.rs:1821`): a compensator
+that manufactures closure work so the elaborator has something to do.
+
+### Shape
+
+- **Demand node.** Every place with a declared scale, and every institution.
+  A place declares a scale: `realm > region > district > site > room`; a
+  child is strictly finer than its container (kernel check). An institution
+  takes the scale of the innermost place it holds a grant over, else its
+  seat's, else `site`.
+- **Coverage.** For each lens, a pure kernel function counts typed structure in
+  a node's scope (the place's direct occupants, contents and seated
+  institutions; the institution, its homed members and the places it governs),
+  and, for a lens with no typed signature (Numen), `lens_work`: the number of
+  admitted patches that answered that lens at that node and wrote inside its
+  scope. Structural counts, never meaning. Every fact standing counts:
+  invented lore is typed state, and its standing (Claimed, Canonical, Ruled)
+  stays visible so canon and interpretation can be told apart (operator ruling
+  `depth-invented-lore-answer`).
+- **Profile.** A target per (lens, scale), the world's detail profile
+  (`DetailProfile`), held as world intent beside `scale_intent` and
+  `lens_weights`. Genesis writes it: the kernel's default table unless Begin or
+  the atlas passes another (`CreateWorld::detail_profile`); only an owner act
+  changes it later (ruling `depth-profile-owner-answer`; that act is not yet
+  a command).
+  `room` wants almost nothing; `realm` wants polities, trade, rivalry.
+- **Hunger.** `shortfall = target - covered`, derived in `snapshot` as
+  `hunger` rows. A world whose lens weight is zero has no hunger for it.
+- **Answer.** `PatchAnswer::Hunger { node, lens }`. The kernel admits it when
+  the row is derived with a shortfall and the author's ground covers the
+  node; the commit must strictly raise that lens's coverage at that node.
+- **Claim score.** `shortfall / target x lens weight x focus falloff`, inside
+  the elaboration allowance. Focus falloff is a step by hops from focus
+  (containment both ways, open routes, hierarchy parent), cut at the DM's
+  `elaboration_reach` knob. No focus (atlas, verse) means every node at
+  falloff 1, coarse scales first: the world fills top-down.
+- **Lens is derived.** A hunger session's lens is the row's lens. The random
+  lens draw is deleted. `MissingStructure` is answered under Charter, a dead
+  end under Patina.
+
+The recursion: Charter hungers at an empty realm; its patch declares a nation
+(an institution with a grant over a new region). The region and the nation are
+new nodes with zero coverage, so Charter hungers for the nation's parliament,
+Ember and Veil for intrigue in it, Patina for its pointless traditions.
+Convergence: every node's targets are finite, every new place is strictly
+finer, and `room` targets are near zero, so total demand is bounded by the
+profile. Spend is bounded separately by the allowance and the reach knob.
+
+### Status
+
+Landed in the kernel (cut `lens-hunger-kernel`): place scales and the fineness
+rule, the eight coverage measures (`coverage.rs`), `WorldSnapshot::hunger`,
+`PatchAnswer::Hunger` with strict-progress admission, the genesis-written
+profile, and the deletion of the two never-derived boundaries and the seed's
+obligation sentence. Not yet landed: elaborator claims of hunger, claim score,
+the lens draw's deletion, the owner act that replaces the profile.
+
+### What it replaces
+
+- Hunger replaces the scale deficit as the Active elaborator's claim source.
+  The deficit stays only as the Draft seed's termination.
+- `MissingStructure` and `UnelaboratedDestination` stay as closure repairs,
+  claimed ahead of hunger at equal focus. The seed stops manufacturing them.
+- `PolityInCausalRange` and `IndividuationRequired` (declared, never derived)
+  are deleted.
+
+### Invariants
+
+- **D1 `demand-is-derived`.** Hunger rows are a pure function of world state
+  (structure, `lens_work`, detail profile, lens weights). Focus, knobs and
+  ledgers never enter it (G1).
+- **D2 `structural-measures`.** A coverage count reads typed components only;
+  no model or text predicate decides whether something counts.
+- **D3 `strict-progress`.** A hunger commit raises its own (node, lens)
+  coverage or is refused `AnswerNotSatisfied`.
+- **D4 `finer-children`.** A place declared inside a scaled place has a
+  strictly finer scale; `room` contains no scaled place.
+- **D5 `bounded-demand`.** Sum of targets over a world is finite given the
+  profile; a world whose nodes all meet their targets derives no hunger.
+- **D6 `one-demand-owner`.** No prompt text asks for structure the kernel does
+  not derive as demand.
+
+### Authority map
+
+- Owner: the kernel's `derive_hunger` (new `coverage.rs`), beside
+  `derive_scale_deficit`.
+- Inputs: places and scales, subjects, positions, `derive_hierarchy` homes,
+  selection, authority, redress, commitments, pressures, knowledge, channels,
+  holdings, dependencies, affordance grants, persona material, `lens_work`,
+  detail profile, lens weights.
+- Outputs: `WorldSnapshot::hunger`; admission's satisfaction check.
+- Derived state: hunger rows (snapshot-only); claim scores (sweep-only);
+  session lens (derived from the answer, persisted as today).
+- Forbidden writers: prompt rules demanding structure (the seed's
+  obligation sentence); the lens draw; any per-run demand cache; a model
+  choosing what to deepen.
+- Shared paths: Dungeon run-ahead, the atlas run and the verse all claim
+  through `demand_entries` over the same snapshot rows.
+- Deletion line: the seed compensator sentence, `lens::draw`, the two
+  never-derived boundary variants, Active deficit claims.
 
 ## Cut sequence
 
