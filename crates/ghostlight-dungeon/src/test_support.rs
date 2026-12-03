@@ -10,6 +10,10 @@ use crate::{
     runtime::AppState,
     timelines::Timelines,
 };
+/// The one neutral model id every test lane runs on: ids are opaque exact
+/// strings, so no fixture names a provider or tier.
+pub(crate) const TEST_LANE_MODEL: &str = "test/lane-a";
+
 use chrono::Utc;
 use ghostlight::{
     InferenceFault, InferenceOutput, InferencePort, InferenceRequest, PreparedInference,
@@ -159,7 +163,7 @@ mod tests {
         let request = InferenceRequest::play(
             ghostlight::CommandId::new(),
             0,
-            "claude-opus-5-5",
+            TEST_LANE_MODEL,
             "be brief",
             vec![],
             vec![],
@@ -168,6 +172,6 @@ mod tests {
         .unwrap();
         let prepared = port.prepare(request).unwrap();
         let seen = serde_json::to_value(&prepared).unwrap();
-        assert_eq!(model_of(&seen).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(model_of(&seen).as_deref(), Some(TEST_LANE_MODEL));
     }
 }

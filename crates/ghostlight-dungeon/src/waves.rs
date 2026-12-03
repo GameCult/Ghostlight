@@ -445,11 +445,11 @@ pub(crate) mod tests {
 
     fn models() -> ControllerModels {
         ControllerModels {
-            projector: "claude-sonnet-5-5".into(),
-            persona: "claude-sonnet-5-5".into(),
-            interpreter: "claude-haiku-5-5".into(),
-            operational_agent: "claude-haiku-5-5".into(),
-            elaborator: "claude-sonnet-5-5".into(),
+            projector: crate::test_support::TEST_LANE_MODEL.into(),
+            persona: crate::test_support::TEST_LANE_MODEL.into(),
+            interpreter: crate::test_support::TEST_LANE_MODEL.into(),
+            operational_agent: crate::test_support::TEST_LANE_MODEL.into(),
+            elaborator: crate::test_support::TEST_LANE_MODEL.into(),
         }
     }
 
@@ -587,7 +587,7 @@ pub(crate) mod tests {
                 Shared {
                     inference,
                     models: models(),
-                    play_model: "claude-sonnet-5-5".into(),
+                    play_model: crate::test_support::TEST_LANE_MODEL.into(),
                     permits: Arc::new(Semaphore::new(2)),
                 },
                 fatal,
