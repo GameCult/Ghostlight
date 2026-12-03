@@ -18789,7 +18789,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             models().elaborator,
         );
         elaborator
-            .sweep(Arc::new(tokio::sync::Semaphore::new(1)), usize::MAX)
+            .sweep(Arc::new(tokio::sync::Semaphore::new(1)), usize::MAX, &Focus::default())
             .await
             .unwrap();
         drop(elaborator);
