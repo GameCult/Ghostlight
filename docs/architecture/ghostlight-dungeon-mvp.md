@@ -511,7 +511,9 @@ draws from it yet, and runtime readiness reads it. Changing it is a restart.
 The five
 controller models are configuration too (`GHOSTLIGHT_CONTROLLER_PROJECTOR_MODEL`,
 `_PERSONA_MODEL`, `_INTERPRETER_MODEL`, `_OPERATIONAL_MODEL`,
-`_ELABORATOR_MODEL`), each with a default when absent.
+`_ELABORATOR_MODEL`, and `GHOSTLIGHT_PLAY_MODEL` for the play table), each
+required: the deployment names the exact model id and an unset lane refuses
+startup.
 
 The kernel commits one decision at a time through the mailbox. After each
 commit the planner derives a fresh queue. Parallel inference may speculate on
