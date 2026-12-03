@@ -498,7 +498,7 @@ declined to pay.
 
 ### 11. Inference routing and road follow-ups (historical)
 
-(The Agent SDK sidecar transport documented here was later removed; `RoutedInferencePort` routes prefix-claimed `local/` and `hosted/` lanes and falls through to the connector.)
+(Historical transport section removed; `RoutedInferencePort` routes prefix-claimed `local/` and `hosted/` lanes and falls through to the connector.)
 
 From run 2: the Interpreter's `speak` and `record_gap` cite the source by
 quoting it (`source_quote`), and the harness locates the quote and derives

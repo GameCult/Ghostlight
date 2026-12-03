@@ -89,7 +89,7 @@ mod tests {
     #[async_trait]
     impl InferencePort for StubPort {
         fn prepare(&self, request: InferenceRequest) -> Result<PreparedInference, InferenceFault> {
-            PreparedInference::prepare(TEST_RUNTIME, unix_ms().saturating_add(60_000), request)
+            PreparedInference::prepare(TEST_RUNTIME, unix_ms()?.saturating_add(60_000), request)
         }
 
         async fn infer(&self, _request: PreparedInference) -> Result<InferenceOutput, InferenceFault> {

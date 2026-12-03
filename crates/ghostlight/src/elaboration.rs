@@ -2541,9 +2541,7 @@ mod tests {
 
     /// A refusal keeps the conversation and restarts the draft: the rounds
     /// before it stay in view as the model's own calls, the refusal is the next
-    /// user turn, and only the calls after it are the patch. The oracle folds
-    /// to the same place, so the sidecar's answers and the evaluator's capture
-    /// cannot disagree across the boundary.
+    /// user turn, and only the calls after it are the patch.
     #[test]
     fn a_refusal_restarts_the_draft_inside_the_same_conversation() {
         let first = output(vec![
