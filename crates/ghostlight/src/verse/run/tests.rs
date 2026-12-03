@@ -3139,6 +3139,7 @@ async fn a_node_is_labelled_by_what_it_stands_on() {
             id,
             label: label.into(),
             container: None,
+            scale: None,
         })
         .collect();
     let place = NodeId::of(world, &NodeAnchor::Place(tap));

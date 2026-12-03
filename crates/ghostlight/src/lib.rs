@@ -68,6 +68,7 @@ mod clock;
 mod consumer;
 mod controllers;
 mod cover;
+mod coverage;
 mod elaboration;
 mod grammar;
 mod hierarchy;
@@ -127,6 +128,8 @@ pub use grammar::{
     RenderPath,
 };
 pub use lens::{Lens, LensWeights};
+pub use coverage::{DemandNode, DetailProfile, HungerRow};
+pub use patch::PlaceScale;
 pub use local_inference::{DEFAULT_HOSTED_MODEL_PREFIX, DEFAULT_LOCAL_MODEL_PREFIX, HostedBinding, LocalBinding};
 #[cfg(feature = "test-support")]
 pub use local_inference::open_local_port_with_timeout;
@@ -477,6 +480,10 @@ struct CreateWorld {
     /// shape, as `scale_intent` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     era: Option<WorldEra>,
+    /// The world's wanted detail per scale and lens, authored here and nowhere
+    /// else at creation; absent means the kernel's defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail_profile: Option<DetailProfile>,
 }
 
 /// The period of its lore a world is set in. Authored at genesis by the
@@ -513,6 +520,9 @@ pub struct CreateWorldIntent {
     /// The era the world is set in, or none. Pinned at genesis and never
     /// replaced.
     pub era: Option<WorldEra>,
+    /// The detail each scale wants of each lens, or none for the kernel's
+    /// defaults. Written at genesis.
+    pub detail_profile: Option<DetailProfile>,
 }
 
 /// One jurisdiction root as ingress states it. The handle is a string here and
@@ -978,6 +988,18 @@ struct WorldState {
     /// elaborator's draw and by nothing that admits. It enters `state_digest`
     /// and no `ScopePreimage`.
     lens_weights: LensWeights,
+    /// How many admitted `Hunger` answers wrote inside a node's scope, per node
+    /// and lens, ascending by `(node, lens)`. The only writer is the
+    /// `PatchAdmitted` arm; `coverage` reads it for the lens that has no typed
+    /// signature of its own. Absent from a world with none, so such a world's
+    /// state and digests are what they were before hunger existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lens_work: Vec<coverage::LensWork>,
+    /// What each scale wants of each lens, written by genesis and replaced only
+    /// by an owner act. A world on the kernel's defaults omits it, so its state
+    /// and digests are what they were before hunger existed.
+    #[serde(default, skip_serializing_if = "DetailProfile::is_default")]
+    detail_profile: DetailProfile,
     controller_assignments: BTreeMap<DecisionScope, ControllerAssignment>,
     /// What an affordance *is*. World-authored, Draft-only, written by
     /// `admit_resolved` alone.
@@ -1259,6 +1281,7 @@ pub struct PlaceSnapshot {
     pub id: EntityId,
     pub label: String,
     pub(crate) container: Option<EntityId>,
+    pub(crate) scale: Option<PlaceScale>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1338,6 +1361,9 @@ pub struct WorldSnapshot {
     /// commitment gazetteer.
     pub boundaries: Vec<CausalBoundary>,
     pub scale_deficit: Vec<ScaleDeficitRow>,
+    /// Each demand node's shortfall per lens, derived and never stored. Dungeon
+    /// run-ahead, the atlas run and the verse all read these rows.
+    pub hunger: Vec<HungerRow>,
     pub lens_weights: LensWeights,
     pub state_digest: String,
     pub last_commit_digest: Option<String>,
@@ -2109,6 +2135,13 @@ fn require_answer(
                 Err(KernelError::AnswerNotDerived)
             }
         }
+        (WorldPhase::Active, Some(PatchAnswer::Hunger { node, lens })) => {
+            if coverage::hungers(state, *node, *lens) {
+                Ok(())
+            } else {
+                Err(KernelError::AnswerNotDerived)
+            }
+        }
     }
 }
 
@@ -2179,6 +2212,8 @@ impl WorldState {
             // Never persisted: genesis overwrites it, and `verify_state_shape`
             // refuses a stored set that never draws.
             lens_weights: LensWeights::default(),
+            lens_work: Vec::new(),
+            detail_profile: DetailProfile::default(),
             controller_assignments: BTreeMap::new(),
             affordance_catalog: BTreeMap::new(),
             affordance_grants: BTreeMap::new(),
@@ -2217,6 +2252,7 @@ impl WorldState {
         let mut state = Self::empty(world_id, owner.clone(), title.clone(), command.grammar.clone());
         state.brief = brief.clone();
         state.era = command.era.clone();
+        state.detail_profile = command.detail_profile.clone().unwrap_or_default();
         let expected = patch::resolve_patch(
             &state,
             command.id,
@@ -2276,6 +2312,20 @@ fn admit_resolved(
             return Err(KernelError::Invariant(
                 "admitted container does not name a canonical place".into(),
             ));
+        }
+        if let Some(scale) = entity.entity.scale {
+            let container_scale = entity
+                .entity
+                .container
+                .and_then(|container| state.entities.get(&container))
+                .and_then(|record| record.scale);
+            if entity.entity.kind != EntityKind::Place
+                || container_scale.is_some_and(|container| scale <= container)
+            {
+                return Err(KernelError::Invariant(
+                    "admitted scale is not strictly finer than its container's".into(),
+                ));
+            }
         }
         if state
             .entities
@@ -3034,6 +3084,7 @@ fn apply_operation(
                         label: CLAIM_LABEL.into(),
                         kind: EntityKind::Fact,
                         container: None,
+                        scale: None,
                     },
                 )
                 .is_some()
@@ -4383,6 +4434,7 @@ fn snapshot(state: &WorldState) -> Result<WorldSnapshot, KernelError> {
             id: *entity_id,
             label: record.label.clone(),
             container: record.container,
+            scale: record.scale,
         })
         .collect();
     let resources = state
@@ -4476,6 +4528,7 @@ fn snapshot(state: &WorldState) -> Result<WorldSnapshot, KernelError> {
         now: state.now,
         boundaries: derive_boundaries(state)?,
         scale_deficit: derive_scale_deficit(state)?,
+        hunger: coverage::derive_hunger(state),
         lens_weights: state.lens_weights.clone(),
         state_digest: state.state_digest.clone(),
         last_commit_digest: state.last_commit_digest.clone(),
@@ -4496,18 +4549,6 @@ pub enum CausalBoundary {
     MissingStructure {
         subject: SubjectId,
         key: CommitmentKey,
-        scope: BoundaryDigest,
-    },
-    /// Declared, never derived: no relations partition exists. Answering one is
-    /// `AnswerNotDerived`.
-    PolityInCausalRange {
-        subject: SubjectId,
-        scope: BoundaryDigest,
-    },
-    /// Declared, never derived: no population membership and no slice concept
-    /// exists. Answering one is `AnswerNotDerived`.
-    IndividuationRequired {
-        population: SubjectId,
         scope: BoundaryDigest,
     },
 }
@@ -5048,20 +5089,19 @@ fn ground_covers(state: &WorldState, held: PatchGround, answer: &PatchAnswer) ->
         PatchAnswer::Boundary(CausalBoundary::UnelaboratedDestination { place, .. }) => {
             place_in(state, held, *place)
         }
-        // The two never-derived variants join this clause only so the match is
-        // total; `exact_boundary` refuses them before authority is read.
-        PatchAnswer::Boundary(
-            CausalBoundary::MissingStructure { subject, .. }
-            | CausalBoundary::PolityInCausalRange { subject, .. }
-            | CausalBoundary::IndividuationRequired {
-                population: subject,
-                ..
-            },
-        ) => match state.positions.get(subject) {
-            Some(position) => place_in(state, held, position.place),
+        PatchAnswer::Boundary(CausalBoundary::MissingStructure { subject, .. }) => {
+            match state.positions.get(subject) {
+                Some(position) => place_in(state, held, position.place),
+                None => held == JurisdictionKey::Uncovered,
+            }
+        }
+        PatchAnswer::Deficit(key) => *key == held,
+        // A place node's ground is the place; an institution with no seat sits
+        // nowhere and is covered by `Uncovered`, as `MissingStructure` is.
+        PatchAnswer::Hunger { node, .. } => match coverage::node_place(state, *node) {
+            Some(place) => place_in(state, held, place),
             None => held == JurisdictionKey::Uncovered,
         },
-        PatchAnswer::Deficit(key) => *key == held,
     }
 }
 
@@ -5606,6 +5646,9 @@ fn apply_effect(
                 Some(PatchAnswer::Deficit(jurisdiction)) => {
                     jurisdiction_deficit(state, *jurisdiction)?
                 }
+                Some(PatchAnswer::Hunger { node, lens }) => {
+                    u64::from(coverage::coverage(state, *node, *lens))
+                }
                 _ => 0,
             };
             let resolves_to = resolution_revision(state)?;
@@ -5622,6 +5665,14 @@ fn apply_effect(
                 }
                 Some(PatchAnswer::Deficit(jurisdiction)) => {
                     if jurisdiction_deficit(state, *jurisdiction)? >= before {
+                        return Err(KernelError::AnswerNotSatisfied);
+                    }
+                }
+                Some(PatchAnswer::Hunger { node, lens }) => {
+                    // The work is recorded before coverage is read, so a lens
+                    // measured by its own work counts this very commit.
+                    coverage::record_work(state, resolved, *node, *lens);
+                    if u64::from(coverage::coverage(state, *node, *lens)) <= before {
                         return Err(KernelError::AnswerNotSatisfied);
                     }
                 }
@@ -5884,6 +5935,7 @@ mod tests {
                         label: "The Commons".into(),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     }),
                     // A second, world-declared entry granted to exactly one
                     // subject, so the fixture world has more than one verb and
@@ -5936,6 +5988,7 @@ mod tests {
             lens_weights: stock_weights(),
             grammar: None,
             era: None,
+            detail_profile: None,
         }
     }
 
@@ -6012,6 +6065,7 @@ mod tests {
             label: label.into(),
             kind: EntityKind::Place,
             container: None,
+            scale: None,
         })
     }
 
@@ -6168,6 +6222,7 @@ mod tests {
             label: label.into(),
             kind: EntityKind::Resource,
             container: None,
+            scale: None,
         })
     }
 
@@ -6718,12 +6773,14 @@ mod tests {
                     label: "The Tithe Hall".into(),
                     kind: EntityKind::Place,
                     container: None,
+                    scale: None,
                 }),
                 Declaration::Entity(EntityDeclaration {
                     handle: DraftHandle::new("chamber"),
                     label: "The Counting Chamber".into(),
                     kind: EntityKind::Place,
                     container: Some(Ref::Draft(DraftHandle::new("hall"))),
+                    scale: None,
                 }),
                 resource("grain", "The Winter Grain"),
                 Declaration::Route(RouteDeclaration {
@@ -6981,12 +7038,14 @@ mod tests {
                             label: "The Long Hall".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("yard"),
                             label: "The Cavity Yard".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Draft(DraftHandle::new("hall"))),
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("stair"),
@@ -8217,6 +8276,7 @@ mod tests {
                             label: "The Annex".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("annexway"),
@@ -9040,6 +9100,7 @@ mod tests {
                     label: "The Inner Keep".into(),
                     kind: EntityKind::Place,
                     container: None,
+                    scale: None,
                 }),
                 Declaration::Route(RouteDeclaration {
                     handle: DraftHandle::new("keepgate"),
@@ -9244,6 +9305,7 @@ mod custody_tests {
                             label: "The Rhythm Tithe".into(),
                             kind: EntityKind::Resource,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Subject(SubjectDeclaration {
                             handle: DraftHandle::new("clerk"),
@@ -9904,6 +9966,7 @@ mod custody_tests {
                             label: "The Rhythm Tithe".into(),
                             kind: EntityKind::Resource,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Subject(SubjectDeclaration {
                             handle: DraftHandle::new("clerk"),
@@ -11897,6 +11960,7 @@ mod witness_tests {
             label: label.into(),
             kind: EntityKind::Place,
             container: container.map(|value| Ref::Draft(DraftHandle::new(value))),
+            scale: None,
         })
     }
 
@@ -12387,6 +12451,7 @@ mod witness_tests {
                                 label: "The Hollow Shed".into(),
                                 kind: EntityKind::Place,
                                 container: Some(Ref::Existing(world.hollow)),
+                                scale: None,
                             })],
                             operations: vec![witness(world.asteroid, place, Confidence::Believed)],
                             evidence: Vec::new(),
@@ -13013,6 +13078,7 @@ mod witness_tests {
                                         label: format!("The Hollow Shed for {handle}"),
                                         kind: EntityKind::Place,
                                         container: Some(Ref::Existing(world.hollow)),
+                                        scale: None,
                                     }),
                                     Declaration::Subject(SubjectDeclaration {
                                         handle: DraftHandle::new(handle),
@@ -13406,12 +13472,14 @@ mod clock_tests {
                             label: "The Long Hall".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("yard"),
                             label: "The Cavity Yard".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Draft(DraftHandle::new("hall"))),
+                            scale: None,
                         }),
                         // Nothing inside it, nobody in it, and one route out:
                         // the world has not grown into it yet.
@@ -13420,12 +13488,14 @@ mod clock_tests {
                             label: "The Unwalked Road".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("grain"),
                             label: "Winter Grain".into(),
                             kind: EntityKind::Resource,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("stair"),
@@ -14333,6 +14403,7 @@ mod clock_tests {
                         label: "The Roadside Shed".into(),
                         kind: EntityKind::Place,
                         container: Some(Ref::Existing(clockwork.dead_end)),
+                        scale: None,
                     })],
                     operations: Vec::new(),
                     evidence: Vec::new(),
@@ -14361,6 +14432,7 @@ mod clock_tests {
                                 label: "The Roadside Byre".into(),
                                 kind: EntityKind::Place,
                                 container: Some(Ref::Existing(clockwork.dead_end)),
+                                scale: None,
                             })],
                             operations: Vec::new(),
                             evidence: Vec::new(),
@@ -14461,6 +14533,7 @@ mod clock_tests {
                     label: "A Later Room".into(),
                     kind: EntityKind::Place,
                     container: None,
+                    scale: None,
                 })],
                 operations: Vec::new(),
                 evidence: Vec::new(),
@@ -14486,25 +14559,6 @@ mod clock_tests {
             refuse(&mut kernel, declaring(None, "unanswered")),
             KernelError::AnswerRequired
         ));
-        // The two declared-but-never-derived variants.
-        for boundary in [
-            CausalBoundary::PolityInCausalRange {
-                subject: clockwork.reeve,
-                scope: BoundaryDigest(String::new()),
-            },
-            CausalBoundary::IndividuationRequired {
-                population: clockwork.reeve,
-                scope: BoundaryDigest(String::new()),
-            },
-        ] {
-            assert!(matches!(
-                refuse(
-                    &mut kernel,
-                    declaring(Some(PatchAnswer::Boundary(boundary)), "underived")
-                ),
-                KernelError::AnswerNotDerived
-            ));
-        }
         // A jurisdiction with no deficit.
         assert!(matches!(
             refuse(
@@ -14667,6 +14721,7 @@ mod clock_tests {
                 label: "The Elsewhere".into(),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             }));
         creation
             .patch
@@ -15248,6 +15303,7 @@ mod clock_tests {
                     label: "An Orphan Room".into(),
                     kind: EntityKind::Place,
                     container: Some(Ref::Draft(DraftHandle::new("nowhere"))),
+                    scale: None,
                 })],
                 operations: Vec::new(),
                 evidence: Vec::new(),
@@ -15277,6 +15333,7 @@ mod clock_tests {
                         label: "A Roadside Cairn".into(),
                         kind: EntityKind::Place,
                         container: Some(Ref::Existing(clockwork.dead_end)),
+                        scale: None,
                     })],
                     operations: Vec::new(),
                     evidence: Vec::new(),
@@ -16176,6 +16233,7 @@ mod clock_tests {
                 label: format!("The {handle}"),
                 kind: EntityKind::Place,
                 container: Some(Ref::Existing(container)),
+                scale: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),
@@ -16332,12 +16390,14 @@ mod clock_tests {
                             label: "The Roadside Shed".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Existing(clockwork.dead_end)),
+                            scale: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("cellar"),
                             label: "The Yard Cellar".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Existing(clockwork.yard)),
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("hatch"),
@@ -16481,6 +16541,7 @@ mod clock_tests {
                         label: "A New Country".into(),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     })],
                     operations: Vec::new(),
                     evidence: Vec::new(),
@@ -16510,6 +16571,7 @@ mod clock_tests {
                         label: "A New Country".into(),
                         kind: EntityKind::Place,
                         container: Some(Ref::Existing(clockwork.dead_end)),
+                        scale: None,
                     })],
                     operations: Vec::new(),
                     evidence: Vec::new(),
@@ -16532,6 +16594,7 @@ mod clock_tests {
                 label: "The Nowhere Shed".into(),
                 kind: EntityKind::Place,
                 container: Some(Ref::Draft(DraftHandle::new("nothing"))),
+                scale: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),
@@ -16759,6 +16822,7 @@ mod clock_tests {
                             label: "The Yard Cellar".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Existing(clockwork.yard)),
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("hatch"),
@@ -16773,6 +16837,7 @@ mod clock_tests {
                             label: "The Road Annex".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Existing(clockwork.dead_end)),
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("spur"),
@@ -16884,12 +16949,14 @@ mod clock_tests {
                             label: "The Roadside Shed".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Existing(clockwork.dead_end)),
+                            scale: None,
                         }),
                         Declaration::Entity(EntityDeclaration {
                             handle: DraftHandle::new("cellar"),
                             label: "The Yard Cellar".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Existing(clockwork.yard)),
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("hatch"),
@@ -17604,6 +17671,7 @@ mod clock_tests {
                                 label: "Consumer Grain".into(),
                                 kind: EntityKind::Resource,
                                 container: None,
+                                scale: None,
                             })],
                             operations: Vec::new(),
                             evidence: Vec::new(),
@@ -17721,6 +17789,7 @@ mod clock_tests {
                     label: "Roadside Loot".into(),
                     kind: EntityKind::Resource,
                     container: None,
+                    scale: None,
                 }),
                 Declaration::Subject(SubjectDeclaration {
                     handle: DraftHandle::new("finder"),

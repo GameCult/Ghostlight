@@ -27,6 +27,7 @@ use super::patch::{
 };
 #[cfg(test)]
 use super::Declaration;
+use super::DemandNode;
 use super::{
     BoundaryDigest, CausalBoundary, CommandId, ElaborationPort, EntityId, EvidenceRef,
     JurisdictionKey, KernelError, MailboxError, Mismatch, PatchAnswer, ScaleDeficitRow, SeedPort,
@@ -1025,11 +1026,13 @@ fn answer_place(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Option<Entity
         PatchAnswer::Deficit(JurisdictionKey::PlaceSubtree(root)) => Some(*root),
         PatchAnswer::Deficit(JurisdictionKey::Uncovered) => None,
         PatchAnswer::Boundary(CausalBoundary::UnelaboratedDestination { place, .. }) => Some(*place),
-        PatchAnswer::Boundary(
-            CausalBoundary::MissingStructure { subject, .. }
-            | CausalBoundary::PolityInCausalRange { subject, .. }
-            | CausalBoundary::IndividuationRequired { population: subject, .. },
-        ) => subject_place(*subject),
+        PatchAnswer::Boundary(CausalBoundary::MissingStructure { subject, .. }) => {
+            subject_place(*subject)
+        }
+        PatchAnswer::Hunger { node, .. } => match node {
+            DemandNode::Place(place) => Some(*place),
+            DemandNode::Institution(institution) => subject_place(*institution),
+        },
     }
 }
 
@@ -1145,23 +1148,15 @@ fn boundary_in(
     match jurisdiction {
         JurisdictionKey::Uncovered => match boundary {
             CausalBoundary::UnelaboratedDestination { .. } => false,
-            CausalBoundary::MissingStructure { subject, .. }
-            | CausalBoundary::PolityInCausalRange { subject, .. }
-            | CausalBoundary::IndividuationRequired {
-                population: subject,
-                ..
-            } => subject_place(*subject).is_none(),
+            CausalBoundary::MissingStructure { subject, .. } => {
+                subject_place(*subject).is_none()
+            }
         },
         JurisdictionKey::PlaceSubtree(root) => match boundary {
             CausalBoundary::UnelaboratedDestination { place, .. } => {
                 snapshot_covers_place(snapshot, root, *place)
             }
-            CausalBoundary::MissingStructure { subject, .. }
-            | CausalBoundary::PolityInCausalRange { subject, .. }
-            | CausalBoundary::IndividuationRequired {
-                population: subject,
-                ..
-            } => subject_place(*subject)
+            CausalBoundary::MissingStructure { subject, .. } => subject_place(*subject)
                 .is_some_and(|place| snapshot_covers_place(snapshot, root, place)),
         },
     }
@@ -1187,9 +1182,7 @@ pub(crate) fn snapshot_covers_place(snapshot: &WorldSnapshot, root: EntityId, pl
 fn boundary_digest(boundary: &CausalBoundary) -> BoundaryDigest {
     match boundary {
         CausalBoundary::UnelaboratedDestination { scope, .. }
-        | CausalBoundary::MissingStructure { scope, .. }
-        | CausalBoundary::PolityInCausalRange { scope, .. }
-        | CausalBoundary::IndividuationRequired { scope, .. } => scope.clone(),
+        | CausalBoundary::MissingStructure { scope, .. } => scope.clone(),
     }
 }
 
@@ -1221,14 +1214,15 @@ fn answer_referents(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Vec<Strin
             );
             referents
         }
-        PatchAnswer::Boundary(
-            CausalBoundary::MissingStructure { subject, .. }
-            | CausalBoundary::PolityInCausalRange { subject, .. }
-            | CausalBoundary::IndividuationRequired {
-                population: subject,
-                ..
-            },
-        ) => subject_label(*subject).into_iter().collect(),
+        PatchAnswer::Boundary(CausalBoundary::MissingStructure { subject, .. }) => {
+            subject_label(*subject).into_iter().collect()
+        }
+        PatchAnswer::Hunger { node, .. } => match node {
+            DemandNode::Place(place) => place_label(*place).into_iter().collect(),
+            DemandNode::Institution(institution) => {
+                subject_label(*institution).into_iter().collect()
+            }
+        },
         PatchAnswer::Deficit(JurisdictionKey::PlaceSubtree(root)) => {
             place_label(*root).into_iter().collect()
         }
@@ -1390,9 +1384,18 @@ fn unsatisfied_answer(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Mismatc
         PatchAnswer::Boundary(CausalBoundary::UnelaboratedDestination { .. }) => {
             "the place must stop being a dead end: put something in it, or give it a second route"
         }
-        PatchAnswer::Boundary(_) => "the boundary's own structure must change",
         PatchAnswer::Deficit(_) => {
             "more subjects must qualify in this jurisdiction: each needs a controller, an affordance grant, a position inside it and a held goal"
+        }
+        PatchAnswer::Hunger { lens, .. } => {
+            return Mismatch::AnswerNotSatisfied {
+                answered: render_answer(snapshot, answer),
+                needs: format!(
+                    "the {} coverage there must rise: the structure {} reaches for must stand inside its scope",
+                    lens.name(),
+                    lens.name()
+                ),
+            };
         }
     };
     Mismatch::AnswerNotSatisfied {
@@ -1410,12 +1413,11 @@ fn render_answer(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> String {
         PatchAnswer::Boundary(CausalBoundary::MissingStructure { .. }) => format!(
             "a promise has a counterparty who can neither command nor litigate it: {referents}"
         ),
-        PatchAnswer::Boundary(CausalBoundary::PolityInCausalRange { .. }) => {
-            format!("a polity stands in causal range and is not modelled: {referents}")
-        }
-        PatchAnswer::Boundary(CausalBoundary::IndividuationRequired { .. }) => {
-            format!("a population must be individuated: {referents}")
-        }
+        PatchAnswer::Hunger { lens, .. } => format!(
+            "{referents} is thin in {} ({})",
+            lens.name(),
+            lens.reaches_for()
+        ),
         PatchAnswer::Deficit(_) => {
             "this jurisdiction holds fewer qualified subjects than the world means it to".to_owned()
         }
@@ -1818,7 +1820,7 @@ const SEED_NAMESPACE: &str = "ghostlight.command.seed.v1";
 /// seeded out of goals alone therefore activates with nothing for the Active
 /// elaborator to answer, so this instruction requires an obligation, not a
 /// goal alone, from every subject it authors.
-const SEED_INSTRUCTIONS: &str = "Use only the supplied tools to author living structure inside your jurisdiction. A subject counts only when it has a controller, at least one affordance grant, and holds a goal commitment. A goal alone is not enough structure: every person and institution you author must also hold at least one obligation commitment with a counterparty, because a goal carries no counterparty and derives no boundary for the world's Active elaborator to answer. Author the shortfall you were given in as few responses as you can, making several tool calls per response, and finish with submit_patch as your last call; a session that ends without it keeps only what was authored. Recording a gap changes nothing. Every promise carries a statement of what is promised; both parties will read it. Give every person material with set_persona_material: how they speak, what they hold to, what they remember, and how they read each subject they are bound to. A person with no material has no rendered inner life and will say nothing. People hold regards of their own: where a person or an institution distrusts a kind of person (a species, a faction, a look, a rumoured sin), declare the trait on those who carry it with declare_trait, evidenced by a fact, and the prejudice with declare_attitude; it reaches only those who come to know the trait.";
+const SEED_INSTRUCTIONS: &str = "Use only the supplied tools to author living structure inside your jurisdiction. A subject counts only when it has a controller, at least one affordance grant, and holds a goal commitment. Author the shortfall you were given in as few responses as you can, making several tool calls per response, and finish with submit_patch as your last call; a session that ends without it keeps only what was authored. Recording a gap changes nothing. Every promise carries a statement of what is promised; both parties will read it. Give every person material with set_persona_material: how they speak, what they hold to, what they remember, and how they read each subject they are bound to. A person with no material has no rendered inner life and will say nothing. People hold regards of their own: where a person or an institution distrusts a kind of person (a species, a faction, a look, a rumoured sin), declare the trait on those who carry it with declare_trait, evidenced by a fact, and the prejudice with declare_attitude; it reaches only those who come to know the trait.";
 
 /// The row a session answers, plus the ancestry it was built against. There is
 /// no `PatchAnswer` here: a seed answers nothing, and giving this session an

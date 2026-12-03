@@ -181,6 +181,7 @@ fn advanced_keyed_world() -> (tempfile::TempDir, WorldKernel, EntityId) {
                 label: "The Unwalked Road".into(),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             }),
             Declaration::Route(RouteDeclaration {
                 handle: DraftHandle::new("gate"),

@@ -58,6 +58,7 @@ impl World {
                     // own weights, as every consumer must.
                     lens_weights: LensWeights::new(BTreeMap::from([(Lens::Patina, 1)])),
                     era: None,
+                    detail_profile: None,
                 },
                 &principal,
             )

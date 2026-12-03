@@ -455,6 +455,7 @@ pub(crate) mod tests {
                     label: label.into(),
                     kind: EntityKind::Place,
                     container,
+                    scale: None,
                 },
             );
             id

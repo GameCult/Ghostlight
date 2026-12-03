@@ -345,6 +345,7 @@ async fn the_dungeon_ingress_still_creates_an_unbound_world() {
                 jurisdictions: Vec::new(),
                 lens_weights: stock_weights(),
                 era: None,
+                detail_profile: None,
             },
             &principal,
         )

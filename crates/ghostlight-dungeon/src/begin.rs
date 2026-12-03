@@ -275,6 +275,7 @@ pub(crate) async fn begin(
                         jurisdictions,
                         lens_weights: request.lenses.map_or_else(uniform_lens_weights, LensWeights::new),
                         era: vault.as_ref().map(|seed| seed.era.clone()),
+                        detail_profile: None,
                     },
                     principal,
                 )

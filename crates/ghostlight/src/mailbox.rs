@@ -27,6 +27,7 @@ pub(crate) fn commons_declaration() -> Declaration {
         label: "The Commons".into(),
         kind: EntityKind::Place,
         container: None,
+        scale: None,
     })
 }
 
@@ -194,6 +195,7 @@ impl WorldMailbox {
                 label: root.label.trim().to_owned(),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             }));
         }
         let scale_intent = WorldScaleIntentRef {
@@ -219,6 +221,7 @@ impl WorldMailbox {
                 lens_weights: input.lens_weights,
                 grammar: None,
                 era: input.era,
+                detail_profile: input.detail_profile,
             },
             AuthenticatedCaller::verified_principal(principal_id),
         )
@@ -1224,6 +1227,7 @@ mod tests {
                         label: "The Commons".into(),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     }),
                     Declaration::Subject(SubjectDeclaration {
                         handle: DraftHandle::new("operator"),
@@ -1241,6 +1245,7 @@ mod tests {
                 evidence: Vec::new(),
             },
             scale_intent: WorldScaleIntentRef::default(),
+            detail_profile: None,
         }
     }
 
@@ -1380,6 +1385,7 @@ mod tests {
             label: "The Empty Hall".into(),
             kind: EntityKind::Place,
             container: None,
+            scale: None,
         })];
 
         let Err(MailboxError::Kernel(KernelError::PatchRejected(rejected))) =
@@ -1647,6 +1653,7 @@ mod tests {
                 label: format!("The {handle} room"),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             })
         };
         let created = mailbox
@@ -1670,6 +1677,7 @@ mod tests {
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )

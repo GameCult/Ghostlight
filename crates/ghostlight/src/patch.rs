@@ -39,6 +39,20 @@ pub enum EntityKind {
     Channel,
 }
 
+/// How much of the world a place is: the ladder a place's detail is measured on.
+/// Declaration order is coarse to fine, so a finer scale compares greater. A
+/// child declared inside a scaled place is strictly finer, and `Room` is the
+/// bottom rung: it contains no scaled place.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceScale {
+    Realm,
+    Region,
+    District,
+    Site,
+    Room,
+}
+
 /// Exactly the edge kinds that have a record shape.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -1088,6 +1102,12 @@ pub(crate) struct EntityDeclaration {
     pub(crate) kind: EntityKind,
     /// Legal only for `EntityKind::Place`, and only ever names a place.
     pub(crate) container: Option<Ref<EntityId>>,
+    /// Legal only for `EntityKind::Place`, and strictly finer than the scale of
+    /// its container when the container has one. Absent from a place nobody
+    /// scaled, so such a world's state and digests are what they were before
+    /// scales existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scale: Option<PlaceScale>,
 }
 
 /// A declared route is open. A route that should start closed is `declare` plus
@@ -1382,13 +1402,20 @@ pub(crate) enum ComponentOp {
 }
 
 /// What an Active `AdmitPatch` answers. Draft answers nothing; Active must
-/// answer a boundary the kernel currently derives or a jurisdiction whose
-/// deficit is nonzero, and the commit must satisfy what it answered.
+/// answer a boundary the kernel currently derives, a jurisdiction whose deficit
+/// is nonzero, or a lens hunger the kernel currently derives, and the commit
+/// must satisfy what it answered.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 pub enum PatchAnswer {
     Boundary(super::CausalBoundary),
     Deficit(JurisdictionKey),
+    /// A lens's shortfall at one demand node. Active only: the kernel derives
+    /// the row, and the commit must raise that node's coverage for that lens.
+    Hunger {
+        node: super::coverage::DemandNode,
+        lens: super::Lens,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1577,6 +1604,15 @@ pub enum Mismatch {
     /// A declared place contains itself through its container chain.
     ContainmentCycle {
         referent: DraftHandle,
+    },
+    /// A scaled place declared inside a scaled container that is not strictly
+    /// coarser than it. A room is the finest scale, so nothing scaled fits in one.
+    ScaleNotFiner {
+        site: Site,
+    },
+    /// A scale on an entity that is not a place.
+    ScaleOnNonPlace {
+        site: Site,
     },
     RouteSelfLoop {
         referent: DraftHandle,
@@ -1859,6 +1895,9 @@ pub(super) struct EntityRecord {
     pub(super) kind: EntityKind,
     /// `Some` only for `EntityKind::Place`, and only ever a place.
     pub(super) container: Option<EntityId>,
+    /// `Some` only for `EntityKind::Place`; see `EntityDeclaration::scale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scale: Option<PlaceScale>,
 }
 
 /// One variant per edge kind that has a shape, so no record carries fields that
@@ -3895,6 +3934,40 @@ pub(super) fn resolve_patch(
         }
     }
 
+    // The scale ladder. A scaled place is strictly finer than a scaled
+    // container, whether the container stands or is declared in this patch.
+    for declaration in &patch.declarations {
+        let Declaration::Entity(entity) = declaration else {
+            continue;
+        };
+        let Some(scale) = entity.scale else {
+            continue;
+        };
+        let site = Site::Declaration(entity.handle.clone());
+        if entity.kind != EntityKind::Place {
+            mismatches.push(Mismatch::ScaleOnNonPlace { site });
+            continue;
+        }
+        let container_scale = containers
+            .get(&Key::Draft(entity.handle.clone()))
+            .and_then(|container| match container {
+                Key::Existing(entity_id) => {
+                    state.entities.get(entity_id).and_then(|record| record.scale)
+                }
+                Key::Draft(handle) => patch.declarations.iter().find_map(|candidate| {
+                    match candidate {
+                        Declaration::Entity(sibling) if &sibling.handle == handle => {
+                            Some(sibling.scale)
+                        }
+                        _ => None,
+                    }
+                })?,
+            });
+        if container_scale.is_some_and(|container| scale <= container) {
+            mismatches.push(Mismatch::ScaleNotFiner { site });
+        }
+    }
+
     for (position, operation) in patch.operations.iter().enumerate() {
         let site = Site::Operation(position);
         match operation {
@@ -5416,6 +5489,7 @@ pub(super) fn resolve_patch(
                 label: entity.label.clone(),
                 kind: entity.kind,
                 container: None,
+                scale: entity.scale,
             },
         });
     }
@@ -5702,6 +5776,7 @@ pub(super) fn resolve_patch(
                     label: fact.label.clone(),
                     kind: EntityKind::Fact,
                     container: None,
+                    scale: None,
                 },
                 fact: FactRecord {
                     statement: fact.statement.clone(),
@@ -5723,6 +5798,7 @@ pub(super) fn resolve_patch(
                     label: channel.label.clone(),
                     kind: EntityKind::Channel,
                     container: None,
+                    scale: None,
                 },
                 channel: ChannelRecord {
                     reach: reach_of(&channel.reach),
@@ -6366,6 +6442,8 @@ pub(crate) enum PatchFieldKind {
     Name(&'static str),
     NameSet(&'static str),
     Choice(&'static [&'static str]),
+    /// A choice that may be null.
+    OptionalChoice(&'static [&'static str]),
     Composite(CompositeShape),
     CompositeList(CompositeShape),
 }
@@ -6412,6 +6490,7 @@ const fn field(name: &'static str, kind: PatchFieldKind) -> PatchField {
 const SUBJECT_KINDS: &[&str] = &["person", "institution", "population"];
 const COMMITMENT_KINDS: &[&str] = &["routine", "obligation", "goal"];
 const CONFIDENCES: &[&str] = &["doubted", "believed", "certain"];
+const PLACE_SCALES: &[&str] = &["realm", "region", "district", "site", "room"];
 
 pub(crate) const RECORD_GAP_PATCH_TOOL: &str = "record_gap";
 pub(crate) const SUBMIT_PATCH_TOOL: &str = "submit";
@@ -6438,11 +6517,12 @@ pub(crate) const PATCH_TOOLS: &[PatchTool] = &[
     },
     PatchTool {
         name: "declare_place",
-        description: "Declare a place. Its container, when given, must be a place.",
+        description: "Declare a place. Its container, when given, must be a place. Its scale, when given, is its rung on the ladder realm, region, district, site, room, and must be strictly finer than its container's scale; a room contains no scaled place.",
         fields: &[
             field("handle", PatchFieldKind::Handle),
             field("label", PatchFieldKind::Label),
             field("container", PatchFieldKind::OptionalReference("place")),
+            field("scale", PatchFieldKind::OptionalChoice(PLACE_SCALES)),
         ],
         shape: PatchToolShape::Declare {
             variant: "entity",
@@ -7105,6 +7185,9 @@ fn field_schema(kind: PatchFieldKind) -> Value {
             tool_schema::list(tool_schema::canonical_string(description))
         }
         PatchFieldKind::Choice(values) => tool_schema::name_enum(values),
+        PatchFieldKind::OptionalChoice(values) => {
+            tool_schema::nullable(tool_schema::name_enum(values))
+        }
         PatchFieldKind::Composite(shape) => composite_schema(shape),
         PatchFieldKind::CompositeList(shape) => tool_schema::list(composite_schema(shape)),
     }
@@ -7590,6 +7673,7 @@ pub(super) fn field_example(kind: PatchFieldKind) -> Value {
         PatchFieldKind::NameSet(_) => json!(["example_name"]),
         PatchFieldKind::TextList(_) => json!(["An example sentence."]),
         PatchFieldKind::Choice(values) => json!(values[0]),
+        PatchFieldKind::OptionalChoice(_) => Value::Null,
         PatchFieldKind::Composite(shape) => composite_example(shape),
         PatchFieldKind::CompositeList(shape) => json!([composite_example(shape)]),
     }
@@ -8357,6 +8441,7 @@ mod tests {
             label: label.into(),
             kind,
             container: None,
+            scale: None,
         })
     }
 
@@ -8366,6 +8451,7 @@ mod tests {
             label: label.into(),
             kind: EntityKind::Place,
             container: Some(Ref::Draft(DraftHandle::new(container))),
+            scale: None,
         })
     }
 

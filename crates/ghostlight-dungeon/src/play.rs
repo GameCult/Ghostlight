@@ -3723,6 +3723,7 @@ pub(crate) mod tests {
                     jurisdictions: Vec::new(),
                     lens_weights: LensWeights::new(BTreeMap::from([(Lens::Hearth, 1)])),
                     era: None,
+                    detail_profile: None,
                 },
                 &principal,
             )
@@ -5851,6 +5852,7 @@ pub(crate) mod tests {
                     jurisdictions: Vec::new(),
                     lens_weights: LensWeights::new(BTreeMap::from([(Lens::Hearth, 1)])),
                     era: None,
+                    detail_profile: None,
                 },
                 &principal,
             )
@@ -7796,6 +7798,7 @@ pub(crate) mod tests {
                     jurisdictions: Vec::new(),
                     lens_weights: LensWeights::new(BTreeMap::from([(Lens::Hearth, 1)])),
                     era: None,
+                    detail_profile: None,
                 },
                 &principal,
             )

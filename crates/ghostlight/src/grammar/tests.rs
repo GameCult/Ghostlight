@@ -545,6 +545,7 @@ fn advanced_grammar_world() -> (tempfile::TempDir, WorldKernel, crate::EntityId)
                 label: "The Unwalked Road".into(),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             }),
             Declaration::Route(crate::patch::RouteDeclaration {
                 handle: DraftHandle::new("gate"),

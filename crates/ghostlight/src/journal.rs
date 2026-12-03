@@ -1177,6 +1177,7 @@ mod tests {
             scale_intent: WorldScaleIntentRef::default(),
             grammar: None,
             era: None,
+            detail_profile: None,
         };
         let (mut kernel, _) = WorldKernel::create(&path, creation, &authenticated).unwrap();
         let snapshot = kernel.snapshot().unwrap();
@@ -1263,6 +1264,7 @@ mod tests {
             scale_intent: WorldScaleIntentRef::default(),
             grammar: None,
             era: None,
+            detail_profile: None,
         };
         let (mut kernel, _) = WorldKernel::create(&path, creation, &authenticated).unwrap();
         let snapshot = kernel.snapshot().unwrap();
@@ -1283,6 +1285,7 @@ mod tests {
                                     label: "The Rhythm Road".into(),
                                     kind: EntityKind::Place,
                                     container: None,
+                                    scale: None,
                                 }),
                                 Declaration::Subject(SubjectDeclaration {
                                     handle: DraftHandle::new("rhythm-authority"),
@@ -1832,6 +1835,7 @@ mod tests {
             scale_intent: WorldScaleIntentRef::default(),
             grammar: None,
             era: None,
+            detail_profile: None,
         };
         let (kernel, _) = WorldKernel::create(&path, creation, &authenticated).unwrap();
         let mut forged_head = kernel.state.clone();
@@ -2928,6 +2932,7 @@ mod custody_tests {
                             label: "The Unwalked Road".into(),
                             kind: EntityKind::Place,
                             container: Some(Ref::Existing(commons)),
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("lane"),
@@ -2971,6 +2976,7 @@ mod custody_tests {
                                 label: "The Roadside Shed".into(),
                                 kind: EntityKind::Place,
                                 container: Some(Ref::Existing(road)),
+                                scale: None,
                             })],
                             operations: Vec::new(),
                             evidence: Vec::new(),

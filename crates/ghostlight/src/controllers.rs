@@ -8764,6 +8764,7 @@ mod tests {
             now: crate::FictionalMinutes::default(),
             boundaries: Vec::new(),
             scale_deficit: Vec::new(),
+            hunger: Vec::new(),
         };
         let selected = SelectedDecision {
             snapshot,
@@ -8890,6 +8891,7 @@ mod tests {
             now: crate::FictionalMinutes::default(),
             boundaries: Vec::new(),
             scale_deficit: Vec::new(),
+            hunger: Vec::new(),
         };
         let selected = SelectedDecision {
             snapshot,
@@ -9097,12 +9099,14 @@ mod tests {
                                 label: "The Commons".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Entity(EntityDeclaration {
                                 handle: DraftHandle::new("vault"),
                                 label: "The Vault".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Subject(SubjectDeclaration {
                                 handle: DraftHandle::new("iris"),
@@ -9142,6 +9146,7 @@ mod tests {
                         label: "Late Sol".into(),
                         description: "The collapse of the old institutions.".into(),
                     }),
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -9258,12 +9263,14 @@ mod tests {
                                 label: "The Commons".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Entity(EntityDeclaration {
                                 handle: DraftHandle::new("vault"),
                                 label: "The Vault".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Subject(SubjectDeclaration {
                                 handle: DraftHandle::new("speaker"),
@@ -9301,6 +9308,7 @@ mod tests {
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -10577,6 +10585,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             now: crate::FictionalMinutes::default(),
             boundaries: Vec::new(),
             scale_deficit: Vec::new(),
+            hunger: Vec::new(),
         };
         let selected = SelectedDecision {
             snapshot,
@@ -10710,6 +10719,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             id,
             label: label.into(),
             container: None,
+            scale: None,
         };
         let named_route = |id, label: &str, from, to| RouteSnapshot {
             id,
@@ -10752,6 +10762,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             now: crate::FictionalMinutes::default(),
             boundaries: Vec::new(),
             scale_deficit: Vec::new(),
+            hunger: Vec::new(),
         };
         let selected = SelectedDecision {
             snapshot,
@@ -11245,11 +11256,13 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     id: cistern,
                     label: "The Sere Cistern".into(),
                     container: None,
+                    scale: None,
                 },
                 PlaceSnapshot {
                     id: gate_road,
                     label: "The Gate Road".into(),
                     container: None,
+                    scale: None,
                 },
             ],
             resources: vec![ResourceSnapshot {
@@ -11273,6 +11286,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             now: FictionalMinutes(60),
             boundaries: Vec::new(),
             scale_deficit: Vec::new(),
+            hunger: Vec::new(),
         };
         let selected = SelectedDecision {
             snapshot,
@@ -12254,6 +12268,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                                 label: "The Commons".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Subject(SubjectDeclaration {
                                 handle: DraftHandle::new("subject"),
@@ -12272,6 +12287,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -12863,6 +12879,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                                 label: "The Roll Hall".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Subject(SubjectDeclaration {
                                 handle: DraftHandle::new("roll-caller"),
@@ -12900,6 +12917,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &owner_caller,
             )
@@ -13342,6 +13360,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             label: "The Commons".into(),
             kind: EntityKind::Place,
             container: None,
+            scale: None,
         })];
         let road_container = if roots == Roots::Nested {
             declarations.push(Declaration::Entity(EntityDeclaration {
@@ -13349,6 +13368,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 label: "The Ward".into(),
                 kind: EntityKind::Place,
                 container: Some(Ref::Draft(DraftHandle::new("commons"))),
+                scale: None,
             }));
             "ward"
         } else {
@@ -13364,6 +13384,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 label: (*label).into(),
                 kind: EntityKind::Place,
                 container: Some(Ref::Draft(DraftHandle::new(road_container))),
+                scale: None,
             }));
             declarations.push(Declaration::Route(crate::RouteDeclaration {
                 handle: DraftHandle::new(&format!("lane{suffix}")),
@@ -13425,6 +13446,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     },
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -15521,6 +15543,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                                 label: "The Commons".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             subject("debtor", "The Debtor", None),
                             subject(
@@ -15543,6 +15566,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     scale_intent,
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -16513,6 +16537,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             label: "The Commons".into(),
             kind: EntityKind::Place,
             container: None,
+            scale: None,
         })];
         for (index, controller) in controllers.into_iter().enumerate() {
             declarations.push(Declaration::Subject(SubjectDeclaration {
@@ -16541,6 +16566,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -17450,6 +17476,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 label: format!("Room {index}"),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             }));
             declarations.push(Declaration::Subject(SubjectDeclaration {
                 handle: DraftHandle::new(&format!("subject{index}")),
@@ -17477,6 +17504,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -17922,12 +17950,14 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                                 label: "The Commons".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Entity(EntityDeclaration {
                                 handle: DraftHandle::new("sere"),
                                 label: "The Low Sere".into(),
                                 kind: EntityKind::Place,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Subject(SubjectDeclaration {
                                 handle: DraftHandle::new("first-person"),
@@ -17950,6 +17980,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     },
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -18220,6 +18251,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                         label: "A Shed".into(),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     })],
                     operations: Vec::new(),
                     evidence: Vec::new(),
@@ -18366,6 +18398,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                         label: "A Shed".into(),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     })],
                     operations: Vec::new(),
                     evidence: Vec::new(),
@@ -18411,6 +18444,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     label: "A Shed".into(),
                     kind: EntityKind::Place,
                     container: None,
+                    scale: None,
                 })],
                 operations: Vec::new(),
                 evidence: Vec::new(),
@@ -18720,6 +18754,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                             permille: 500,
                         },
                     ],
+                    detail_profile: None,
                 },
                 &principal,
             )
@@ -18875,6 +18910,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     label: "The Commons".into(),
                     kind: EntityKind::Place,
                     container: None,
+                    scale: None,
                 }))
                 .chain(roots.iter().map(|handle| {
                     Declaration::Entity(EntityDeclaration {
@@ -18882,6 +18918,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                         label: format!("The {handle}"),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     })
                 }))
                 .chain(std::iter::once(Declaration::Subject(SubjectDeclaration {
@@ -18902,6 +18939,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             scale_intent: intent,
             grammar: None,
             era: None,
+            detail_profile: None,
         };
 
         let (mailbox, task) = WorldMailbox::open(directory.path().join("two-roots.cc")).unwrap();
@@ -19163,6 +19201,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 label: "A Shed".into(),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),
@@ -19404,6 +19443,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 label: "A Shed".into(),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             })],
             operations: Vec::new(),
             evidence: Vec::new(),
@@ -20367,6 +20407,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 label: "The Commons".into(),
                 kind: EntityKind::Place,
                 container: None,
+                scale: None,
             }),
             Declaration::Fact(crate::patch::FactDeclaration {
                 handle: DraftHandle::new("bell"),
@@ -20422,6 +20463,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -20884,6 +20926,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 label: label.into(),
                 kind: EntityKind::Place,
                 container: container.map(|inside| Ref::Draft(DraftHandle::new(inside))),
+                scale: None,
             })
         };
         let inhabitant = |handle: &str, label: &str, controller: NewController| {
@@ -20919,6 +20962,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                                 label: "The Rhythm Tithe".into(),
                                 kind: EntityKind::Resource,
                                 container: None,
+                                scale: None,
                             }),
                             Declaration::Route(RouteDeclaration {
                                 handle: DraftHandle::new("ramp"),
@@ -20953,6 +20997,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     scale_intent: WorldScaleIntentRef::default(),
                     grammar: None,
                     era: None,
+                    detail_profile: None,
                 },
                 &authenticated,
             )
@@ -23039,7 +23084,7 @@ mod members_digest_tests {
         let fact = EntityId::issue();
         world.f.state.entities.insert(
             fact,
-            EntityRecord { label: "private".into(), kind: EntityKind::Fact, container: None },
+            EntityRecord { label: "private".into(), kind: EntityKind::Fact, container: None, scale: None },
         );
         world.f.state.facts.insert(
             fact,

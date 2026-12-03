@@ -528,6 +528,7 @@ mod tests {
                     label: "Winter Grain".into(),
                     kind: EntityKind::Resource,
                     container: None,
+                    scale: None,
                 }),
                 subject(
                     "first",
@@ -1252,6 +1253,7 @@ mod tests {
             label: "The Deep Vault".into(),
             kind: EntityKind::Place,
             container: Some(Ref::Existing(mirror.commons)),
+            scale: None,
         });
         let route = Declaration::Route(RouteDeclaration {
             handle: DraftHandle::new("shaft"),
@@ -1322,6 +1324,7 @@ mod tests {
                             label: "The Deep Vault".into(),
                             kind: EntityKind::Place,
                             container: None,
+                            scale: None,
                         }),
                         Declaration::Route(RouteDeclaration {
                             handle: DraftHandle::new("shaft"),
@@ -1625,6 +1628,7 @@ mod tests {
                         label: format!("Shed {index}"),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     })
                 })
                 .collect(),
@@ -2096,6 +2100,7 @@ mod tests {
                         label: format!("Shed {index}"),
                         kind: EntityKind::Place,
                         container: None,
+                        scale: None,
                     })
                 })
                 .collect(),
