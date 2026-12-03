@@ -56,7 +56,9 @@ impl TimelineHost {
     /// through, reserving each call in the window's ledger first. The window's
     /// cap is its allowances together. A window at the same revision is the same
     /// ledger, so a trigger that finds nothing changed spends no new allowance,
-    /// and a wave resumed after a restart reopens the ledger it opened in.
+    /// and a wave resumed after a restart reopens the ledger it opened in. The
+    /// caller passes the knobs' allowances every time and the ledger follows them,
+    /// keeping its spend: a tune binds the window already open.
     /// `world` is the world the window is opened over now.
     pub(crate) fn window(
         &self,
@@ -65,7 +67,7 @@ impl TimelineHost {
         allowances: LaneTokens,
     ) -> Result<RecordingInferencePort, CallRecordError> {
         let run = RunId::new(&format!("window-{revision}"))?;
-        RecordingInferencePort::open(
+        RecordingInferencePort::open_following(
             self.inference.clone(),
             self.background.clone(),
             run,

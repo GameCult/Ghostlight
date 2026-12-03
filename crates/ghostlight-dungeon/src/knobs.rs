@@ -46,6 +46,11 @@ pub(crate) enum Target {
 }
 
 impl Target {
+    /// What the world calls the target, `-` when it no longer holds it.
+    pub(crate) fn label(&self, world: &WorldSnapshot) -> String {
+        target_label(self, world)
+    }
+
     fn text(&self) -> String {
         match self {
             Self::Place(id) => id_text(id),
@@ -311,7 +316,7 @@ pub(crate) fn tune(
         return Err(format!("{} focus entries is refused: {MOST_ENTRIES} at most", next.focus.len()));
     }
     next.gestalt().map_err(|error| error.to_string())?;
-    Ok((next, format!("tuned: {}. Allowances apply to the next window; a window already open keeps its own.", changed.join("; "))))
+    Ok((next, format!("tuned: {}. Allowances bind the window already open too: a lane held above its new allowance is exhausted.", changed.join("; "))))
 }
 
 /// `run_world`'s arguments: the targets it names, resolved against the world.
@@ -401,7 +406,7 @@ pub(crate) fn gears_view(
     out
 }
 
-fn target_label(target: &Target, world: &WorldSnapshot) -> String {
+pub(crate) fn target_label(target: &Target, world: &WorldSnapshot) -> String {
     match target {
         Target::Place(id) => world.places.iter().find(|place| place.id == *id).map(|place| place.label.clone()),
         Target::Institution(id) => world.subjects.iter().find(|subject| subject.id == *id).map(|subject| subject.label.clone()),

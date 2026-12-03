@@ -368,8 +368,8 @@ four-session sweep; no cost is measured yet). `default_knobs`,
 deleted; `Scale::sweep_permits` stays as the concurrency bound. The wave, the
 run-ahead sweep and the opening view read the document, and each wave
 (`ghostlight.dungeon_wave.v2`) records the knobs, allowances, DM focus and
-forced nodes it planned under. A resumed wave reopens its ledger with the
-allowances it opened with.
+forced nodes it planned under; the window it runs in follows the knobs as they
+stand.
 
 The DM turns them with two tools. `tune` sets bands (1 to 8 periods of 1 to
 525600 minutes), depth (1 to 8), `max_node_turns` (1 to 32), the two lane
@@ -384,8 +384,11 @@ every other node, within the wave allowance (a node past it is reported
 waiting); that wave takes the request whether or not it ran. The opening view
 prints the knobs, the focus path by label, the DM's leases and queued nodes,
 and the average tokens a node turn has cost in each band from the closed waves.
-An allowance change applies from the next window: a window already open at the
-current revision keeps the allowances it opened with.
+The knobs are the authority over a window's limits: a window already open at
+the current revision follows a tuned allowance (`open_following`), keeps its
+spend, and a lane held above a lowered allowance is exhausted, not an error.
+A `run_world` target with no one to take a turn is frozen into its wave and the
+next view says "nothing stirred" at it.
 
 A wave gives no turn to a subject standing in the player's place: the room is
 the DM's `react`. The DM's focus on an institution opens its node for waves;

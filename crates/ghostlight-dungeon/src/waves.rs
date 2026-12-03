@@ -65,6 +65,8 @@ pub(crate) struct WaveReport {
     pub(crate) waiting: Vec<NodeWaiting>,
     /// True when the window's wave allowance ran out before the last cell.
     pub(crate) out_of_allowance: bool,
+    /// Asked-for targets that had no turn to take.
+    pub(crate) nothing_stirred: Vec<String>,
 }
 
 /// One wave, document `ghostlight.dungeon_wave.v2`, keyed by the `seq` of the
@@ -78,13 +80,16 @@ pub(crate) struct WaveRecord {
     pub(crate) revision: u64,
     pub(crate) opened_now: u64,
     pub(crate) knobs: RecordedKnobs,
-    /// The window allowances the wave opened under: the ledger it finishes in
-    /// is reopened with these, whatever the DM has tuned since.
+    /// The window allowances in force when the wave planned, kept as the
+    /// record; the window the wave runs in follows the knobs as they stand.
     pub(crate) allowances: LaneTokens,
     /// The DM's focus entries holding when the wave planned, and the nodes the
     /// DM asked to run in it.
     pub(crate) focus: Vec<Target>,
     pub(crate) forced: Vec<Target>,
+    /// Labels of the asked-for targets no one had a turn to take for, frozen
+    /// with the plan: the DM's next view says nothing stirred there.
+    pub(crate) quiet: Vec<String>,
     pub(crate) cells: Vec<FrozenCell>,
     /// What the plan left out, frozen with the cells.
     pub(crate) deferred: Vec<(NodeId, Deferral)>,
@@ -222,6 +227,18 @@ pub(crate) fn offscreen_view(waves: &[WaveRecord]) -> String {
         }
     }
     let mut out = String::new();
+    let mut quiet: Vec<&str> = Vec::new();
+    for label in reports.iter().flat_map(|report| report.nothing_stirred.iter()) {
+        if !quiet.contains(&label.as_str()) {
+            quiet.push(label);
+        }
+    }
+    for label in quiet {
+        out.push_str(&format!("Nothing stirred at {label}: you asked for its turn and no one there had one to take.\n"));
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
     if !lines.is_empty() {
         out.push_str("Off-screen since your last turn (the world beyond the room moved; the player knows none of it unless it reaches them):\n");
         for line in &lines {
@@ -331,7 +348,19 @@ async fn plan(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<Option<WaveR
         &knobs,
     )?;
     let cells = wave.frozen();
-    if cells.is_empty() {
+    // An asked-for target whose node neither takes a turn nor waits has no one
+    // there to act.
+    let quiet: Vec<String> = dm
+        .forced
+        .iter()
+        .filter(|target| {
+            target.node(&hierarchy).is_none_or(|node| {
+                !wave.turns.iter().any(|turn| turn.node == node) && !wave.deferred.iter().any(|(id, _)| *id == node)
+            })
+        })
+        .map(|target| target.label(&world))
+        .collect();
+    if cells.is_empty() && quiet.is_empty() {
         return Ok(None);
     }
     Ok(Some(WaveRecord {
@@ -342,6 +371,7 @@ async fn plan(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<Option<WaveR
         allowances: dm.allowances,
         focus: dm.standing(world.now.0).map(|lease| lease.target).collect(),
         forced: dm.forced.clone(),
+        quiet,
         cells,
         deferred: wave.deferred,
         report: None,
@@ -354,7 +384,7 @@ async fn plan(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<Option<WaveR
 /// stays open: its unreached members resume at the next trigger.
 async fn finish(host: &TimelineHost, record: WaveRecord) -> anyhow::Result<bool> {
     let world = host.world.snapshot().await?;
-    let window = Arc::new(host.window(record.revision, &world, record.allowances)?);
+    let window = Arc::new(host.window(record.revision, &world, host.knobs.lock().await.current().allowances)?);
     let port: Arc<dyn InferencePort> = window.clone();
     let runner = host.controllers.through(port);
     let ordinal = TickIndex(record.turn_seq);
@@ -388,6 +418,7 @@ async fn finish(host: &TimelineHost, record: WaveRecord) -> anyhow::Result<bool>
         nodes,
         waiting,
         out_of_allowance: outcome.stop == Some(WaveStop::Budget),
+        nothing_stirred: record.quiet.clone(),
     };
     host.waves.lock().await.close_wave(record.turn_seq, report)?;
     Ok(true)
@@ -759,6 +790,7 @@ pub(crate) mod tests {
             allowances: DmKnobs::default().allowances,
             focus: Vec::new(),
             forced: Vec::new(),
+            quiet: Vec::new(),
             cells: Vec::new(),
             deferred: Vec::new(),
             report,
@@ -776,6 +808,7 @@ pub(crate) mod tests {
                 NodeWaiting { label: "Hamlet".into(), reason: Deferral::NotDue },
             ],
             out_of_allowance: false,
+            nothing_stirred: Vec::new(),
         };
         let view = offscreen_view(&[record(1, Some(report))]);
         assert!(view.contains("Off-screen since your last turn"));
@@ -797,11 +830,11 @@ pub(crate) mod tests {
         for seq in [1, 2] {
             store.open_wave(record(seq, None)).unwrap();
         }
-        store.close_wave(1, WaveReport { nodes: Vec::new(), waiting: Vec::new(), out_of_allowance: false }).unwrap();
+        store.close_wave(1, WaveReport { nodes: Vec::new(), waiting: Vec::new(), out_of_allowance: false, nothing_stirred: Vec::new() }).unwrap();
         assert!(store.take_unseen("first").unwrap().iter().map(|wave| wave.turn_seq).eq([1]), "an open wave is not carried");
         assert!(store.take_unseen("first").unwrap().iter().map(|wave| wave.turn_seq).eq([1]), "asking again answers the same");
         assert!(store.take_unseen("second").unwrap().is_empty(), "a taken wave is not carried twice");
-        store.close_wave(2, WaveReport { nodes: Vec::new(), waiting: Vec::new(), out_of_allowance: false }).unwrap();
+        store.close_wave(2, WaveReport { nodes: Vec::new(), waiting: Vec::new(), out_of_allowance: false, nothing_stirred: Vec::new() }).unwrap();
         assert!(store.take_unseen("second").unwrap().iter().map(|wave| wave.turn_seq).eq([2]));
     }
 
@@ -815,7 +848,7 @@ pub(crate) mod tests {
             let mut store = WaveStore::open(&path).unwrap();
             store.open_wave(record(3, None)).unwrap();
             store.open_wave(record(4, None)).unwrap();
-            store.close_wave(4, WaveReport { nodes: vec![moved("Guild", &["acts"])], waiting: Vec::new(), out_of_allowance: false }).unwrap();
+            store.close_wave(4, WaveReport { nodes: vec![moved("Guild", &["acts"])], waiting: Vec::new(), out_of_allowance: false, nothing_stirred: Vec::new() }).unwrap();
             store.take_unseen("viewer").unwrap();
         }
         let store = WaveStore::open(&path).unwrap();
@@ -831,7 +864,7 @@ pub(crate) mod tests {
         let long = "x".repeat(VIEW_LINE_CHARS + 50);
         let many: Vec<String> = (0..VIEW_ACTS + 3).map(|n| format!("act {n} {long}")).collect();
         let acts: Vec<&str> = many.iter().map(String::as_str).collect();
-        let report = WaveReport { nodes: vec![moved("Guild", &acts)], waiting: Vec::new(), out_of_allowance: false };
+        let report = WaveReport { nodes: vec![moved("Guild", &acts)], waiting: Vec::new(), out_of_allowance: false, nothing_stirred: Vec::new() };
         let view = offscreen_view(&[record(1, Some(report))]);
         assert!(view.contains("- and 3 more acts the world holds"), "{view}");
         assert!(!view.contains(&long), "each act keeps its first {VIEW_LINE_CHARS} characters");
@@ -864,6 +897,7 @@ pub(crate) mod tests {
                 nodes: Vec::new(),
                 waiting: vec![NodeWaiting { label: "Crown".into(), reason: Deferral::OverBound }],
                 out_of_allowance: false,
+                nothing_stirred: Vec::new(),
             };
             waves.close_wave(2, report).unwrap();
         }
@@ -1051,7 +1085,44 @@ pub(crate) mod tests {
         advance(&host, 400).await;
         run_waves(&host, 1).await;
         assert!(port.seen_requests().is_empty(), "the Warden stands in the player's room");
-        assert!(wave_of(&host, 1).await.is_none());
+        let wave = wave_of(&host, 1).await.expect("an asked-for target nobody could act for is still told");
+        let report = wave.report.expect("closed");
+        assert!(report.nodes.is_empty() && wave.cells.is_empty());
+        assert_eq!(report.nothing_stirred, vec!["The Commons".to_owned()]);
+        assert!(host.knobs.lock().await.current().forced.is_empty(), "the wave took the request");
+        let view = offscreen_view(&[wave_of(&host, 1).await.unwrap()]);
+        assert!(view.contains("Nothing stirred at The Commons"), "{view}");
+        assert!(!view.contains("Off-screen since"), "{view}");
+    }
+
+    /// A tune made while the window at the current revision is open binds it:
+    /// the allowance that refused a wave is raised and the next wave at the
+    /// same revision runs, spending what the ledger already held on top.
+    #[tokio::test]
+    async fn an_allowance_tuned_mid_window_binds_the_open_window() {
+        let fixture = Fixture::new().await;
+        let port = ScriptedPort::new(vec![speaks("w0", "The gate holds.")]);
+        let (timelines, _stopped) = fixture.open(port.clone());
+        let host = timelines.host(&fixture.id).await.unwrap();
+        allow(&host, |allowances| allowances.wave = 0).await;
+        advance(&host, 400).await;
+        run_waves(&host, 1).await;
+        let refused = wave_of(&host, 1).await.unwrap().report.unwrap();
+        assert!(refused.out_of_allowance && refused.nodes.is_empty(), "{refused:?}");
+        let revision = wave_of(&host, 1).await.unwrap().revision;
+        allow(&host, |allowances| allowances.wave = 200_000).await;
+        run_waves(&host, 2).await;
+        let wave = wave_of(&host, 2).await.expect("the Warden was still due");
+        assert_eq!(wave.revision, revision, "the same world revision, so the same open window");
+        let report = wave.report.unwrap();
+        assert!(!report.out_of_allowance && report.nodes.len() == 1, "{report:?}");
+        let window = ghostlight::RunId::new(&format!("window-{revision}")).unwrap();
+        assert!(host.background.lane_spent(&window).unwrap().wave > 0);
+        // Lowered under what the window holds, the lane is exhausted, not broken.
+        allow(&host, |allowances| allowances.wave = 1).await;
+        let world = host.world.snapshot().await.unwrap();
+        let window = host.window(revision, &world, host.knobs.lock().await.current().allowances);
+        assert!(window.is_ok(), "a lowered allowance opens the window");
     }
 
     /// A port that holds the operational agent's call until the test lets it
