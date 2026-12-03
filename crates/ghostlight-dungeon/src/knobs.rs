@@ -431,6 +431,25 @@ mod tests {
         (world, hierarchy, commons, gate)
     }
 
+    /// The same world with `count` more places declared, and every place's id.
+    async fn crowded_world(count: usize) -> (WorldSnapshot, Vec<EntityId>) {
+        let fixture = Fixture::new().await;
+        let (timelines, _stopped) = fixture.open(ScriptedPort::new(vec![]));
+        let host = timelines.host(&fixture.id).await.unwrap();
+        let declared: Vec<String> = (0..count)
+            .map(|number| json!({"handle": format!("p{number}"), "label": format!("Place {number}"), "container": null}).to_string())
+            .collect();
+        let calls: Vec<(&str, &str)> = declared.iter().map(|call| ("declare_place", call.as_str())).collect();
+        let decoded = ghostlight::decode_authoring_calls(&calls).unwrap();
+        ghostlight::PlayPort::new(host.world.clone())
+            .submit_patch(ghostlight::CommandId::new(), decoded.patch)
+            .await
+            .unwrap();
+        let world = host.world.snapshot().await.unwrap();
+        let places = world.places.iter().map(|place| place.id).collect();
+        (world, places)
+    }
+
     fn refusal(current: &DmKnobs, world: &WorldSnapshot, arguments: serde_json::Value) -> String {
         tune(current, &arguments.to_string(), world, 0).expect_err("the call is refused")
     }
@@ -484,6 +503,8 @@ mod tests {
             "elaboration_allowance": 5_000_000,
             "focus_add": [{"target": id_text(gate), "lease_minutes": 30}],
         });
+        let eight = json!({"bands": [1, 2, 3, 4, 5, 6, 7, 8]});
+        assert_eq!(tune(&current, &eight.to_string(), &world, 0).unwrap().0.knobs.bands.len(), 8, "eight periods is the most");
         let (next, said) = tune(&current, &asked.to_string(), &world, 100).unwrap();
         assert_eq!(next.knobs.bands, vec![5, 525_600]);
         assert_eq!((next.knobs.depth, next.knobs.max_node_turns), (8, 32));
@@ -501,6 +522,46 @@ mod tests {
         assert!(dropped.focus.is_empty(), "a lapsed lease is dropped by the next tune");
         let two = json!({"focus_add": [{"target": id_text(commons), "lease_minutes": 5}, {"target": id_text(gate), "lease_minutes": 5}]});
         assert_eq!(tune(&current, &two.to_string(), &world, 0).unwrap().0.focus.len(), 2);
+    }
+
+    /// Eight focus entries are the most: the ninth is refused whole, and an
+    /// entry the DM already holds is renewed, not added.
+    #[tokio::test]
+    async fn the_document_holds_eight_focus_entries_and_no_more() {
+        let (world, places) = crowded_world(8).await;
+        let asked = |place: EntityId| json!({"focus_add": [{"target": id_text(place), "lease_minutes": 30}]}).to_string();
+        let mut doc = DmKnobs::default();
+        for place in &places[..8] {
+            doc = tune(&doc, &asked(*place), &world, 0).unwrap().0;
+        }
+        assert_eq!(doc.focus.len(), 8, "eight entries are admitted");
+        assert!(tune(&doc, &asked(places[8]), &world, 0).unwrap_err().contains("9 focus entries"));
+        assert_eq!(tune(&doc, &asked(places[0]), &world, 5).unwrap().0.focus.len(), 8, "renewing is not adding");
+        assert_eq!(tune(&doc, &asked(places[8]), &world, 30).unwrap().0.focus.len(), 1, "lapsed entries make room");
+        let named = |count: usize| {
+            let ids: Vec<String> = places[..count].iter().map(|place| id_text(*place)).collect();
+            run_world(&json!({"targets": ids}).to_string(), &world)
+        };
+        assert_eq!(named(8).unwrap().len(), 8);
+        assert!(named(9).unwrap_err().contains("got 9"));
+    }
+
+    /// An institution is named like a place and is the DM's focus or ask; a
+    /// person is not.
+    #[tokio::test]
+    async fn an_institution_is_named_by_its_id_and_labelled_by_its_name() {
+        let (mut world, hierarchy, _, _) = world().await;
+        let warden = world.subjects.iter().find(|subject| subject.label == "Warden").unwrap().id;
+        let asked = json!({"focus_add": [{"target": id_text(warden), "lease_minutes": 30}]}).to_string();
+        let (doc, _) = tune(&DmKnobs::default(), &asked, &world, 0).unwrap();
+        assert_eq!(doc.focus, vec![Lease { target: Target::Institution(warden), until: 30 }]);
+        assert_eq!(run_world(&json!({"targets": [id_text(warden)]}).to_string(), &world).unwrap(), vec![Target::Institution(warden)]);
+        let mut retired = world.clone();
+        retired.subjects.iter_mut().find(|subject| subject.id == warden).unwrap().retired = true;
+        assert!(tune(&DmKnobs::default(), &asked, &retired, 0).unwrap_err().contains("not an institution"), "a retired institution is not named");
+        world.now = ghostlight::FictionalMinutes(0);
+        let view = gears_view(&doc, &world, &hierarchy, &[], &[(0, 0)]);
+        assert!(view.contains(&format!("Your focus: Warden [{}], 30 more minutes.", id_text(warden))), "{view}");
     }
 
     #[tokio::test]

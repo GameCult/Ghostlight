@@ -881,7 +881,12 @@ pub(crate) mod tests {
         assert!(first.contains("60, 360, 1440, 10080") && first.contains("Depth 2"), "the knobs as they stand");
         assert!(first.contains("wave 200000 tokens, elaboration 200000 tokens"));
         assert!(first.contains("The player's focus runs The Commons > world."), "the focus path by label");
-        assert!(first.contains("band 0: ") && first.contains("over 1 node turns"), "what the wave's node turn cost");
+        let charged = wave_of(&host, 1).await.unwrap().report.unwrap().nodes[0].tokens;
+        assert!(charged > 1);
+        assert!(
+            first.contains(&format!("band 0: {charged} tokens over 1 node turns")),
+            "what the wave's node turn cost, on average, in its band"
+        );
         host.play.run(&who, Uuid::new_v4().to_string(), "I wait again.".into()).await.unwrap();
         let second = serde_json::to_string(&port.seen_requests()[3]).unwrap();
         assert!(!second.contains("Off-screen since your last turn") && !second.contains("Crown"), "{second}");
@@ -965,6 +970,10 @@ pub(crate) mod tests {
             then.now = FictionalMinutes(now);
             focus_of(&then, &hierarchy, &dm).places.contains(&gate)
         };
+        let commons = player_places(&world)[0];
+        let mut also = dm.clone();
+        also.focus = vec![Lease { target: Target::Place(commons), until: u64::MAX }];
+        assert_eq!(focus_of(&world, &hierarchy, &also).places, vec![commons], "the player's own place is not listed twice");
         assert!(looks_at_gate(59), "a lease of 60 holds at minute 59");
         assert!(!looks_at_gate(60), "and has ended at minute 60");
     }
