@@ -14874,8 +14874,8 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let deficit = unfocused.iter().find(|answer| is_deficit(answer)).unwrap().clone();
         assert_eq!(
             unfocused,
+            vec![at(first), at(second), deficit.clone()],
             "an empty focus keeps the kernel's order: boundaries in derivation order (by id, not road order), then the deficit"
-            "an empty focus keeps the kernel's order: boundaries in derivation order, then the deficit"
         );
 
         // The dead end the player's exit leads to is claimed first.
