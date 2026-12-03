@@ -348,6 +348,28 @@ async fn finish(
     key: Uuid,
     world_id: ghostlight::WorldId,
 ) -> Result<(), BeginError> {
+    // The deeds a table is made of are declared before the world opens, and
+    // granted to every person the draft holds, the player included. A resumed
+    // Begin finds them declared and goes on.
+    let draft = current(host)
+        .await
+        .map_err(|error| from_mailbox("verbs", error))?
+        .ok_or_else(|| stopped("verbs", "the world could not be read"))?;
+    if !draft.affordances.iter().any(|entry| entry.entry.kind.0 == "attack") {
+        let batch = crate::verbs::install(&draft).map_err(|error| stopped("verbs", error))?;
+        host.world
+            .submit_principal(
+                PrincipalCommandIntent {
+                    id: derived_step_id(key, "verbs")?,
+                    world_id,
+                    expected_revision: draft.revision,
+                    body: CommandBody::AdmitPatch { answers: None, patch: batch.patch },
+                },
+                principal,
+            )
+            .await
+            .map_err(|error| from_mailbox("verbs", error))?;
+    }
     for (name, body) in [
         ("approve", CommandBody::ApproveDraft),
         ("activate", CommandBody::ActivateWorld),
@@ -1052,6 +1074,7 @@ pub(crate) mod tests {
         let world = host.world.snapshot().await.unwrap();
         assert_eq!(world.phase, WorldPhase::Active);
         assert!(world.scale_deficit.is_empty(), "an unseeded Begin states no targets");
+        assert!(world.affordances.iter().any(|entry| entry.entry.kind.0 == "attack"), "the verbs are declared at Begin");
         assert_eq!(rig.status(&begun.timeline).await, None);
         let catalog = rig.catalog.lock().await;
         assert_eq!(catalog.owned_timeline("alice", &begun.timeline).unwrap().1.snapshot_id, None);

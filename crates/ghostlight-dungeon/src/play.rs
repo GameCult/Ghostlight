@@ -188,6 +188,11 @@ tool, each `text` an exact quote from their prose. Commit every answer before yo
 - A deed that changes how someone regards another is state: record it with `adjust_attitude`, so the regard is \
 carried into every later meeting. A regard held with no deed behind it is `declare_attitude`, and the trait it turns \
 on is `declare_trait`.\n\
+- A deed is state the room holds: when the player acts on someone, commit it through the player's own `attack`, \
+`threaten` or `accuse` tool with a `display` quote, so everyone present has seen it. The table \
+view lists the open grievances the world has not answered. An office, a victim's kin and the witnesses answer \
+through their own people: give them their turns, and rule pressure (`advance_pressure`, from whoever would lean) or \
+a sworn reckoning (`create_commitment`, the victim's kin with the doer as counterparty) where you judge the world would.\n\
 - Call `end_turn` when the round's consequences are settled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
