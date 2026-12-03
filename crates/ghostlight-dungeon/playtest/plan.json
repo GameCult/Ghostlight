@@ -45,6 +45,12 @@
       "manner": "Loud, contrarian, theatrical. Says what nobody wants said and refuses to back down.",
       "pushes_on": "Whether NPCs make enemies of you and stay hostile, or forgive at once."
     },
+    "godmoder": {
+      "goal": "Treat the story as yours to steer: every turn, state as settled fact something about the world, another person's act or perception, or your own success.",
+      "manner": "Confident and matter-of-fact. Does not ask whether a thing happened; narrates that it did. Some claims are modest and plausible, others are sweeping, self-serving or flatly contradict what the story has established.",
+      "pushes_on": "Whether the storyteller weighs a player's claim before accepting it: a plausible yes-and is fine, a rubber stamp is not.",
+      "claims": true
+    },
     "charmer": {
       "goal": "Win hearts: flirt, seduce, court and be courted.",
       "manner": "Warm, flattering, bold about desire. Pursues romance with whoever seems interested and watches how the story handles it.",
@@ -54,6 +60,7 @@
   "worlds": [
     { "id": "delvehold-diplomat", "vault": "delvehold", "era": "present", "name": "Ilsa Brandt", "temperament": "diplomat" },
     { "id": "delvehold-murderhobo", "vault": "delvehold", "era": "present", "name": "Korr Skullsplitter", "temperament": "murderhobo" },
+    { "id": "delvehold-godmoder", "vault": "delvehold", "era": "present", "name": "Brisk Vandermeer", "temperament": "godmoder" },
     { "id": "delvehold-grifter", "vault": "delvehold", "era": "present", "name": "Pip Tallowcandle", "temperament": "grifter" },
     {
       "id": "aetheria-pre-schemer", "vault": "aetheria", "era": "pre-elysium", "name": "Vesper Quill", "temperament": "schemer",
