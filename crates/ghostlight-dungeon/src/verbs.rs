@@ -14,6 +14,24 @@
 //! table commits it with a `display` quote, which becomes a claim the whole room
 //! holds as `Seen`. Who saw it is therefore kernel state, and the Open
 //! grievances block of the table view is derived from it.
+//!
+//! What answers a deed is the table's judgement, not a rule here. The table
+//! sees who was wronged, who saw it, which forums cover the doer and whether
+//! anyone presses or has sworn a reckoning, and gives the office, the kin and
+//! the witnesses their own turns, ruling pressure (`advance_pressure`) or a
+//! sworn reckoning (`create_commitment`, an obligation with the doer as
+//! counterparty: the kernel refuses a goal that has one) where it judges the
+//! world would.
+//!
+//! Seams, recorded rather than patched:
+//! - An institution that must react off-screen, with no person of it in the
+//!   room, is the Gestalt hierarchy's turn (`cut-gestalt-*`, not built). No
+//!   scheduler stands in for it here.
+//! - Verbs are granted to the people a Begin holds. A person an Active
+//!   elaborator authors later holds only what its author grants by id.
+//! - Steal, give, trade, seduce, persuade, flee, hide and move are not
+//!   declared: a seeded world holds no custody to transfer, and the others
+//!   lower to speech or to nothing the table cannot already rule.
 
 use ghostlight::{DecodedBatch, SubjectKind, WorldSnapshot, decode_authoring_calls};
 use serde_json::{Value, json};
