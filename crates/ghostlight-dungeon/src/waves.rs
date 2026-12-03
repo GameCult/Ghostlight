@@ -730,7 +730,7 @@ mod tests {
         assert!(first.contains("Warden") && first.contains("The gate holds."));
         assert!(first.contains("Crown (over the node-turn bound)"));
         assert!(
-            first.find("Off-screen since").unwrap() < first.find("The player writes").unwrap(),
+            first.find("Off-screen since").unwrap() < first.find("The player writes:").unwrap(),
             "the view opens before the player's words"
         );
         host.play.run(&who, Uuid::new_v4().to_string(), "I wait again.".into()).await.unwrap();
