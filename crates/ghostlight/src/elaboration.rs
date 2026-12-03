@@ -1112,7 +1112,7 @@ fn boundary_in(
     }
 }
 
-fn snapshot_covers_place(snapshot: &WorldSnapshot, root: EntityId, place: EntityId) -> bool {
+pub(crate) fn snapshot_covers_place(snapshot: &WorldSnapshot, root: EntityId, place: EntityId) -> bool {
     let containers: BTreeMap<EntityId, Option<EntityId>> = snapshot
         .places
         .iter()
