@@ -310,6 +310,14 @@ voices at their band rates, and `derive_cover` still bounds each node's cells.
 Ruling `verse-cadence-ruled` (manual under a hard cap, then nightly) is its
 trigger; the Dungeon's closed turn is the other.
 
+Landed (cut `gestalt-wave-driver`): the tick document is
+`ghostlight.verse_tick.v2`, each frozen cell carries its node and distance, and
+the tick records the knobs. The operator sets them with
+`ghostlight-verse run --depth N --band DIST=MINUTES` (repeatable); the default
+is depth 1 and one band at the tick span, which plans the flat cover's shape.
+`run_frozen_cells` in `wave.rs` runs the frozen cells for any driver; the clock
+advance stays in the verse driver.
+
 ## Cut sequence
 
 Each cut is one `cut_spec` in the mind, `ghostlight-verse:cut_spec:cut-<cut>.r1`,
