@@ -3264,7 +3264,7 @@ mod tests {
             ("local_inference.rs", include_str!("local_inference.rs")),
             ("mailbox.rs", include_str!("mailbox.rs")),
             ("patch.rs", include_str!("patch.rs")),
-            ("sdk_inference.rs", include_str!("sdk_inference.rs")),
+            ("routed_inference.rs", include_str!("routed_inference.rs")),
             ("tool_schema.rs", include_str!("tool_schema.rs")),
             ("vault.rs", include_str!("vault.rs")),
         ];

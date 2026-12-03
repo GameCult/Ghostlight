@@ -14,9 +14,7 @@ use super::elaboration::{
 use super::local_inference::{
     DEFAULT_LOCAL_MODEL_PREFIX, HostedBinding, LocalBinding, open_hosted_port, open_local_port,
 };
-use super::sdk_inference::{
-    ChildProcessLink, DEFAULT_SDK_MODEL_PREFIX, RoutedInferencePort, SdkBinding, SdkInferencePort,
-};
+use super::routed_inference::RoutedInferencePort;
 use super::tool_schema;
 #[cfg(test)]
 use crate::AffordanceId;
@@ -2710,10 +2708,7 @@ pub struct ControllerModels {
     pub operational_agent: String,
     /// The authoring lane's model. The existing config shape already gates
     /// cognition by model name, so the driver starts on this and no mode flag
-    /// is added. The model name also selects the transport: a
-    /// `GHOSTLIGHT_SDK_MODEL_PREFIX`-prefixed model reaches the SDK sidecar and
-    /// anything else reaches the connector, which is why there is still no mode
-    /// flag.
+    /// is added.
     pub elaborator: String,
 }
 
@@ -2748,16 +2743,12 @@ pub enum ControllerOpenError {
     WorkStore(String),
     #[error("no configured inference backend claims the controller model `{model}`")]
     UnroutableModel { model: String },
-    #[error("the SDK sidecar entry `{path}` is not a file")]
-    SdkSidecarMissing { path: String },
     #[error("the local inference endpoint `{endpoint}` is not loopback")]
     LocalEndpointNotLoopback { endpoint: SocketAddr },
     #[error("the hosted inference endpoint must be an https URL")]
     HostedEndpointNotHttps,
     #[error("the hosted inference key file is unreadable, empty, or is not one run of visible ASCII")]
     HostedKeyUnreadable,
-    #[error("the SDK sidecar prefix claims the connector model `{model}`")]
-    SidecarClaimsConnectorModel { model: String },
     #[error("two inference transports both claim model prefix `{prefix}`")]
     SharedModelPrefix { prefix: String },
     #[error("the {transport} inference transport's model prefix must not be empty")]
@@ -2772,13 +2763,6 @@ pub struct ConnectorBinding {
     pub caller_runtime_id: String,
 }
 
-/// Whether a model name is one claude-connector serves: its allow list is the
-/// `claude-<tier>-5-5` family. The connector owns the list; this reads only the
-/// naming shape so an overlapping sidecar prefix is refused at open.
-fn names_connector_model(model: &str) -> bool {
-    model.starts_with("claude-") && model.ends_with("-5-5")
-}
-
 /// Builds the one port every lane shares. A lane whose model no configured
 /// backend claims fails here, at open, rather than at its first tick. `models`
 /// is every model that must route, not just `ControllerModels`'s own fields,
@@ -2786,7 +2770,6 @@ fn names_connector_model(model: &str) -> bool {
 /// does not carry (the play lane's, Cut 8).
 pub fn open_inference(
     connector: Option<ConnectorBinding>,
-    sdk: Option<SdkBinding>,
     local: Option<LocalBinding>,
     hosted: Option<HostedBinding>,
     models: &[&str],
@@ -2797,25 +2780,6 @@ pub fn open_inference(
             binding.key_path,
             binding.caller_runtime_id,
         )?)),
-        None => None,
-    };
-    let mut sdk_model_prefix = DEFAULT_SDK_MODEL_PREFIX.to_owned();
-    let sdk: Option<Arc<dyn InferencePort>> = match sdk {
-        Some(binding) => {
-            if !binding.sidecar_entry.is_file() {
-                return Err(ControllerOpenError::SdkSidecarMissing {
-                    path: binding.sidecar_entry.display().to_string(),
-                });
-            }
-            if binding.model_prefix.is_empty() {
-                return Err(ControllerOpenError::EmptyModelPrefix { transport: "SDK" });
-            }
-            sdk_model_prefix = binding.model_prefix;
-            Some(Arc::new(SdkInferencePort::new(
-                Arc::new(ChildProcessLink::new(binding.sidecar_entry)),
-                binding.caller_runtime_id,
-            )))
-        }
         None => None,
     };
     // Ghostlight never holds a credential for this transport: a loopback
@@ -2847,26 +2811,13 @@ pub fn open_inference(
     };
     let claims: Vec<(String, Arc<dyn InferencePort>)> = local.into_iter().chain(hosted).collect();
     let mut claimed: Vec<&str> = claims.iter().map(|(prefix, _)| prefix.as_str()).collect();
-    if sdk.is_some() {
-        claimed.push(&sdk_model_prefix);
-    }
     claimed.sort_unstable();
     if let Some(pair) = claimed.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(ControllerOpenError::SharedModelPrefix {
             prefix: pair[0].to_owned(),
         });
     }
-    if connector.is_some() && sdk.is_some() {
-        if let Some(model) = models
-            .iter()
-            .find(|model| names_connector_model(model) && model.starts_with(&sdk_model_prefix))
-        {
-            return Err(ControllerOpenError::SidecarClaimsConnectorModel {
-                model: (*model).to_owned(),
-            });
-        }
-    }
-    let routed = RoutedInferencePort::new(connector, sdk, sdk_model_prefix, claims);
+    let routed = RoutedInferencePort::new(connector, claims);
     for &model in models {
         if routed.route(model).is_none() {
             return Err(ControllerOpenError::UnroutableModel {
@@ -11728,18 +11679,16 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         };
         let expiry = 4_102_444_800_000;
         let connector_side = PreparedInference::prepare("ghostlight-runtime", expiry, build()).unwrap();
-        let sdk_side = PreparedInference::prepare("ghostlight-runtime", expiry, build()).unwrap();
-        assert_eq!(connector_side, sdk_side);
-        assert!(prepared_matches_request(&sdk_side, &build(), command_id, 0));
+        let second_side = PreparedInference::prepare("ghostlight-runtime", expiry, build()).unwrap();
+        assert_eq!(connector_side, second_side);
+        assert!(prepared_matches_request(&second_side, &build(), command_id, 0));
     }
 
-    /// Soul: every request builder, prepared exactly as `SdkInferencePort`
-    /// prepares one, satisfies `prepared_matches_request` — and the
-    /// content-addressed request id is the same value the connector's own
-    /// preparation produces, so a checkpoint written under one transport is
-    /// still the same identity under the other.
+    /// Soul: every request builder, prepared through `PreparedInference::prepare`,
+    /// satisfies `prepared_matches_request` — and the content-addressed request
+    /// id is deterministic across callers.
     #[test]
-    fn soul_an_sdk_prepared_request_passes_every_builder_identity() {
+    fn soul_a_prepared_request_passes_every_builder_identity() {
         let opportunity = fixture_opportunity(ControllerMode::OperationalAgent);
         let granted = vec![speak_snapshot(opportunity.affordance_ids[0])];
         let constituents = vec![ConstituentWork {
@@ -11757,7 +11706,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let model = TEST_LANE_MODEL;
         assert!(
             canonical_model(model),
-            "the SDK-routed model is not a canonical controller model"
+            "the test model is not a canonical controller model"
         );
         let builders: Vec<(InferencePurpose, usize, Box<dyn Fn() -> InferenceRequest>)> = vec![
             (
@@ -13017,7 +12966,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             model_prefix: local_model_prefix,
             caller_runtime_id: runtime_id,
         });
-        let inference = open_inference(connector, None, local, None, &models.each()).unwrap();
+        let inference = open_inference(connector, local, None, &models.each()).unwrap();
         let work = open_controller_work(directory.path().join("controller-work.cc")).unwrap();
         let runner = ControllerRunner::open(mailbox.clone(), inference, work, models).unwrap();
 
@@ -18200,7 +18149,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let sent = serde_json::to_vec(&seen[0]).unwrap().len();
         assert!(sent > 8_000, "the vault's evidence reached the request ({sent} bytes)");
         assert!(
-            sent < crate::sdk_inference::MAX_SIDECAR_FRAME_BYTES / 4,
+            sent < MAX_CONNECTOR_FRAME_BYTES / 4,
             "a seed request over a vault of 18 MB stays far under the frame bound ({sent} bytes)"
         );
     }

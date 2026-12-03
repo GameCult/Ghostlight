@@ -78,7 +78,7 @@ mod lens;
 mod local_inference;
 mod mailbox;
 mod patch;
-mod sdk_inference;
+mod routed_inference;
 mod table;
 mod tool_schema;
 mod vault;
@@ -155,7 +155,6 @@ pub(crate) use patch::{
     AffordanceKindName, AuthorityGrantRef, AuthorityKindName, AuthorityTargetRef, ComponentOpKind,
     EffectSlot, OutcomeBand, Precondition, RoleSpec,
 };
-pub use sdk_inference::{DEFAULT_SDK_MODEL_PREFIX, SdkBinding};
 pub use table::{
     DecodedBatch, PatchSite, TableError, actor_tools, authoring_tools, decode_actor_call,
     decode_authoring_call, decode_authoring_calls, describe_refusal, describe_refusal_to_actor,

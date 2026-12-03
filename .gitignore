@@ -1,5 +1,4 @@
 node_modules/
-sidecar/claude-sdk/dist/
 target/
 
 # Disposable local scaffolding. These accumulated to ~87MB of untracked debris

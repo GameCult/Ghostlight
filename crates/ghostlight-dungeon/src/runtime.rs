@@ -143,7 +143,7 @@ pub(crate) fn open_shared() -> anyhow::Result<Shared> {
     let mut all: Vec<&str> = models.each().to_vec();
     all.push(&play_model);
     let inference: Arc<dyn InferencePort> =
-        open_inference(Some(connector_binding()?), None, None, None, &all)?;
+        open_inference(Some(connector_binding()?), None, None, &all)?;
     Ok(Shared {
         inference,
         models,

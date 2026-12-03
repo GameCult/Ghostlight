@@ -85,7 +85,6 @@ nothing on main serves HTTP. The Dungeon returns when Thing 2 gives it a UI
 | `crates/ghostlight/` | The sealed kernel library. |
 | `crates/ghostlight-persona-projection/` | Membrane between structured state and a prose-only Persona. |
 | `crates/ghostlight-verse/` | The `ghostlight-verse` operator command line (`genesis`, `run`). |
-| `sidecar/claude-sdk/` | Node process serving `claude`-prefixed models to the kernel; a stopgap for a direct Messages API port. |
 | `AGENTS.md` | Invariants and where things are. |
 | `docs/architecture/ghostlight-dungeon-mvp.md` | The parked Dungeon's authority architecture (design record). |
 | `notes/` | The verse campaign's target and map, the handoff pointer, local smoke notes. |
@@ -107,15 +106,14 @@ cargo test --locked -p ghostlight
 cargo test --locked -p ghostlight-verse
 ```
 
-The kernel alone needs only `cargo test -p ghostlight`. The sidecar has
-`npm run sdk:build` and `npm run sdk:test`. The acceptance test
+The kernel alone needs only `cargo test -p ghostlight`. The acceptance test
 `controllers::tests::real_local_model_cognition_modes_commit_speech` is ignored
 by default and needs a real model.
 
 Inference is routed by model name: `local/` goes to an OpenAI-compatible
-loopback endpoint, `claude` to the SDK sidecar, and the verse runner's `hosted/`
-to an https endpoint. Ghostlight never reads, stores or forwards a model
-credential beyond a key file named at run time.
+loopback endpoint, the verse runner's `hosted/` goes to an https endpoint,
+and any other model goes to the connector. Ghostlight never reads, stores or
+forwards a model credential beyond a key file named at run time.
 
 Runtime documents are MessagePack-backed CultCache. JSON appears only at schema
 publication, model-provider and diagnostic boundaries.

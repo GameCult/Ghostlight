@@ -3,10 +3,6 @@
   "private": true,
   "version": "0.0.0",
   "description": "Ghostlight: the Rust kernel for socially situated agents.",
-  "scripts": {
-    "sdk:build": "npm --prefix sidecar/claude-sdk run build",
-    "sdk:test": "npm --prefix sidecar/claude-sdk test"
-  },
   "devDependencies": {
     "inkjs": "^2.4.0"
   }

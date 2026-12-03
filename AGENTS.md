@@ -59,7 +59,6 @@ what exists today and what does not.
 - Parked Dungeon (daemon, play table, Eve surface, browser host, Idunn recipe):
   tag `parked/ghostlight-eve-surface`; not on main.
 - Persona membrane: `crates/ghostlight-persona-projection/src/lib.rs`.
-- Claude SDK sidecar: `sidecar/claude-sdk/`.
 - Architecture rationale (the parked Dungeon's): `docs/architecture/ghostlight-dungeon-mvp.md`.
   `notes/ghostlight-implementation-plan.md` is the historical plan of the 2026-09
   rebuild, not the current plan.

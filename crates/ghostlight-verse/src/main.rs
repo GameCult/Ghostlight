@@ -374,7 +374,7 @@ fn open_lane(
     } else {
         bail!("--model names no inference lane (expected a hosted/ or local/ prefix)");
     }
-    open_inference(None, None, local, hosted, &models.each())
+    open_inference(None, local, hosted, &models.each())
         .map_err(|error| anyhow!(lane_fault(&error)))
 }
 
@@ -392,7 +392,6 @@ fn lane_fault(error: &ControllerOpenError) -> &'static str {
         ControllerOpenError::Connector(_) => "the connector lane cannot open",
         ControllerOpenError::WorkStore(_) => "the controller work journal cannot open",
         ControllerOpenError::UnroutableModel { .. } => "--model is claimed by no inference lane",
-        ControllerOpenError::SdkSidecarMissing { .. } => "the SDK sidecar entry is not a file",
         ControllerOpenError::LocalEndpointNotLoopback { .. } => {
             "--base-url for a local model must be a loopback address"
         }
@@ -403,9 +402,6 @@ fn lane_fault(error: &ControllerOpenError) -> &'static str {
             "--key-file is unreadable, empty, or not one run of visible ASCII"
         }
         ControllerOpenError::SharedModelPrefix { .. } => "two inference lanes claim one model prefix",
-        ControllerOpenError::SidecarClaimsConnectorModel { .. } => {
-            "the SDK sidecar prefix claims a connector model"
-        }
         ControllerOpenError::EmptyModelPrefix { .. } => "an inference lane's model prefix is empty",
     }
 }

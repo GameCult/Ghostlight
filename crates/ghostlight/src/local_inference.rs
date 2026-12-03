@@ -573,7 +573,7 @@ mod tests {
     };
     use crate::elaboration::{ElaborationLoopEvaluation, SEED_ROUND_BUDGET, evaluate_elaboration_loop};
     use crate::patch::{RECORD_GAP_PATCH_TOOL, SUBMIT_PATCH_TOOL, patch_tools};
-    use crate::sdk_inference::{DEFAULT_SDK_MODEL_PREFIX, RoutedInferencePort, SdkBinding};
+    use crate::routed_inference::RoutedInferencePort;
     use crate::CommandId;
     use model_connector::ToolDefinition;
     use std::collections::VecDeque;
@@ -942,16 +942,8 @@ mod tests {
     /// Spec test.
     #[test]
     fn a_non_loopback_endpoint_is_refused_at_open() {
-        let directory = tempfile::tempdir().unwrap();
-        let sdk_entry = directory.path().join("main.js");
-        std::fs::write(&sdk_entry, "// sidecar").unwrap();
         let error = open_inference(
             None,
-            Some(SdkBinding {
-                sidecar_entry: sdk_entry,
-                caller_runtime_id: TEST_RUNTIME.into(),
-                model_prefix: DEFAULT_SDK_MODEL_PREFIX.into(),
-            }),
             Some(LocalBinding {
                 endpoint: "93.184.216.34:443".parse().unwrap(),
                 model_prefix: DEFAULT_LOCAL_MODEL_PREFIX.into(),
@@ -1030,42 +1022,42 @@ mod tests {
     /// that claim the identical prefix outright.
     #[test]
     fn routing_prefers_the_longest_claim_and_refuses_a_shared_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = write_key_file(&directory, SYNTHETIC_KEY.as_bytes());
         let local_port = Arc::new(port("127.0.0.1:1".parse().unwrap())) as Arc<dyn InferencePort>;
-        let sdk_port = Arc::new(port("127.0.0.1:1".parse().unwrap())) as Arc<dyn InferencePort>;
+        let narrow_port = Arc::new(port("127.0.0.1:1".parse().unwrap())) as Arc<dyn InferencePort>;
         let connector_port = Arc::new(port("127.0.0.1:1".parse().unwrap())) as Arc<dyn InferencePort>;
         let routed = RoutedInferencePort::new(
             Some(Arc::clone(&connector_port)),
-            Some(Arc::clone(&sdk_port)),
-            "claude",
-            vec![("claude-local/".to_owned(), Arc::clone(&local_port))],
+            vec![
+                ("local/".to_owned(), Arc::clone(&local_port)),
+                ("local/narrow/".to_owned(), Arc::clone(&narrow_port)),
+            ],
         );
         assert!(Arc::ptr_eq(
-            routed.route("claude-local/llama-8b").unwrap(),
-            &local_port
+            routed.route("local/narrow/llama-8b").unwrap(),
+            &narrow_port
         ));
-        assert!(Arc::ptr_eq(routed.route("claude-opus-5").unwrap(), &sdk_port));
+        assert!(Arc::ptr_eq(routed.route("local/llama-8b").unwrap(), &local_port));
         assert!(Arc::ptr_eq(
             routed.route("gpt-5.6-terra").unwrap(),
             &connector_port
         ));
 
-        let directory = tempfile::tempdir().unwrap();
-        let sdk_entry = directory.path().join("main.js");
-        std::fs::write(&sdk_entry, "// sidecar").unwrap();
         let error = open_inference(
             None,
-            Some(SdkBinding {
-                sidecar_entry: sdk_entry,
-                caller_runtime_id: TEST_RUNTIME.into(),
-                model_prefix: "claude".into(),
-            }),
             Some(LocalBinding {
                 endpoint: "127.0.0.1:1".parse().unwrap(),
-                model_prefix: "claude".into(),
+                model_prefix: "shared/".into(),
                 caller_runtime_id: TEST_RUNTIME.into(),
             }),
-            None,
-            &["claude-opus-5"],
+            Some(HostedBinding {
+                base_url: "https://api.example.test".into(),
+                key_path,
+                model_prefix: "shared/".into(),
+                caller_runtime_id: TEST_RUNTIME.into(),
+            }),
+            &["shared/x"],
         )
         .err()
         .expect("two ports sharing one prefix opened");
@@ -1341,7 +1333,6 @@ mod tests {
     fn an_empty_local_model_prefix_is_refused_at_open() {
         let error = open_inference(
             None,
-            None,
             Some(LocalBinding {
                 endpoint: "127.0.0.1:1".parse().unwrap(),
                 model_prefix: String::new(),
@@ -1355,32 +1346,6 @@ mod tests {
         assert!(matches!(
             error,
             ControllerOpenError::EmptyModelPrefix { transport: "local" }
-        ));
-    }
-
-    /// Spec test (PA.f19). Open refuses an empty SDK model prefix for the
-    /// same reason.
-    #[test]
-    fn an_empty_sdk_model_prefix_is_refused_at_open() {
-        let directory = tempfile::tempdir().unwrap();
-        let sdk_entry = directory.path().join("main.js");
-        std::fs::write(&sdk_entry, "// sidecar").unwrap();
-        let error = open_inference(
-            None,
-            Some(SdkBinding {
-                sidecar_entry: sdk_entry,
-                caller_runtime_id: TEST_RUNTIME.into(),
-                model_prefix: String::new(),
-            }),
-            None,
-            None,
-            &[TEST_MODEL],
-        )
-        .err()
-        .expect("an empty SDK model prefix opened");
-        assert!(matches!(
-            error,
-            ControllerOpenError::EmptyModelPrefix { transport: "SDK" }
         ));
     }
 
@@ -1959,7 +1924,6 @@ mod tests {
         let through_open_inference = open_inference(
             None,
             None,
-            None,
             Some(hosted_binding("http://api.example.test", key_path.clone())),
             &["hosted/deepseek-chat"],
         )
@@ -2218,22 +2182,22 @@ mod tests {
         };
         let hosted = || hosted_binding("https://api.example.test", key_path.clone());
         let models = ["local/llama-8b", "hosted/deepseek-chat"];
-        assert!(open_inference(None, None, Some(local_binding()), Some(hosted()), &models).is_ok());
+        assert!(open_inference(None, Some(local_binding()), Some(hosted()), &models).is_ok());
         // Without the hosted binding its model has no owner: loud, not a fallback.
         assert!(matches!(
-            open_inference(None, None, Some(local_binding()), None, &models),
+            open_inference(None, Some(local_binding()), None, &models),
             Err(ControllerOpenError::UnroutableModel { .. })
         ));
         let mut clashing = hosted();
         clashing.model_prefix = DEFAULT_LOCAL_MODEL_PREFIX.into();
         assert!(matches!(
-            open_inference(None, None, Some(local_binding()), Some(clashing), &["local/x"]),
+            open_inference(None, Some(local_binding()), Some(clashing), &["local/x"]),
             Err(ControllerOpenError::SharedModelPrefix { .. })
         ));
         let mut empty = hosted();
         empty.model_prefix = String::new();
         assert!(matches!(
-            open_inference(None, None, None, Some(empty), &["x"]),
+            open_inference(None, None, Some(empty), &["x"]),
             Err(ControllerOpenError::EmptyModelPrefix { transport: "hosted" })
         ));
 
@@ -2242,8 +2206,6 @@ mod tests {
         let hosted_port = Arc::new(port("127.0.0.1:1".parse().unwrap())) as Arc<dyn InferencePort>;
         let routed = RoutedInferencePort::new(
             None,
-            None,
-            "claude",
             vec![
                 ("local/".to_owned(), Arc::clone(&local_port)),
                 ("hosted/".to_owned(), Arc::clone(&hosted_port)),
@@ -2257,8 +2219,6 @@ mod tests {
         let narrow_port = Arc::new(port("127.0.0.1:1".parse().unwrap())) as Arc<dyn InferencePort>;
         let routed = RoutedInferencePort::new(
             None,
-            None,
-            "claude",
             vec![
                 ("hosted/".to_owned(), Arc::clone(&hosted_port)),
                 ("hosted/deep/".to_owned(), Arc::clone(&narrow_port)),
