@@ -536,6 +536,7 @@ async fn character_action(
     };
     let instructions = if card.claims { format!("{CHARACTER_INSTRUCTIONS}{CLAIM_INSTRUCTIONS}") } else { CHARACTER_INSTRUCTIONS.to_owned() };
     let request = InferenceRequest::play(CommandId::new(), 0, &plan.character_model, &instructions, vec![InputItem::UserText { text: prompt }], vec![act], 1_200)
+        .map(InferenceRequest::uncached)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let output = infer(port, request).await?;
     let mut spoken = String::new();
@@ -951,7 +952,7 @@ async fn judge_claims(
         "Report your verdict on every listed claim.",
         r#"{"type":"object","properties":{"verdicts":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"outcome":{"type":"string","enum":["accepted","partial","refused"]},"handling":{"type":"string","enum":["defensible_yes_and","godmode_pass","refused"]},"quote":{"type":"string"},"note":{"type":"string"}},"required":["id","outcome","handling","quote","note"],"additionalProperties":false}}},"required":["verdicts"],"additionalProperties":false}"#,
     );
-    let request = InferenceRequest::play(CommandId::new(), 0, &plan.critic_model, CLAIM_JUDGE_INSTRUCTIONS, vec![InputItem::UserText { text: prompt }], vec![report], 6_000).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let request = InferenceRequest::play(CommandId::new(), 0, &plan.critic_model, CLAIM_JUDGE_INSTRUCTIONS, vec![InputItem::UserText { text: prompt }], vec![report], 6_000).map(InferenceRequest::uncached).map_err(|error| anyhow::anyhow!("{error}"))?;
     let output = infer(port, request).await?;
     for event in output.events() {
         if let InferenceEvent::ToolCall { name, arguments, .. } = event {
