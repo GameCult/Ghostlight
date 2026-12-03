@@ -204,8 +204,10 @@ mod tests {
         let path = directory.path().join("turn-log-v1.cc");
         {
             let mut log = TurnLog::open(&path).unwrap();
+            assert_eq!(log.last_seq(), 0);
             for n in 1..=5 {
                 assert_eq!(log.record(new(&format!("t{n}"), 1, &format!("say {n}"))).unwrap(), Some(n));
+                assert_eq!(log.last_seq(), n);
             }
             assert_eq!(log.record(new("t3", 1, "say 3 again")).unwrap(), None, "a recorded submission is never rewritten");
             let newest = log.page(None, 2);

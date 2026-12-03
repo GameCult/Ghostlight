@@ -1379,8 +1379,12 @@ mod tests {
         assert_eq!(wave.opened_now, 400, "the wave planned over the clock the DM left");
         assert_eq!(host.world.snapshot().await.unwrap().now.0, 400, "and left it where it was");
 
-        app.rig.port.push(Ok(output("r1", vec![call_event("c3", END_TURN_TOOL, json!({}))])));
+        app.rig.port.push(Ok(output(
+            "r1",
+            vec![call_event("c3", "advance_time", json!({"minutes": 100})), call_event("c4", END_TURN_TOOL, json!({}))],
+        )));
         app.rig.port.push(Ok(output("proj-1", vec![text_event("Nothing stirs.")])));
+        app.rig.port.push(Ok(output("w1", vec![call_event("act", "speak", json!({"text": "The gate still holds."}))])));
         let (status, body) = play_text(&app, &cookie, &timeline, "I wait again.", None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         settled_turn(&app, &cookie, &timeline).await;
@@ -1393,6 +1397,11 @@ mod tests {
             .find(|text| text.contains("I wait again."))
             .expect("the second turn asked the model");
         assert!(opening.contains("Off-screen since your last turn") && opening.contains("The gate holds."), "{opening}");
+        // A wave is named by the closed turn that followed it: the second
+        // turn's wave is the second entry of the log, not the first.
+        let second = eventually(async || host.waves.lock().await.wave(2).filter(|wave| wave.report.is_some())).await;
+        assert_eq!(second.opened_now, 500);
+        assert!(second.report.unwrap().nodes[0].acts[0].contains("The gate still holds."));
     }
 
     #[tokio::test]

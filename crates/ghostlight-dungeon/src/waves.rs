@@ -578,6 +578,7 @@ mod tests {
         run_waves(&host, &fixture.scale, 1).await;
         assert_eq!(port.seen_requests().len(), 1);
         let mut waves = host.waves.lock().await;
+        assert!(waves.contains(1) && !waves.contains(7));
         let record = waves.waves[&1].clone();
         assert!(waves.open_wave(record.clone()).is_err(), "a frozen wave is not frozen again");
         assert!(waves.close_wave(1, record.report.clone().unwrap()).is_err(), "a closed wave is not closed again");
@@ -597,6 +598,12 @@ mod tests {
         run_waves(&host, &fixture.scale, 1).await;
         let open = wave_of(&host, 1).await.unwrap();
         assert!(open.report.is_none(), "a cell that did not finish leaves the wave open");
+        assert_eq!(host.waves.lock().await.open_waves().len(), 1);
+        // A wave left open holds the world's next one back: the open wave is
+        // finished first, and a trigger that cannot finish it plans nothing.
+        down.push_answer(Err(InferenceFault::retryable("the connector is still down")));
+        run_waves(&host, &fixture.scale, 2).await;
+        assert!(wave_of(&host, 2).await.is_none(), "no second wave while one is open");
         assert_eq!(host.waves.lock().await.open_waves().len(), 1);
         drop(host);
         drop(timelines);
@@ -678,8 +685,47 @@ mod tests {
         assert!(!view.contains("Quiet Hall"), "a node that did nothing is not news");
         assert!(view.contains("Due but not run, and still due next time: Crown (over the node-turn bound), Council (past the allowance)\n"));
         assert!(!view.contains("Hamlet"), "a node not yet due is not waiting");
+        assert!(!view.contains("more acts"), "nothing was cut, so nothing is counted: {view}");
         assert_eq!(offscreen_view(&[]), "");
         assert_eq!(offscreen_view(&[record(2, None)]), "", "an open wave has nothing to say yet");
+    }
+
+    /// A wave is carried by one turn's opening view: the first to ask takes it,
+    /// asking again answers the same, and every other turn finds it taken.
+    #[test]
+    fn a_wave_belongs_to_the_one_view_that_took_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = WaveStore::open(directory.path().join("waves.cc")).unwrap();
+        for seq in [1, 2] {
+            store.open_wave(record(seq, None)).unwrap();
+        }
+        store.close_wave(1, WaveReport { nodes: Vec::new(), waiting: Vec::new(), out_of_allowance: false }).unwrap();
+        assert!(store.take_unseen("first").unwrap().iter().map(|wave| wave.turn_seq).eq([1]), "an open wave is not carried");
+        assert!(store.take_unseen("first").unwrap().iter().map(|wave| wave.turn_seq).eq([1]), "asking again answers the same");
+        assert!(store.take_unseen("second").unwrap().is_empty(), "a taken wave is not carried twice");
+        store.close_wave(2, WaveReport { nodes: Vec::new(), waiting: Vec::new(), out_of_allowance: false }).unwrap();
+        assert!(store.take_unseen("second").unwrap().iter().map(|wave| wave.turn_seq).eq([2]));
+    }
+
+    /// Waves are keyed by their turn and survive the process: two waves reopen
+    /// as two, each as it was closed, each marked as its viewer left it.
+    #[test]
+    fn waves_survive_a_reopen_each_under_its_own_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("waves.cc");
+        {
+            let mut store = WaveStore::open(&path).unwrap();
+            store.open_wave(record(3, None)).unwrap();
+            store.open_wave(record(4, None)).unwrap();
+            store.close_wave(4, WaveReport { nodes: vec![moved("Guild", &["acts"])], waiting: Vec::new(), out_of_allowance: false }).unwrap();
+            store.take_unseen("viewer").unwrap();
+        }
+        let store = WaveStore::open(&path).unwrap();
+        assert_eq!(store.open_waves().iter().map(|wave| wave.turn_seq).collect::<Vec<_>>(), [3]);
+        let closed = store.wave(4).unwrap();
+        assert_eq!(closed.report.unwrap().nodes[0].label, "Guild");
+        assert_eq!(closed.seen_by.as_deref(), Some("viewer"));
+        assert!(store.wave(3).unwrap().seen_by.is_none());
     }
 
     #[test]
@@ -783,7 +829,9 @@ mod tests {
             let scale = fixture.scale.clone();
             tokio::spawn(async move { run_waves(&host, &scale, 1).await })
         };
-        held.entered.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), held.entered.notified())
+            .await
+            .expect("the wave reached the model");
         assert!(host.sweeping.try_lock().is_err(), "the wave holds the sweep lock");
 
         let who = principal();
