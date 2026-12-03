@@ -60,7 +60,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::turn_log::{NewEntry, Page as TurnPage, TurnLog, TurnStatus};
-use crate::waves::{WaveLog, offscreen_view};
+use crate::{
+    knobs::{self, KnobLog},
+    run_ahead::player_places,
+    waves::{WaveLog, offscreen_view},
+};
 
 const STORE_TYPE: &str = "ghostlight.play_turn_store.v1";
 /// PA.f172 bumped this from v1 to v2 when `question_surface_version` was
@@ -150,6 +154,8 @@ const PLAY_TOOLS: &[&str] = &[
 const DISPATCH_TOOL: &str = "dispatch";
 const REACT_TOOL: &str = "react";
 const ADVANCE_TIME_TOOL: &str = "advance_time";
+pub(crate) const TUNE_TOOL: &str = "tune";
+pub(crate) const RUN_WORLD_TOOL: &str = "run_world";
 pub(crate) const ASK_PLAYER_TOOL: &str = "ask_player";
 pub(crate) const END_TURN_TOOL: &str = "end_turn";
 
@@ -195,6 +201,7 @@ view lists the open grievances the world has not answered. An office, a victim's
 through their own people: give them their turns, and rule pressure (`advance_pressure`, from whoever would lean) or \
 a sworn reckoning (`create_commitment`, the victim's kin with the doer as counterparty) where you judge the world would.\n\
 - The world beyond the room moves between turns: the view opens with what moved off-screen since your last turn and which nodes were due but deferred. That is yours to know; the player learns of it only as it reaches them.
+- The world beyond the room has gears you may turn when a scene calls for it: `tune` sets how often each distance band takes a turn, how deep the focus opens, how many node turns a wave may spend, what the background lanes may spend, and where you want attention for a lease of minutes; `run_world` asks for a node to take its turn in this turn's wave. The view shows the gears as they stand and what a node turn has cost. Neither is required; use them when the story needs the world nearer or further away.
 - Call `end_turn` when the round's consequences are settled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1322,6 +1329,8 @@ pub(crate) struct PlayTable {
     /// The timeline's world waves, whose unseen reports open the next turn's
     /// view. Absent on a table with no timeline around it.
     waves: Option<WaveLog>,
+    /// The timeline's standing knobs, which `tune` and `run_world` write.
+    knobs: Option<KnobLog>,
     /// What the player was shown, turn by turn (`turn_log`): written from the
     /// row in `persist`, right after the row commits, and never edited.
     log: Mutex<TurnLog>,
@@ -1398,6 +1407,7 @@ impl PlayTable {
             permits,
             store: Mutex::new(store),
             waves: None,
+            knobs: None,
             log: Mutex::new(log),
             pending_retry: std::sync::Mutex::new(None),
             store_path,
@@ -1411,9 +1421,11 @@ impl PlayTable {
         })
     }
 
-    /// The table with the timeline's wave store behind its opening views.
-    pub(crate) fn with_waves(mut self, waves: WaveLog) -> Self {
+    /// The table with the timeline's wave store behind its opening views and
+    /// its knobs behind `tune` and `run_world`.
+    pub(crate) fn with_gears(mut self, waves: WaveLog, knobs: KnobLog) -> Self {
         self.waves = Some(waves);
+        self.knobs = Some(knobs);
         self
     }
 
@@ -1773,8 +1785,9 @@ impl PlayTable {
             Some(waves) => offscreen_view(&waves.lock().await.take_unseen(&turn_id)?),
             None => String::new(),
         };
+        let gears = self.gears_view(&snapshot).await?;
         let opening_prompt = format!(
-            "{}\n\n{moved}The player writes:\n{}\n",
+            "{}\n\n{moved}{gears}The player writes:\n{}\n",
             table_view(&snapshot),
             text
         );
@@ -2248,6 +2261,13 @@ impl PlayTable {
                 continue;
             }
 
+            if name == TUNE_TOOL || name == RUN_WORLD_TOOL {
+                let result = self.execute_gear(name, arguments).await;
+                record_call(turn, call_id, round, this_slot, None, Some(result));
+                self.persist(turn).await?;
+                continue;
+            }
+
             // `<handle>__<kind>` actor call: `handle` alone picks the actor
             // (Dungeon's own vocabulary — the library owns no notion of
             // which subject was dispatched this turn); the full `name` is
@@ -2462,6 +2482,58 @@ impl PlayTable {
     pub(crate) fn note_retry(&self, admitted: &Admitted, seq: u64) {
         if admitted.turn.player_prose.len() == 1 && admitted.turn.rounds.is_empty() {
             *self.pending_retry.lock().unwrap() = Some((admitted.turn.turn_id.clone(), seq));
+        }
+    }
+
+    /// The section of the opening view that shows the DM its gears: the knobs
+    /// as they stand, where attention is, what is queued, and what a node turn
+    /// has cost by band. Empty on a table with no timeline around it.
+    async fn gears_view(&self, snapshot: &WorldSnapshot) -> Result<String, PlayError> {
+        let Some(knobs) = &self.knobs else {
+            return Ok(String::new());
+        };
+        let current = knobs.lock().await.current();
+        let hierarchy = self.world.hierarchy().await?;
+        let turns = match &self.waves {
+            Some(waves) => waves.lock().await.node_turns(),
+            None => Vec::new(),
+        };
+        let costs = knobs::band_costs(turns.into_iter(), current.knobs.bands.len());
+        Ok(knobs::gears_view(&current, snapshot, &hierarchy, &player_places(snapshot), &costs))
+    }
+
+    /// `tune` and `run_world`: the DM's gears. Both are idempotent against the
+    /// knob document, so a call resumed after a crash that lost its result
+    /// answers again without a second effect worth recording.
+    async fn execute_gear(&self, name: &str, arguments: &str) -> String {
+        let Some(knobs) = &self.knobs else {
+            return format!("refused: this table has no world beyond the room to `{name}`");
+        };
+        let world = match self.round_snapshot().await {
+            Ok(world) => world,
+            Err(detail) => return format!("refused: {detail}"),
+        };
+        let mut store = knobs.lock().await;
+        let current = store.current();
+        let applied = if name == TUNE_TOOL {
+            knobs::tune(&current, arguments, &world, world.now.0)
+        } else {
+            knobs::run_world(arguments, &world).map(|targets| {
+                let mut next = current.clone();
+                for target in targets {
+                    if !next.forced.contains(&target) {
+                        next.forced.push(target);
+                    }
+                }
+                (next, "queued for this turn's wave: they run at its head, within the wave allowance".to_owned())
+            })
+        };
+        match applied {
+            Ok((next, said)) => match store.replace(next) {
+                Ok(()) => said,
+                Err(error) => format!("refused: the knobs could not be kept: {error}"),
+            },
+            Err(refusal) => format!("refused: {refusal}"),
         }
     }
 
@@ -3064,6 +3136,29 @@ for you to commit through each person's own `<handle>__speak` tool."
             name: ADVANCE_TIME_TOOL.into(),
             description: "Advance the world clock by a whole number of fictional minutes.".into(),
             parameters_json: r#"{"type":"object","properties":{"minutes":{"type":"integer","minimum":1}},"required":["minutes"]}"#.into(),
+        },
+        ToolDefinition {
+            name: TUNE_TOOL.into(),
+            description: "Turn the gears of the world beyond the room; every field is optional and the call is \
+refused whole if any value is outside its bound, quoting it. `bands` is the minutes between a node's turns by \
+distance from the focus, nearest first (1 to 8 periods of 1 to 525600). `depth` is how many nodes along each \
+focus path are open (1 to 8). `max_node_turns` bounds the node turns of one wave (1 to 32). `wave_allowance` and \
+`elaboration_allowance` are what each background lane may spend in one post-turn window, in tokens (0 to 5000000); \
+they apply from the next window. `focus_add` puts attention on a place or an institution, named by the id \
+table_view prints in brackets, for `lease_minutes` of fictional time, after which it lapses by itself; \
+`focus_remove` names ids to drop. The player's own place is always in focus and needs no entry. The view shows the \
+gears as they stand."
+                .into(),
+            parameters_json: r#"{"type":"object","properties":{"bands":{"type":"array","items":{"type":"integer"}},"depth":{"type":"integer"},"max_node_turns":{"type":"integer"},"wave_allowance":{"type":"integer"},"elaboration_allowance":{"type":"integer"},"focus_add":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"lease_minutes":{"type":"integer"}},"required":["target","lease_minutes"]}},"focus_remove":{"type":"array","items":{"type":"string"}}},"required":[]}"#.into(),
+        },
+        ToolDefinition {
+            name: RUN_WORLD_TOOL.into(),
+            description: "Ask the world beyond the room to take its turn now: each named place or institution \
+(the id table_view prints in brackets) is opened and its people act at the head of this turn's wave, which runs \
+after the turn closes, whether or not their band is due, within the wave allowance. What the wave did is in your \
+next view. Use it when a scene should set the world moving; the room itself is `react`."
+                .into(),
+            parameters_json: r#"{"type":"object","properties":{"targets":{"type":"array","items":{"type":"string"}}},"required":["targets"]}"#.into(),
         },
         ToolDefinition {
             name: ASK_PLAYER_TOOL.into(),

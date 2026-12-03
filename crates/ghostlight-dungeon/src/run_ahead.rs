@@ -2,20 +2,24 @@
 //!
 //! A world's scale deficit is answered after play starts, not before: one sweep
 //! once Begin activates a seeded world, and one after each closed turn. Each
-//! sweep claims what the player is looking at first (`focus_of`), starts at
-//! most `Scale::sweep_sessions` elaboration sessions and holds at most
-//! `Scale::sweep_permits` permits, and spends in its own post-turn window: the
-//! elaborator calls a provider only through the window's recording port, which
-//! refuses a call that could pass the lane's allowance. The elaborator reads
-//! the evidence of the snapshot its timeline is bound to, the same evidence the
-//! seed read; an unseeded world reads none.
+//! sweep claims what attention holds first (`focus_of`: the player's place and
+//! the DM's standing focus), holds at most `Scale::sweep_permits` permits, and
+//! spends in its own post-turn window: the elaborator calls a provider only
+//! through the window's recording port, which refuses a call that could pass the
+//! timeline's elaboration allowance, so how much a sweep does is the DM's knob
+//! and not a session count. The elaborator reads the evidence of the snapshot
+//! its timeline is bound to, the same evidence the seed read; an unseeded world
+//! reads none.
 
 use crate::{
     begin::{Scale, Vaults},
     catalog::Catalog,
+    knobs::{DmKnobs, Target},
     timelines::TimelineHost,
 };
-use ghostlight::{ControllerMode, EvidenceSource, Focus, NullEvidenceSource, WorldSnapshot};
+use ghostlight::{
+    ControllerMode, EntityId, EvidenceSource, Focus, Hierarchy, NullEvidenceSource, WorldSnapshot,
+};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -33,7 +37,15 @@ pub(crate) async fn run_ahead(host: &TimelineHost, evidence: Arc<dyn EvidenceSou
             return;
         }
     };
-    let window = match host.window(world.revision, &world, scale.window) {
+    let hierarchy = match host.world.hierarchy().await {
+        Ok(hierarchy) => hierarchy,
+        Err(error) => {
+            tracing::warn!(%error, "run-ahead could not read the hierarchy");
+            return;
+        }
+    };
+    let knobs = host.knobs.lock().await.current();
+    let window = match host.window(world.revision, &world, knobs.allowances) {
         Ok(window) => Arc::new(window),
         Err(error) => {
             tracing::warn!(%error, "run-ahead could not open its window");
@@ -42,17 +54,15 @@ pub(crate) async fn run_ahead(host: &TimelineHost, evidence: Arc<dyn EvidenceSou
     };
     let runner = host.controllers.elaborator(window, evidence);
     let permits = Arc::new(Semaphore::new(scale.sweep_permits));
-    if let Err(error) = runner.sweep(permits, scale.sweep_sessions, &focus_of(&world)).await {
+    if let Err(error) = runner.sweep(permits, usize::MAX, &focus_of(&world, &hierarchy, &knobs)).await {
         tracing::warn!(%error, "run-ahead elaboration stopped");
     }
 }
 
-/// Where the player is looking: the place the world's owner's own human subject
-/// stands in. A world with no placed player has no focus, and its sweep keeps
-/// the kernel's order. The timeline's standing focus joins this when the DM
-/// can set one (`dm-gestalt-knobs`).
-pub(crate) fn focus_of(world: &WorldSnapshot) -> Focus {
-    let places = world
+/// The places the world's owner's own human subjects stand in: the room the
+/// player is in, which the DM's `react` owns and a world wave never turns.
+pub(crate) fn player_places(world: &WorldSnapshot) -> Vec<EntityId> {
+    world
         .subjects
         .iter()
         .filter(|subject| {
@@ -60,8 +70,22 @@ pub(crate) fn focus_of(world: &WorldSnapshot) -> Focus {
                 && subject.human_controller.as_ref() == Some(&world.owner)
         })
         .filter_map(|subject| world.place_of(subject.id))
-        .collect();
-    Focus { places, nodes: Vec::new() }
+        .collect()
+}
+
+/// Where attention is: the player's place, then the DM's focus entries whose
+/// lease still holds. A world with no placed player and no entries has no
+/// focus, and its sweep keeps the kernel's order.
+pub(crate) fn focus_of(world: &WorldSnapshot, hierarchy: &Hierarchy, knobs: &DmKnobs) -> Focus {
+    let mut focus = Focus { places: player_places(world), nodes: Vec::new() };
+    for lease in knobs.standing(world.now.0) {
+        match lease.target {
+            Target::Place(place) if !focus.places.contains(&place) => focus.places.push(place),
+            Target::Place(_) => {}
+            Target::Institution(_) => focus.nodes.extend(lease.target.node(hierarchy)),
+        }
+    }
+    focus
 }
 
 /// The evidence a timeline's elaborator reads: its bound snapshot's, for the
@@ -119,16 +143,18 @@ mod tests {
             .find(|subject| subject.human_controller.as_ref() == Some(&world.owner))
             .expect("the owner's player");
         let stands = world.place_of(player.id).expect("the player stands somewhere");
-        assert_eq!(focus_of(&world).places, vec![stands]);
+        let hierarchy = host.world.hierarchy().await.unwrap();
+        let none = DmKnobs::default();
+        assert_eq!(focus_of(&world, &hierarchy, &none).places, vec![stands]);
 
         let mut stranger = world.clone();
         stranger.owner = ghostlight::PrincipalId::new("someone else");
-        assert!(focus_of(&stranger).places.is_empty(), "another principal's subject is not the owner's player");
+        assert!(focus_of(&stranger, &hierarchy, &none).places.is_empty(), "another principal's subject is not the owner's player");
         let mut automaton = world;
         for subject in &mut automaton.subjects {
             subject.controller_mode = Some(ControllerMode::NarrativePersona);
         }
-        assert!(focus_of(&automaton).places.is_empty(), "a persona is not looking");
+        assert!(focus_of(&automaton, &hierarchy, &none).places.is_empty(), "a persona is not looking");
     }
 
     /// A timeline's elaborator reads what its world was bound to: nothing

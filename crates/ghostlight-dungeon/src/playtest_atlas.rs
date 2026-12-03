@@ -22,7 +22,7 @@ use axum::http::Method;
 use chrono::Utc;
 use ghostlight::{
     EvidenceError, EvidenceQuery, EvidenceReceipt, EvidenceSource, InferenceFault, InferenceOutput, InferencePort,
-    InferenceRequest, LaneTokens, Lens, PreparedInference, SubjectKind, WorldSnapshot, table_view,
+    InferenceRequest, Lens, PreparedInference, SubjectKind, WorldSnapshot, table_view,
 };
 use serde_json::json;
 use std::{
@@ -62,9 +62,9 @@ pub(super) struct AtlasOptions {
     persons: u32,
     institutions: u32,
     populations: u32,
-    /// Sweeps at most; each sweep starts up to `sweep_sessions` sessions.
+    /// Sweeps at most; each sweep starts up to `sessions_per_sweep` sessions.
     sweeps: u32,
-    sweep_sessions: usize,
+    sessions_per_sweep: usize,
     seed_sessions: usize,
     cost_cap: f64,
     /// Concurrent connector calls, for Begin's seed and every sweep.
@@ -89,7 +89,7 @@ impl AtlasOptions {
             institutions: number(&read, "GHOSTLIGHT_ATLAS_INSTITUTIONS", 12)?,
             populations: number(&read, "GHOSTLIGHT_ATLAS_POPULATIONS", 6)?,
             sweeps: number(&read, "GHOSTLIGHT_ATLAS_SWEEPS", 40)?,
-            sweep_sessions: number(&read, "GHOSTLIGHT_ATLAS_SWEEP_SESSIONS", 8)?,
+            sessions_per_sweep: number(&read, "GHOSTLIGHT_ATLAS_SWEEP_SESSIONS", 8)?,
             seed_sessions: number(&read, "GHOSTLIGHT_ATLAS_SEED_SESSIONS", 2)?,
             cost_cap: number(&read, "GHOSTLIGHT_ATLAS_COST_CAP", 40.0)?,
             concurrency: number(&read, "GHOSTLIGHT_ATLAS_CONCURRENCY", 2)?,
@@ -104,9 +104,7 @@ impl AtlasOptions {
                 (SubjectKind::Population, self.populations),
             ]),
             seed_sessions: self.seed_sessions,
-            sweep_sessions: self.sweep_sessions,
             sweep_permits: self.concurrency.max(1),
-            window: LaneTokens { wave: u64::MAX, elaboration: u64::MAX },
         }
     }
 }
@@ -857,7 +855,7 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
         let began = Instant::now();
         let permits = Arc::new(Semaphore::new(options.concurrency));
         let focus = ghostlight::Focus::default();
-        let mut sweeping = Box::pin(runner.sweep(permits, options.sweep_sessions, &focus));
+        let mut sweeping = Box::pin(runner.sweep(permits, options.sessions_per_sweep, &focus));
         let outcome = loop {
             tokio::select! {
                 outcome = &mut sweeping => break outcome,
