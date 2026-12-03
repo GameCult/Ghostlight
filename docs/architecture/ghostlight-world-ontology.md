@@ -442,6 +442,8 @@ which noun a component is; it cares what it constrains.
 | `Channel` | channel: reach set, controller (latency arrives with the clock, pass 7) | how facts travel; who can be silenced |
 | `Commitment` | subject → counterparty: kind (`Routine`, `Obligation`, `Goal`), due, period, statement | obligation with a clock; autonomous motion |
 | `Pressure` | source → target: magnitude | the causal boundary trigger |
+| `Attitude` | holder → subject or trait: signed delta, cause, since, decay | how one subject regards another; sourced modifiers, never a stored opinion |
+| `Trait` | subject → trait name: the facts that evidence it | what a prejudice may reach, once the holder knows one of them |
 | `PersonaMaterial` | subject: values, voice, memories, reads | lived meaning; never authority |
 
 A `Fact` carries a `standing` (`FactStanding`, three variants): `Canonical`
@@ -450,6 +452,23 @@ A `Fact` carries a `standing` (`FactStanding`, three variants): `Canonical`
 belief. Deception is a subject asserting a claim while holding a contradicting
 canonical fact; misread is a listener acquiring a claim the speaker did not
 intend. Both are ordinary typed states, not narrator judgments.
+
+Attitude is a sum of sourced terms, in the manner of Crusader Kings opinion
+modifiers. A modifier points at a subject or at a trait, carries a delta in
+`-100..=100`, a cause (`Prejudice`, `Grievance` or `Favor` named for the command
+that did the deed, or a `Rumour` over a fact), the clock at its last write, and an
+optional fade. `attitude::opinion(holder, subject)` derives the regard on demand:
+the direct modifiers, plus each trait modifier whose trait the subject carries
+*and* whose evidencing fact the holder knows at `Believed` or better, summed and
+clamped. A prejudice against outlanders does nothing to a stranger the holder
+has not learned is one. `Trait` rows are declared by the world, never inferred.
+The regard is projected to every reader from that one derivation: each subject's
+snapshot, the table view the Dungeon Master reads, the Persona's own view, and
+the narrator's account of who stands with the player. Only the reducer writes it,
+through `AdjustAttitude` (a deed, or an affordance effect, whose regarded party is
+fixed to the actor), `DeclareAttitude` (prejudice or rumour, authored without a
+deed) and `DeclareTrait`. The three are additive on the state: a world with no
+attitude serializes as it did before, so the state schema tag did not move.
 
 Civic order is the `Authority` + `Selection` + `Redress` + `Custody` subgraph.
 It is not a prose manifest and needs no civic verdict. `Dependency` is the
@@ -460,7 +479,7 @@ problem in another without anyone deciding that it should be.
 
 This is the closed operation set. Every mutation the kernel applies is one of
 these, and every model-facing tool is a projection of one of these. The type is
-`ComponentOp` in `crates/ghostlight/src/patch.rs`: 34 variants, named here by
+`ComponentOp` in `crates/ghostlight/src/patch.rs`: 37 variants, named here by
 the component they act on. Declarations are the six `Declaration` variants.
 
 ```text
@@ -478,6 +497,7 @@ Knowledge        AcquireKnowledge, Communicate, Witness, Forget
 Channel          SetReach, SetController
 Commitment       CreateCommitment, DischargeCommitment
 Pressure         AdvancePressure, ReducePressure, ResolvePressure
+Attitude         AdjustAttitude, DeclareAttitude, DeclareTrait
 PersonaMaterial  SetPersonaMaterial
 Retirement       Retire
 Affordance       GrantAffordance, RevokeAffordance
