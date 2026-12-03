@@ -493,7 +493,7 @@ fn the_derived_opinion_and_its_causes_reach_the_tables_view() {
         .expect("the table has a regard section");
     assert!(line.contains("The Yard Reeve"), "{line}");
     assert!(line.contains("regards The Yard Farmer"), "{line}");
-    assert!(line.contains("with hostility (-70)"), "{line}");
+    assert!(line.contains("with hatred (-70)"), "{line}");
     assert!(line.contains("(-70)"), "{line}");
     assert!(line.contains("a grievance (-30)"), "{line}");
     assert!(line.contains("prejudice toward the outlander (-40)"), "{line}");
