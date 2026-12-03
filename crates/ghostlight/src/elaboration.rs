@@ -1020,13 +1020,7 @@ pub(super) fn claim_order(snapshot: &WorldSnapshot, focus: &Focus) -> Vec<PatchA
 /// jurisdiction root. Demand with no place, the uncovered residual, sits
 /// nowhere and is never in focus.
 fn answer_place(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Option<EntityId> {
-    let subject_place = |subject: SubjectId| {
-        snapshot
-            .subjects
-            .iter()
-            .find(|row| row.id == subject)
-            .and_then(|row| row.position)
-    };
+    let subject_place = |subject: SubjectId| snapshot.place_of(subject);
     match answer {
         PatchAnswer::Deficit(JurisdictionKey::PlaceSubtree(root)) => Some(*root),
         PatchAnswer::Deficit(JurisdictionKey::Uncovered) => None,
@@ -1147,13 +1141,7 @@ fn boundary_in(
     jurisdiction: JurisdictionKey,
     boundary: &CausalBoundary,
 ) -> bool {
-    let subject_place = |subject: SubjectId| {
-        snapshot
-            .subjects
-            .iter()
-            .find(|row| row.id == subject)
-            .and_then(|row| row.position)
-    };
+    let subject_place = |subject: SubjectId| snapshot.place_of(subject);
     match jurisdiction {
         JurisdictionKey::Uncovered => match boundary {
             CausalBoundary::UnelaboratedDestination { .. } => false,

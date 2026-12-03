@@ -14954,6 +14954,29 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         task.await.unwrap();
     }
 
+    /// A subject's place is the position it stands in, by its own id: the one
+    /// owner the claim order, the jurisdiction cover and the Dungeon's focus
+    /// read.
+    #[tokio::test]
+    async fn a_subjects_place_is_where_it_stands() {
+        let (_directory, mailbox, task, commons, _roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road"],
+            Roots::None,
+            0,
+        )
+        .await;
+        let snapshot = mailbox.snapshot().await.unwrap();
+        let subject = snapshot.subjects.first().expect("the fixture's subject").id;
+        assert_eq!(snapshot.place_of(subject), Some(commons));
+        assert_eq!(snapshot.standing_place(subject), Some("The Commons"));
+        let stranger = SubjectId::issue();
+        assert_eq!(snapshot.place_of(stranger), None);
+        assert_eq!(snapshot.standing_place(stranger), None);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
     /// With one session allowed, the sweep spends it on the dead end the focus
     /// names, not the first the kernel lists.
     #[tokio::test]
