@@ -331,6 +331,7 @@ pub(crate) async fn begin(
                     brief: seed_brief(story),
                     catalog: catalog.clone(),
                     scale: scale.clone(),
+                    permits: timelines.shared().permits.clone(),
                 };
                 supervise(seed);
             }
@@ -399,7 +400,17 @@ struct Seed {
     brief: Option<String>,
     catalog: Arc<Mutex<Catalog>>,
     scale: Arc<Scale>,
+    /// The pool every lane infers under, sized to the connector's per-caller
+    /// quota. A seed that did not hold one of its permits would put its
+    /// requests beside the pool's, and the surplus would be refused as over
+    /// capacity.
+    permits: Arc<tokio::sync::Semaphore>,
 }
+
+/// Retryable seed faults, such as a connector at capacity, are waited out this
+/// many times, a growing pause apart, before the seed reports itself failed.
+const SEED_RETRIES: u32 = 5;
+const SEED_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5 } else { 3_000 });
 
 /// Runs a seed on its own task and watches it: a seed that panics ends
 /// Failed, never Seeding forever.
@@ -440,13 +451,24 @@ impl Seed {
             self.evidence.clone(),
             self.brief.clone(),
         );
-        runner
-            .sweep(self.scale.seed_sessions)
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "seeding a world could not complete");
-                stopped("seed", describe_seed_failure(&error))
-            })?;
+        // A retried sweep resumes the stored session: the connector replays a
+        // completed request by its id, so asking again cannot spend twice.
+        let mut retries = 0;
+        loop {
+            match runner.sweep(self.permits.clone(), self.scale.seed_sessions).await {
+                Ok(_) => break,
+                Err(error) if retries < SEED_RETRIES && is_retryable(&error) => {
+                    retries += 1;
+                    tracing::info!(%error, retries, timeline = %self.timeline, "a seed fault is retried");
+                    tokio::time::sleep(SEED_RETRY_PAUSE * retries).await;
+                }
+                Err(error) => {
+                    let reason = describe_seed_failure(&error);
+                    tracing::warn!(%error, class = ?fault_class(&error), reason, timeline = %self.timeline, "seeding a world could not complete");
+                    return Err(stopped("seed", reason));
+                }
+            }
+        }
         // A seed that answered nothing leaves the Draft as it was: the world
         // is not activated empty, and the same key seeds it again.
         let world = current(&self.host)
@@ -467,14 +489,30 @@ impl Seed {
     }
 }
 
-/// A seed failure reaches the player as a category, never as the error's own
-/// text, which can name this process's endpoints.
-fn describe_seed_failure(error: &ControllerError) -> &'static str {
+fn seed_fault(error: &ControllerError) -> Option<&ghostlight::InferenceFault> {
     match error {
-        ControllerError::Inference { .. } | ControllerError::ProviderContract { .. } => {
-            "seeding could not reach the model"
-        }
-        _ => "seeding could not complete",
+        ControllerError::Inference { source, .. } => Some(source),
+        _ => None,
+    }
+}
+
+fn fault_class(error: &ControllerError) -> Option<ghostlight::InferenceFaultClass> {
+    seed_fault(error).map(ghostlight::InferenceFault::class)
+}
+
+fn is_retryable(error: &ControllerError) -> bool {
+    seed_fault(error).is_some_and(|fault| fault.disposition() == ghostlight::InferenceFaultDisposition::Retryable)
+}
+
+/// A seed failure reaches the player as the model fault's own fixed words (a
+/// bound, a refused model, a connector at capacity), never as the error's own
+/// text, which can name this process's endpoints. A fault the port could not
+/// type still says only that the model was not reached.
+fn describe_seed_failure(error: &ControllerError) -> String {
+    match error {
+        ControllerError::Inference { source, .. } => format!("seeding stopped: {}", source.detail()),
+        ControllerError::ProviderContract { .. } => "seeding could not reach the model".to_owned(),
+        _ => "seeding could not complete".to_owned(),
     }
 }
 
@@ -870,26 +908,45 @@ pub(crate) mod tests {
         assert_eq!(others, 2, "with the two people placed there");
     }
 
-    /// Spec test: a seed fault reads Failed with a category and no endpoint
-    /// text, leaves the world a Draft, and the same key seeds it again.
+    /// Spec test: a seed fault reads Failed with the fault's own fixed words,
+    /// so a bound refusal surfaces as itself and not as "could not reach the
+    /// model"; the world stays a Draft and the same key seeds it again.
     #[tokio::test]
     async fn a_seed_fault_reads_failed_and_the_same_key_seeds_again() {
         let rig = deferred_rig();
         let key = Uuid::new_v4();
         let begun = begin_vault(&rig, key).await;
-        rig.port.push(Err("http://10.0.0.7:9/secret endpoint down"));
+        rig.port.push(Err("the request exceeds the connector's payload bound"));
         let status = eventually(async || match rig.status(&begun.timeline).await {
             Some(SeedStatus::Failed(reason)) => Some(reason),
             _ => None,
         })
         .await;
-        assert!(!status.contains("10.0.0.7") && !status.contains("http"), "{status}");
+        assert_eq!(status, "the begin stopped at its seed step: seeding stopped: the request exceeds the connector's payload bound");
         let host = rig.timelines.host(&begun.timeline).await.unwrap();
         assert_eq!(host.world.snapshot().await.unwrap().phase, WorldPhase::Draft);
 
         let again = begin_vault(&rig, key).await;
         assert_eq!((again.timeline.as_str(), again.reached), (begun.timeline.as_str(), "seeding"));
         assert_eq!(rig.status(&begun.timeline).await, Some(SeedStatus::Seeding));
+    }
+
+    /// A connector at capacity is the connector asking to be tried later: the
+    /// seed waits and asks again, and the world seeds and activates.
+    #[tokio::test]
+    async fn a_seed_waits_out_a_connector_at_capacity() {
+        let rig = deferred_rig();
+        let begun = begin_vault(&rig, Uuid::new_v4()).await;
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let draft = host.world.snapshot().await.unwrap();
+        rig.port.push_answer(Err(ghostlight::InferenceFault::retryable("the connector refused the request: at capacity")));
+        rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
+        rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
+        eventually(async || {
+            let world = host.world.snapshot().await.unwrap();
+            (world.phase == WorldPhase::Active && rig.status(&begun.timeline).await.is_none()).then_some(())
+        })
+        .await;
     }
 
     /// The seed asks for places as well as people, in the brief every seed
@@ -957,6 +1014,7 @@ pub(crate) mod tests {
             brief: None,
             catalog: rig.catalog.clone(),
             scale: rig.scale.clone(),
+            permits: rig.timelines.shared().permits.clone(),
             host,
         });
         let reason = eventually(async || match rig.status(&timeline).await {

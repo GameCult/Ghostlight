@@ -348,6 +348,12 @@ impl InferenceFault {
         self.class
     }
 
+    /// What this fault says happened, in words fixed at its construction: no
+    /// endpoint, key or provider text can reach it, so it is safe to show.
+    pub fn detail(&self) -> &'static str {
+        self.detail
+    }
+
     pub(super) fn requires_recovery(&self) -> bool {
         self.disposition == InferenceFaultDisposition::RecoveryRequired
     }
@@ -17601,6 +17607,39 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             .map_or(0, |row| row.deficit)
     }
 
+    /// A vault far larger than any request can carry seeds within the
+    /// connector's bounds: the seed reads a bounded excerpt of each of a bounded
+    /// number of notes, however many notes or bytes the vault holds.
+    #[tokio::test]
+    async fn a_seed_over_a_large_vault_asks_within_the_connector_bounds() {
+        let fixture = seed_mailbox(6).await;
+        let vault = tempfile::tempdir().unwrap();
+        for index in 0..60 {
+            std::fs::write(
+                vault.path().join(format!("The Low Sere {index}.md")),
+                "the low sere, the rain gate and the digger ".repeat(7_000),
+            )
+            .unwrap();
+        }
+        let snapshot = crate::vault::VaultSnapshot::build(&crate::vault::VaultProfile {
+            name: "large".into(),
+            root: vault.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let evidence = crate::vault::VaultEvidenceSource::from_snapshot(&snapshot, "", &[]).unwrap();
+        let script = seed_script(vec![tool_round(vec![], "round-0")]);
+        let runner = seed_runner(&fixture, script.clone(), fresh_store(), Arc::new(evidence));
+        runner.step().await.unwrap();
+        let seen = script.seen.lock().unwrap();
+        let sent = serde_json::to_vec(&seen[0]).unwrap().len();
+        assert!(sent > 8_000, "the vault's evidence reached the request ({sent} bytes)");
+        assert!(
+            sent < crate::sdk_inference::MAX_SIDECAR_FRAME_BYTES / 4,
+            "a seed request over a vault of 18 MB stays far under the frame bound ({sent} bytes)"
+        );
+    }
+
     /// Spec test 4. One session commits one Draft patch as the owner's own act,
     /// and every subject it declared qualifies.
     #[tokio::test]
@@ -17702,7 +17741,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(8).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 8).await.unwrap(), SeedOutcome::Clean);
         assert_eq!(
             root_deficit(&fixture.mailbox.snapshot().await.unwrap(), fixture.sere),
             0
@@ -17739,7 +17778,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(4).await.unwrap(), SeedOutcome::NoProgress);
+        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::NoProgress);
         assert_eq!(
             scripted.seen.lock().unwrap().len(),
             1,
@@ -18206,7 +18245,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             models().elaborator,
             None,
         );
-        assert_eq!(runner.sweep(3).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 3).await.unwrap(), SeedOutcome::Clean);
         let seeded = mailbox.snapshot().await.unwrap();
         assert!(
             seeded.scale_deficit.iter().all(|row| row.deficit == 0),
@@ -18817,7 +18856,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             store.clone(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(resumed.sweep(4).await.unwrap(), SeedOutcome::NoPatch);
+        assert_eq!(resumed.sweep(pool(1), 4).await.unwrap(), SeedOutcome::NoPatch);
         assert_eq!(
             scripted.seen.lock().unwrap().len(),
             SEED_ROUND_BUDGET,
@@ -18897,7 +18936,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             store.clone(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(4).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::Clean);
         let ids: BTreeSet<CommandId> = store.work.lock().unwrap().keys().copied().collect();
         assert_eq!(ids.len(), 2, "two landed sessions shared one derived id");
 
@@ -19060,7 +19099,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(4).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::Clean);
         drop(runner);
 
         let authenticated =

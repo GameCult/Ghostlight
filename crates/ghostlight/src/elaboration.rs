@@ -2250,10 +2250,20 @@ impl SeedRunner {
 
     /// One bounded sweep. The budget is the caller's, because who may spend a
     /// paid endpoint is a transport question and how far a deficit has fallen
-    /// is not.
-    pub async fn sweep(&self, sessions: usize) -> Result<SeedOutcome, ControllerError> {
+    /// is not. So is the ceiling: each session holds one permit of the
+    /// caller's pool for its whole step, the same pool every other lane
+    /// infers under, so a crowd of seeds cannot out-number the connector's
+    /// per-caller quota.
+    pub async fn sweep(
+        &self,
+        permits: Arc<Semaphore>,
+        sessions: usize,
+    ) -> Result<SeedOutcome, ControllerError> {
         let mut last = SeedOutcome::Clean;
         for _ in 0..sessions {
+            let Ok(_permit) = permits.clone().acquire_owned().await else {
+                break;
+            };
             last = self.step().await?;
             if !matches!(last, SeedOutcome::Committed) {
                 break;
