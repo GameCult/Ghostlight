@@ -6438,7 +6438,7 @@ pub(crate) mod tests {
         let personas = PersonaLane::new(
             ControllerPort::new(fixture.world.clone()),
             ScriptedPort::new(vec![
-                output("gestalt", vec![text_event("=== Mara ===\nMara tightens her grip on the ledger.")]),
+                output("gestalt", vec![text_event(&format!("=== {}: Mara ===\nMara tightens her grip on the ledger.", handle_for(persona_id(&snapshot))))]),
                 output("proj-narrate", vec![text_event("Quiet.")]),
             ]),
             "gpt-5.6-sol".into(),
