@@ -463,7 +463,7 @@ mod tests {
         assert!(refusal(&current, &world, json!({"depth": 3, "colour": "red"})).contains("`colour`"), "an unknown field is refused");
         assert!(refusal(&current, &world, json!({})).contains("changed nothing"));
         assert!(tune(&current, "[1]", &world, 0).unwrap_err().contains("not a JSON object"));
-        let person = id_text(world.subjects.iter().find(|subject| subject.label == "Warden").unwrap().id);
+        let person = id_text(world.subjects.iter().find(|subject| subject.label == "Player").unwrap().id);
         assert!(refusal(&current, &world, json!({"focus_add": [{"target": person, "lease_minutes": 5}]})).contains("not an institution"));
         // One good field beside a bad one changes nothing: the call is refused whole.
         assert!(tune(&current, r#"{"depth": 4, "bands": [-1]}"#, &world, 0).is_err());
@@ -523,9 +523,12 @@ mod tests {
     /// institution's own, none for an institution the world no longer holds.
     #[tokio::test]
     async fn a_target_is_the_node_that_governs_it() {
-        let (_, hierarchy, commons, gate) = world().await;
-        assert_eq!(Target::Place(commons).node(&hierarchy), Some(hierarchy.root()));
-        assert_eq!(Target::Place(gate).node(&hierarchy), Some(hierarchy.root()));
+        let (world, hierarchy, commons, gate) = world().await;
+        let anchor = |target: Target| hierarchy.nodes[&target.node(&hierarchy).unwrap()].anchor;
+        assert_eq!(anchor(Target::Place(commons)), NodeAnchor::Place(commons));
+        assert_eq!(anchor(Target::Place(gate)), NodeAnchor::Place(gate));
+        let warden = world.subjects.iter().find(|subject| subject.label == "Warden").unwrap().id;
+        assert_eq!(anchor(Target::Institution(warden)), NodeAnchor::Institution(warden));
         assert_eq!(Target::Institution(opaque::<SubjectId>()).node(&hierarchy), None);
     }
 
@@ -580,7 +583,7 @@ mod tests {
         let view = gears_view(&knobs, &world, &hierarchy, &[commons], &[(200, 2), (0, 0), (0, 0), (0, 0)]);
         assert!(view.contains("60, 360, 1440, 10080. Depth 2"), "{view}");
         assert!(view.contains("wave 200000 tokens, elaboration 200000 tokens"));
-        assert!(view.contains("The player\'s focus runs world."));
+        assert!(view.contains("The player\'s focus runs The Commons > world."));
         assert!(view.contains(&format!("Your focus: Gatehouse [{}], 60 more minutes.", id_text(gate))));
         assert!(!view.contains("Your focus: The Commons"), "a lapsed lease is not shown");
         assert!(view.contains("Asked to run in this turn\'s wave: Gatehouse."));
