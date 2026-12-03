@@ -47,6 +47,11 @@ pub(super) fn bounded_integer(min: u64, max: u64) -> Value {
     json!({"type": "integer", "minimum": min, "maximum": max})
 }
 
+/// An integer that may be negative, for a regard that can fall as well as rise.
+pub(super) fn signed_integer(min: i64, max: i64) -> Value {
+    json!({"type": "integer", "minimum": min, "maximum": max})
+}
+
 /// The same schema with the text the model reads beside it. Meaning that lives
 /// only in a prompt paragraph is lost by the time the model fills the field.
 pub(super) fn described(mut schema: Value, description: &str) -> Value {

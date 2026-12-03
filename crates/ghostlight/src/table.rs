@@ -1558,6 +1558,42 @@ pub fn table_view(snapshot: &WorldSnapshot) -> String {
         out.push_str(" none");
     }
 
+    // Derived by the kernel from sourced modifiers; the one reading the
+    // Persona's own view and the narrator also draw from. A prejudice toward a
+    // trait shows only once its holder knows the subject carries it.
+    out.push_str("\n  Regard (how each subject holds another, with what it rests on):");
+    let mut any_regard = false;
+    for subject in &snapshot.subjects {
+        for held in &subject.opinions {
+            any_regard = true;
+            let toward = label_for_any_id(snapshot, &id_text(held.toward))
+                .unwrap_or_else(|| format!("[{}]", id_text(held.toward)));
+            out.push_str(&format!(
+                " {} [{}] regards {} with {} ({:+}): {};",
+                subject.label,
+                id_text(subject.id),
+                toward,
+                crate::attitude::regard_word(held.total),
+                held.total,
+                joined(
+                    held.causes
+                        .iter()
+                        .map(|cause| crate::attitude::describe_cause(cause, |fact| {
+                            snapshot
+                                .facts
+                                .iter()
+                                .find(|entry| entry.id == fact)
+                                .map(|entry| entry.statement.as_str().to_owned())
+                        }))
+                        .collect()
+                )
+            ));
+        }
+    }
+    if !any_regard {
+        out.push_str(" none");
+    }
+
     out.push_str("\n  Persona material:");
     let mut any_material = false;
     for subject in &snapshot.subjects {

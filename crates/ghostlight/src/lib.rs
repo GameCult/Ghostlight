@@ -57,6 +57,7 @@
 
 mod action;
 mod aetheria;
+mod attitude;
 mod clock;
 mod consumer;
 mod controllers;
@@ -77,6 +78,9 @@ mod vault;
 mod verse;
 
 pub(crate) use action::ActionMismatch;
+pub(crate) use attitude::{
+    AttitudeCause, AttitudeKey, AttitudeModifier, AttitudeToward, TraitName,
+};
 pub(crate) use clock::Motion;
 pub use clock::{FictionalMinutes, TickMinutes};
 pub use consumer::{
@@ -931,6 +935,19 @@ struct WorldState {
     /// Pressure *on* each subject, keyed target-major then source. Never empty
     /// for a present key; no stored zero magnitude.
     pressures: BTreeMap<SubjectId, BTreeMap<PressureSource, PressureMagnitude>>,
+    /// How each subject regards others: sourced modifiers, never a stored
+    /// opinion (`attitude::opinion` derives it). Never empty for a present key;
+    /// no stored zero delta. Outside every scope digest: attitude constrains no
+    /// precondition. Absent from a world that has none, so such a world's state
+    /// and digests are what they were before attitude existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attitudes: BTreeMap<SubjectId, BTreeMap<AttitudeKey, AttitudeModifier>>,
+    /// The facts the world declares as evidence that a subject carries a trait:
+    /// what a prejudice reads, since a trait modifier applies to a subject only
+    /// while its holder knows one of these. Never empty for a present key.
+    /// Absent when empty, for the same reason as `attitudes`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    traits: BTreeMap<SubjectId, BTreeMap<TraitName, BTreeSet<EntityId>>>,
     /// When each subject was last given a decision opportunity it consumed.
     /// Absence means never. The debt term of the attention order and nothing
     /// else.
@@ -1094,6 +1111,11 @@ pub struct SubjectSnapshot {
     /// subject's state, and the actor already sees the commitment that produced
     /// it.
     pub(crate) pressures: Vec<PressureSnapshot>,
+    /// How this subject regards each subject it has an opinion of, derived by
+    /// `attitude::opinion` at snapshot time: never stored, so there is one
+    /// answer for the Dungeon Master's table, a Persona's own view, and the
+    /// narrator. View-only, covered by no digest of its own.
+    pub(crate) opinions: Vec<OpinionSnapshot>,
     /// This subject's own dependencies, lowered from `components.dependencies`
     /// (private to this module) so the play table's omniscient view can print
     /// what a `release` may name without reaching into `ScopeComponents`
@@ -1131,6 +1153,17 @@ pub(crate) struct CommitmentSnapshot {
 pub(crate) struct PressureSnapshot {
     pub(crate) source: PressureSource,
     pub(crate) magnitude: PressureMagnitude,
+}
+
+/// One subject's derived regard for another, with its strongest causes. A trait
+/// prejudice appears only once the holder knows the subject carries the trait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpinionSnapshot {
+    pub(crate) toward: SubjectId,
+    /// Clamped to `-MAX_ATTITUDE..=MAX_ATTITUDE`.
+    pub(crate) total: i32,
+    /// At most `OPINION_CAUSES_SHOWN`, strongest first.
+    pub(crate) causes: Vec<attitude::OpinionCause>,
 }
 
 /// What a subject knows of one fact. `standing` carries no `EvidenceRef`: a
@@ -2109,6 +2142,8 @@ impl WorldState {
             commitments: BTreeMap::new(),
             persona_material: BTreeMap::new(),
             pressures: BTreeMap::new(),
+            attitudes: BTreeMap::new(),
+            traits: BTreeMap::new(),
             last_opportunity_at: BTreeMap::new(),
             now: FictionalMinutes::default(),
             scale_intent: WorldScaleIntent::default(),
@@ -3307,6 +3342,50 @@ fn apply_operation(
             }
             set_pressure(state, *target, *source, 0);
         }
+        ResolvedOp::AdjustAttitude {
+            holder,
+            key,
+            delta,
+            decay,
+        } => {
+            let regards_live = match &key.toward {
+                AttitudeToward::Subject(target) => state.subjects.contains_key(target),
+                AttitudeToward::Trait(name) => patch::is_civic_name(&name.0),
+            };
+            let rests_on_known = match &key.cause {
+                AttitudeCause::Rumour { fact } => state.facts.contains_key(fact),
+                _ => true,
+            };
+            if !state.subjects.contains_key(holder)
+                || !regards_live
+                || !rests_on_known
+                || !attitude::is_valid_delta(*delta)
+                || !attitude::is_valid_decay(*decay)
+                || key.toward == AttitudeToward::Subject(*holder)
+            {
+                return Err(unknown());
+            }
+            attitude::adjust(state, *holder, key.clone(), *delta, *decay);
+        }
+        ResolvedOp::DeclareTrait {
+            subject,
+            name,
+            fact,
+        } => {
+            if !state.subjects.contains_key(subject)
+                || !state.facts.contains_key(fact)
+                || !patch::is_civic_name(&name.0)
+            {
+                return Err(unknown());
+            }
+            state
+                .traits
+                .entry(*subject)
+                .or_default()
+                .entry(name.clone())
+                .or_default()
+                .insert(*fact);
+        }
         ResolvedOp::Retire { subject } => {
             let scope = DecisionScope {
                 subject_id: *subject,
@@ -4249,6 +4328,17 @@ fn snapshot(state: &WorldState) -> Result<WorldSnapshot, KernelError> {
                     .map(|(source, magnitude)| PressureSnapshot {
                         source: *source,
                         magnitude: *magnitude,
+                    })
+                    .collect(),
+                opinions: attitude::opinions_held(state, *subject_id)
+                    .into_iter()
+                    .map(|(toward, mut held)| {
+                        held.causes.truncate(attitude::OPINION_CAUSES_SHOWN);
+                        OpinionSnapshot {
+                            toward,
+                            total: held.total,
+                            causes: held.causes,
+                        }
                     })
                     .collect(),
                 qualified: qualifies(state, *subject_id),
@@ -5354,6 +5444,16 @@ fn operation_ground(
             }
             (subjects, places(named), routes)
         }
+        // An attitude is the holder's own state about another subject, so both
+        // are ground; a trait names none.
+        ResolvedOp::AdjustAttitude { holder, key, .. } => {
+            let mut subjects = vec![*holder];
+            if let AttitudeToward::Subject(target) = &key.toward {
+                subjects.push(*target);
+            }
+            (subjects, Vec::new(), Vec::new())
+        }
+        ResolvedOp::DeclareTrait { subject, .. } => (vec![*subject], Vec::new(), Vec::new()),
         // Confinement never reaches these through the ordinary ground check:
         // `confine_to_ground` refuses `Retire`, `GrantAffordance`, and
         // `RevokeAffordance` unconditionally for every confined author before
@@ -13206,6 +13306,8 @@ mod clock_tests {
     };
     use super::*;
     use std::path::Path;
+
+    mod attitude_tests;
 
     /// The canonical IDs of the clock fixture: a hall containing a yard, a
     /// dead end reached by exactly one route, three subjects, a resource, and

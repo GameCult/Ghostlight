@@ -733,6 +733,55 @@ pub(super) fn verify_state_shape(state: &WorldState) -> Result<(), JournalError>
             ));
         }
     }
+    // Attitude: a holder and its target are canonical subjects, a delta is
+    // nonzero and bounded, a stamp is not from the future, and a rumour rests
+    // on a fact that exists. A trait row names a canonical subject, a civic
+    // trait name, and at least one real fact.
+    for (holder, held) in &state.attitudes {
+        let modifier_is_canonical = |key: &super::AttitudeKey, modifier: &super::AttitudeModifier| {
+            let toward_is_canonical = match &key.toward {
+                super::AttitudeToward::Subject(target) => {
+                    state.subjects.contains_key(target) && target != holder
+                }
+                super::AttitudeToward::Trait(name) => super::patch::is_civic_name(&name.0),
+            };
+            let cause_is_canonical = match &key.cause {
+                super::AttitudeCause::Rumour { fact } => {
+                    state.facts.contains_key(fact)
+                        && matches!(key.toward, super::AttitudeToward::Subject(_))
+                }
+                _ => true,
+            };
+            toward_is_canonical
+                && cause_is_canonical
+                && crate::attitude::is_valid_delta(modifier.delta)
+                && crate::attitude::is_valid_decay(modifier.decay)
+                && modifier.since <= state.now
+        };
+        if !state.subjects.contains_key(holder)
+            || held.is_empty()
+            || !held.iter().all(|(key, modifier)| modifier_is_canonical(key, modifier))
+        {
+            return Err(JournalError::Corrupt(
+                "an attitude row does not name a canonical holder, target, cause, and bounded delta"
+                    .into(),
+            ));
+        }
+    }
+    for (subject_id, carried) in &state.traits {
+        if !state.subjects.contains_key(subject_id)
+            || carried.is_empty()
+            || carried.iter().any(|(name, evidence)| {
+                !super::patch::is_civic_name(&name.0)
+                    || evidence.is_empty()
+                    || !evidence.iter().all(|fact| state.facts.contains_key(fact))
+            })
+        {
+            return Err(JournalError::Corrupt(
+                "a trait row does not name a canonical subject, trait, and fact".into(),
+            ));
+        }
+    }
     if state
         .last_opportunity_at
         .iter()
@@ -2990,4 +3039,118 @@ mod custody_tests {
             "the chain digest answered for the authority check: {detail}"
         );
     }
+
+    /// Attitude replays exactly: a restart rebuilds the same modifiers, traits
+    /// and digest from the commits, and a row nobody's command wrote, whether
+    /// edited, planted, or re-sealed under a digest that agrees with it, stops
+    /// the history from recovering.
+    #[test]
+    fn attitude_replays_exactly_and_a_forged_row_fails_replay() {
+        use crate::attitude::{AttitudeBasisRef, AttitudeCause, AttitudeKey, AttitudeToward, AttitudeTowardRef, TraitName};
+        use crate::tests::{auth_principal, creation, operations, owner, speech_world, submit_owner};
+        use crate::{ComponentOp, Ref};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.cc");
+        let (mut kernel, _) =
+            WorldKernel::create(&path, creation(CommandId::new(), "Attitude"), &auth_principal(owner()))
+                .unwrap();
+        let (speech, _) = speech_world(&mut kernel);
+        let before = kernel.snapshot().unwrap();
+        submit_owner(
+            &mut kernel,
+            &before,
+            operations(vec![
+                ComponentOp::AdjustAttitude {
+                    holder: Ref::Existing(speech.listener),
+                    toward: Ref::Existing(speech.speaker),
+                    delta: -30,
+                    decay: None,
+                },
+                ComponentOp::DeclareTrait {
+                    subject: Ref::Existing(speech.speaker),
+                    name: TraitName("outlander".into()),
+                    fact: Ref::Existing(speech.flood),
+                },
+                ComponentOp::DeclareAttitude {
+                    holder: Ref::Existing(speech.listener),
+                    toward: AttitudeTowardRef::Trait(TraitName("outlander".into())),
+                    delta: -10,
+                    basis: AttitudeBasisRef::Prejudice,
+                    decay: None,
+                },
+            ]),
+        );
+        assert!(!kernel.state.attitudes.is_empty() && !kernel.state.traits.is_empty());
+
+        let rows = |state: &WorldState| -> Vec<CultCacheEnvelope> {
+            let mut rows: Vec<CultCacheEnvelope> = kernel
+                .journal
+                .commits
+                .values()
+                .map(|commit| {
+                    envelope(COMMIT_ROW, COMMIT_SCHEMA, commit.command.id().key(), commit).unwrap()
+                })
+                .collect();
+            rows.push(envelope(STATE_ROW, STATE_SCHEMA, state.world_id.key(), state).unwrap());
+            rows
+        };
+        let (_, recovered, _) = recover(rows(&kernel.state), None).expect("the honest history recovers");
+        assert_eq!(recovered, kernel.state);
+        assert_eq!(recovered.state_digest, kernel.state.state_digest);
+
+        let planted = AttitudeKey {
+            toward: AttitudeToward::Subject(speech.listener),
+            cause: AttitudeCause::Prejudice,
+        };
+        let forgeries: Vec<(&str, Box<dyn Fn(&mut WorldState)>)> = vec![
+            (
+                "a grievance edited",
+                Box::new(|state| {
+                    let held = state.attitudes.get_mut(&speech.listener).unwrap();
+                    held.values_mut().next().unwrap().delta = -90;
+                }),
+            ),
+            (
+                "an attitude planted",
+                Box::new(move |state| {
+                    state.attitudes.entry(speech.speaker).or_default().insert(
+                        planted.clone(),
+                        crate::AttitudeModifier {
+                            delta: -50,
+                            since: state.now,
+                            decay: None,
+                        },
+                    );
+                }),
+            ),
+            (
+                "a grievance erased",
+                Box::new(|state| {
+                    state.attitudes.clear();
+                }),
+            ),
+            (
+                "a trait erased",
+                Box::new(|state| {
+                    state.traits.clear();
+                }),
+            ),
+        ];
+        for (name, forge) in forgeries {
+            let mut forged = kernel.state.clone();
+            forge(&mut forged);
+            assert!(
+                matches!(recover(rows(&forged), None), Err(JournalError::Corrupt(_))),
+                "{name}: a forged attitude row replayed"
+            );
+            // Re-sealed under a digest that agrees with the forgery.
+            forged.state_digest = crate::state_digest(&forged).unwrap();
+            assert!(
+                matches!(recover(rows(&forged), None), Err(JournalError::Corrupt(_))),
+                "{name}: a re-sealed forged attitude row replayed"
+            );
+        }
+    }
+
 }
