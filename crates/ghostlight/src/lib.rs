@@ -114,9 +114,9 @@ pub use aetheria::{
 pub use cover::{AgencyGraph, Cell, Cover, CoverBudget, CoverBudgetError, TickIndex, derive_cover};
 pub use hierarchy::{Hierarchy, Node, NodeAnchor, NodeId};
 pub use wave::{
-    Deferral, Focus, FrozenCell, GestaltKnobs, GestaltKnobsError, NodeOutcome, NodeTurn, Refusal,
-    RefusalReason, UnattributedCall, Wave, WaveClock, WaveOutcome, WaveStop, plan_wave,
-    run_frozen_cells,
+    Deferral, DeferredNode, Focus, FrozenCell, GestaltKnobs, GestaltKnobsError, NodeOutcome, NodeReport,
+    NodeTurn, Refusal, RefusalReason, UnattributedCall, Wave, WaveClock, WaveOutcome, WaveStop,
+    act_line, acts_since, deferred_nodes, node_label, node_reports, plan_wave, run_frozen_cells,
 };
 pub use elaboration::{
     ElaborationCheckpoint, ElaborationRunner, ElaboratorSession, SweepReport, EvidenceError, EvidenceQuery,
@@ -168,7 +168,7 @@ pub use vault::{
 pub use verse::{
     CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, CreateVerseWorldIntent, Lane, LaneTokens,
     NodeSpend, ProviderCallRecord, WaveSpend,
-    RUN_RECORD_SCHEMA, DeferredNode, NodeReport, RecordedKnobs, RecordingInferencePort, RunClaim,
+    RUN_RECORD_SCHEMA, RecordedKnobs, RecordingInferencePort, RunClaim,
     ReplayInferencePort, RunField, RunId, RunOutcome, RunStart, RunStatus, TickCheckpoint,
     TickReport, VerseGenesisError, VerseRunConfig, VerseRunError, VerseRunRecord, VerseRunStore,
     call_run_id, run_manual,

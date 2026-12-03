@@ -14,7 +14,7 @@ pub use calls::{
     WaveSpend,
 };
 pub use run::{
-    RUN_RECORD_SCHEMA, DeferredNode, NodeReport, RecordedKnobs, RunClaim, RunOutcome, RunStatus,
+    RUN_RECORD_SCHEMA, RecordedKnobs, RunClaim, RunOutcome, RunStatus,
     TickCheckpoint, TickReport, VerseRunConfig, VerseRunError, VerseRunRecord, VerseRunStore,
     call_run_id, run_manual,
 };
