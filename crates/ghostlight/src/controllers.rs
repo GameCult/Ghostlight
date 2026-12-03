@@ -4963,6 +4963,7 @@ impl SelectedDecision {
             "redress": self.projector_redress(),
             "commitments": self.projector_commitments(),
             "pressures": self.projector_pressures(),
+            "regard": self.projector_regard(),
         }))
         .map_err(|error| ControllerError::Serialization(error.to_string()))
     }
@@ -4992,6 +4993,7 @@ impl SelectedDecision {
             ("redress", Value::Array(self.projector_redress())),
             ("commitments", Value::Array(self.projector_commitments())),
             ("pressures", Value::Array(self.projector_pressures())),
+            ("regard", Value::Array(self.narrator_regard())),
         ];
         let present: serde_json::Map<String, Value> = fields
             .into_iter()
@@ -5000,6 +5002,65 @@ impl SelectedDecision {
             .collect();
         serde_json::to_string_pretty(&Value::Object(present))
             .map_err(|error| ControllerError::Serialization(error.to_string()))
+    }
+
+    /// What one derived opinion rests on, as the clauses every reader of it
+    /// shares. A rumour's own words are named only if this view's subject
+    /// holds the fact, which the kernel already required for it to count.
+    fn regard_because(&self, held: &crate::OpinionSnapshot) -> Vec<String> {
+        held.causes
+            .iter()
+            .map(|cause| {
+                crate::attitude::describe_cause(cause, |fact| {
+                    self.snapshot
+                        .facts
+                        .iter()
+                        .find(|entry| entry.id == fact)
+                        .map(|entry| entry.statement.as_str().to_owned())
+                })
+            })
+            .collect()
+    }
+
+    /// This subject's own standing grudges, fondnesses and prejudices as it
+    /// carries them: how it holds each party and what that rests on. The
+    /// kernel derived the number and the causes; this only words them.
+    fn projector_regard(&self) -> Vec<Value> {
+        self.subject
+            .opinions
+            .iter()
+            .map(|held| {
+                json!({
+                    "of": self.subject_label(held.toward),
+                    "you_regard_them_with": crate::attitude::regard_word(held.total),
+                    "strength": held.total,
+                    "because": self.regard_because(held),
+                })
+            })
+            .collect()
+    }
+
+    /// How each person standing with the player holds the player, from the
+    /// same derived opinion their own Persona is given, so the storyteller
+    /// renders the attitude the world committed and invents none.
+    fn narrator_regard(&self) -> Vec<Value> {
+        let Some(here) = self.subject.position else {
+            return Vec::new();
+        };
+        self.snapshot
+            .subjects
+            .iter()
+            .filter(|other| other.id != self.subject.id && other.position == Some(here))
+            .filter_map(|other| {
+                let held = other.opinions.iter().find(|held| held.toward == self.subject.id)?;
+                Some(json!({
+                    "who": other.label,
+                    "regards_the_player_with": crate::attitude::regard_word(held.total),
+                    "strength": held.total,
+                    "because": self.regard_because(held),
+                }))
+            })
+            .collect()
     }
 
     /// The open routes that leave the subject's place, with where each leads.
@@ -8423,6 +8484,7 @@ mod tests {
             ],
             commitments: Vec::new(),
             pressures: Vec::new(),
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: false,
             material: None,
@@ -8454,6 +8516,7 @@ mod tests {
             }],
             commitments: Vec::new(),
             pressures: Vec::new(),
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: false,
             material: None,
@@ -8579,6 +8642,7 @@ mod tests {
             }],
             commitments: Vec::new(),
             pressures: Vec::new(),
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: false,
             material: None,
@@ -10241,6 +10305,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             ],
             commitments: Vec::new(),
             pressures: Vec::new(),
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: false,
             material: None,
@@ -10264,6 +10329,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             knowledge: Vec::new(),
             commitments: Vec::new(),
             pressures: Vec::new(),
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: false,
             material: None,
@@ -10390,6 +10456,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             knowledge: Vec::new(),
             commitments: Vec::new(),
             pressures: Vec::new(),
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: false,
             material: None,
@@ -10416,6 +10483,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             knowledge: Vec::new(),
             commitments: Vec::new(),
             pressures: Vec::new(),
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: false,
             material: None,
@@ -10868,6 +10936,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             knowledge: Vec::new(),
             commitments,
             pressures,
+            opinions: Vec::new(),
             dependencies: Vec::new(),
             qualified: true,
             material: None,
@@ -22304,5 +22373,83 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         drop((a, b, c));
         drop(mailbox);
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod regard_projection_tests {
+    use super::*;
+    use crate::attitude::{AttitudeBasisRef, AttitudeTowardRef, TraitName};
+    use crate::tests::{auth_principal, creation, opportunity_for, operations, owner, speech_world, submit_owner};
+    use crate::{ComponentOp, Ref, WorldKernel};
+
+    /// The listener holds the speaker (the player, here) in hostility for a
+    /// deed. The kernel derived it once; the Persona's own view, the
+    /// storyteller's view of who stands with the player, and the table all
+    /// carry that same reading and its cause.
+    #[test]
+    fn a_wronged_persona_and_the_narrator_are_handed_the_committed_regard() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut kernel = WorldKernel::create(
+            directory.path().join("world.cc"),
+            creation(CommandId::new(), "Regard"),
+            &auth_principal(owner()),
+        )
+        .unwrap()
+        .0;
+        let (speech, active) = speech_world(&mut kernel);
+        submit_owner(
+            &mut kernel,
+            &active,
+            operations(vec![
+                ComponentOp::AdjustAttitude {
+                    holder: Ref::Existing(speech.listener),
+                    toward: Ref::Existing(speech.speaker),
+                    delta: -60,
+                    decay: None,
+                },
+                ComponentOp::DeclareAttitude {
+                    holder: Ref::Existing(speech.bystander),
+                    toward: AttitudeTowardRef::Trait(TraitName("outlander".into())),
+                    delta: -50,
+                    basis: AttitudeBasisRef::Prejudice,
+                    decay: None,
+                },
+            ]),
+        );
+        let snapshot = kernel.snapshot().unwrap();
+        let select = |subject| {
+            let subject_snapshot = snapshot
+                .subjects
+                .iter()
+                .find(|candidate| candidate.id == subject)
+                .unwrap()
+                .clone();
+            SelectedDecision {
+                opportunity: opportunity_for(&snapshot, subject),
+                snapshot: snapshot.clone(),
+                subject: subject_snapshot,
+                granted: Vec::new(),
+            }
+        };
+
+        // The wronged Persona sees how it holds the player, and why.
+        let persona = select(speech.listener).projector_context().unwrap();
+        assert!(persona.contains("\"you_regard_them_with\": \"hostility\""), "{persona}");
+        assert!(persona.contains("\"strength\": -60"), "{persona}");
+        assert!(persona.contains("a grievance (-60)"), "{persona}");
+
+        // A subject nobody wronged is handed no regard, and the prejudiced one
+        // has none yet: nobody has told it anyone is an outlander.
+        for quiet in [speech.speaker, speech.bystander] {
+            let context = select(quiet).projector_context().unwrap();
+            assert!(context.contains("\"regard\": []"), "{context}");
+        }
+
+        // The narrator, over the player's slice, is told who regards the
+        // player how, from the same derived opinion.
+        let narrator = select(speech.speaker).narrator_context().unwrap();
+        assert!(narrator.contains("\"regards_the_player_with\": \"hostility\""), "{narrator}");
+        assert!(narrator.contains("a grievance (-60)"), "{narrator}");
     }
 }

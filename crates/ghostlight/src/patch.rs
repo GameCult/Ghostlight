@@ -11,6 +11,10 @@
 //! Resolution accumulates the complete mismatch set first and allocates only
 //! after that set is empty, so a rejected patch never mints an ID.
 
+use super::attitude::{
+    self, AttitudeBasisRef, AttitudeCause, AttitudeKey, AttitudeToward, AttitudeTowardRef, MAX_ATTITUDE,
+    TraitName,
+};
 use super::clock::{FictionalMinutes, TickMinutes};
 use super::tool_schema;
 use super::grammar::GrammarRefusal;
@@ -777,6 +781,16 @@ pub(crate) enum ComponentOpKind {
         by: PressureMagnitude,
     },
     ResolvePressure,
+    /// The holder is the slot's one referent and the regarded subject is the
+    /// acting subject, so a proposer cannot make a third party hate someone else.
+    /// The delta and the fade are fixed on the variant, like `AdvancePressure`'s
+    /// `by`: a world authoring `insult`, `threaten`, or `gift` sets how far it
+    /// moves regard, within `MAX_ATTITUDE`, and a proposer's hand never does.
+    /// The cause is the invoking command, derived at lowering.
+    AdjustAttitude {
+        delta: i16,
+        decay: Option<TickMinutes>,
+    },
 }
 
 /// The referent shape of one operation: the single source of both the
@@ -821,7 +835,10 @@ impl ComponentOpKind {
             // referent to bind, so the action lane authors `Routine` and
             // `Obligation` and the patch lane authors goals.
             Self::CreateCommitment { .. } => vec![subject(), subject()],
-            Self::AdvancePressure { .. } | Self::ReducePressure { .. } | Self::ResolvePressure => {
+            Self::AdvancePressure { .. }
+            | Self::ReducePressure { .. }
+            | Self::ResolvePressure
+            | Self::AdjustAttitude { .. } => {
                 vec![subject()]
             }
         }
@@ -1311,6 +1328,38 @@ pub(crate) enum ComponentOp {
         source: PressureSourceRef,
         target: Ref<SubjectId>,
     },
+    /// A deed changed how `holder` regards `toward`: a negative delta is a
+    /// grievance, a positive one a favor, either named for this command. Adds
+    /// to the modifier this command already wrote, saturating at
+    /// `MAX_ATTITUDE`; `decay` is the span over which the term fades, or
+    /// `None` for a grudge that does not.
+    AdjustAttitude {
+        holder: Ref<SubjectId>,
+        toward: Ref<SubjectId>,
+        delta: i16,
+        decay: Option<TickMinutes>,
+    },
+    /// A regard the world holds without a deed behind it: prejudice toward a
+    /// trait or a person, or an opinion resting on a rumour the holder must
+    /// still believe. This is the dislike a player cannot account for. A
+    /// rumour can only regard a subject, because belief in it is what makes it
+    /// apply to anyone.
+    DeclareAttitude {
+        holder: Ref<SubjectId>,
+        toward: AttitudeTowardRef,
+        delta: i16,
+        basis: AttitudeBasisRef,
+        decay: Option<TickMinutes>,
+    },
+    /// The world's statement that `subject` carries `name`, evidenced by `fact`:
+    /// a species, a faction, a look, a rumour about them. A holder's prejudice
+    /// against the trait applies to the subject only while the holder knows
+    /// that fact.
+    DeclareTrait {
+        subject: Ref<SubjectId>,
+        name: TraitName,
+        fact: Ref<EntityId>,
+    },
     /// Ends a subject's turn for good: no opportunity, no position, no
     /// audience, its history kept. Only the owner and `Play` may write it.
     Retire {
@@ -1755,6 +1804,12 @@ pub enum Mismatch {
     /// A lens weight set with no nonzero weight, at genesis or in
     /// `SetLensWeights`. A single zero weight is admitted and never draws.
     LensWeightsNeverDraw,
+    /// An attitude write whose delta is zero or beyond the bound, that regards
+    /// its own holder, or whose rumour names a trait; or a trait name that is
+    /// not `[a-z][a-z0-9_]{0,47}`.
+    InvalidAttitude {
+        site: Site,
+    },
     /// A jurisdictional author wrote outside its jurisdiction. The owner is
     /// unconfined and never sees this.
     OutsideJurisdiction {
@@ -2089,6 +2144,19 @@ pub(crate) enum ResolvedOp {
     ResolvePressure {
         source: PressureSource,
         target: SubjectId,
+    },
+    /// Adds `delta` to the modifier at `key`, saturating, and restamps it.
+    /// Deeds and declarations are the same write at different keys.
+    AdjustAttitude {
+        holder: SubjectId,
+        key: AttitudeKey,
+        delta: i16,
+        decay: Option<TickMinutes>,
+    },
+    DeclareTrait {
+        subject: SubjectId,
+        name: TraitName,
+        fact: EntityId,
     },
     Retire {
         subject: SubjectId,
@@ -2505,7 +2573,7 @@ pub(super) const ACTOR_ROLE: &str = "actor";
 /// Authority kinds, office names, and grievance kinds share the affordance
 /// alphabet: world-declared, kernel-opaque, and safe to surface in a generated
 /// tool description.
-pub(super) fn is_civic_name(value: &str) -> bool {
+pub(crate) fn is_civic_name(value: &str) -> bool {
     is_tool_name(value, 48)
 }
 
@@ -2772,6 +2840,11 @@ fn validate_affordance(
             .any(|name| !is_civic_name(name))
         {
             mismatches.push(Mismatch::InvalidCivicName { site: site() });
+        }
+        if let ComponentOpKind::AdjustAttitude { delta, decay } = &slot.op_kind
+            && (!attitude::is_valid_delta(*delta) || !attitude::is_valid_decay(*decay))
+        {
+            mismatches.push(Mismatch::InvalidAttitude { site: site() });
         }
         if slot.roles.len() != arity.len() {
             mismatches.push(Mismatch::SlotRoleArity {
@@ -3988,6 +4061,130 @@ pub(super) fn resolve_patch(
                 if pressures.remove(&(target_key, source_key)).is_none() {
                     mismatches.push(Mismatch::NoOperationEffect {
                         operation: position,
+                    });
+                }
+            }
+            // Attitude writes add to a modifier and saturate, so none can be a
+            // no-op the resolver must predict: the only state they consult is
+            // referents and shape, which is all that is checked here.
+            ComponentOp::AdjustAttitude {
+                holder,
+                toward,
+                delta,
+                decay,
+            } => {
+                let holder_key = resolve_subject(
+                    Site::Operation(position),
+                    holder,
+                    &index,
+                    &state.subjects,
+                    &mut mismatches,
+                );
+                let toward_key = resolve_subject(
+                    Site::Operation(position),
+                    toward,
+                    &index,
+                    &state.subjects,
+                    &mut mismatches,
+                );
+                let (Some(holder_key), Some(toward_key)) = (holder_key, toward_key) else {
+                    continue;
+                };
+                if !attitude::is_valid_delta(*delta)
+                    || !attitude::is_valid_decay(*decay)
+                    || holder_key == toward_key
+                {
+                    mismatches.push(Mismatch::InvalidAttitude {
+                        site: Site::Operation(position),
+                    });
+                } else if retired.contains(&holder_key) {
+                    mismatches.push(Mismatch::RetiredSubjectActed {
+                        operation: position,
+                    });
+                }
+            }
+            ComponentOp::DeclareAttitude {
+                holder,
+                toward,
+                delta,
+                basis,
+                decay,
+            } => {
+                let holder_key = resolve_subject(
+                    Site::Operation(position),
+                    holder,
+                    &index,
+                    &state.subjects,
+                    &mut mismatches,
+                );
+                let toward_key = match toward {
+                    AttitudeTowardRef::Subject(reference) => resolve_subject(
+                        Site::Operation(position),
+                        reference,
+                        &index,
+                        &state.subjects,
+                        &mut mismatches,
+                    )
+                    .map(Some),
+                    AttitudeTowardRef::Trait(_) => Some(None),
+                };
+                let basis_resolved = match basis {
+                    AttitudeBasisRef::Rumour { fact } => resolve_entity(
+                        Site::Operation(position),
+                        EntityKind::Fact,
+                        fact,
+                        &index,
+                        &state.entities,
+                        &mut mismatches,
+                    )
+                    .map(|_| ()),
+                    AttitudeBasisRef::Prejudice => Some(()),
+                };
+                let (Some(holder_key), Some(toward_key), Some(())) =
+                    (holder_key, toward_key, basis_resolved)
+                else {
+                    continue;
+                };
+                let names_bad_trait = matches!(
+                    toward,
+                    AttitudeTowardRef::Trait(name) if !is_civic_name(&name.0)
+                );
+                let rumour_of_a_trait = matches!(toward, AttitudeTowardRef::Trait(_))
+                    && matches!(basis, AttitudeBasisRef::Rumour { .. });
+                if !attitude::is_valid_delta(*delta)
+                    || !attitude::is_valid_decay(*decay)
+                    || names_bad_trait
+                    || rumour_of_a_trait
+                    || toward_key.as_ref() == Some(&holder_key)
+                {
+                    mismatches.push(Mismatch::InvalidAttitude {
+                        site: Site::Operation(position),
+                    });
+                } else if retired.contains(&holder_key) {
+                    mismatches.push(Mismatch::RetiredSubjectActed {
+                        operation: position,
+                    });
+                }
+            }
+            ComponentOp::DeclareTrait { subject, name, fact } => {
+                let subject_key = resolve_subject(
+                    Site::Operation(position),
+                    subject,
+                    &index,
+                    &state.subjects,
+                    &mut mismatches,
+                );
+                let fact_key = resolve_entity(
+                    Site::Operation(position),
+                    EntityKind::Fact,
+                    fact,
+                    &index,
+                    &state.entities,
+                    &mut mismatches,
+                );
+                if subject_key.is_some() && fact_key.is_some() && !is_civic_name(&name.0) {
+                    mismatches.push(Mismatch::InvalidAttitude {
+                        site: Site::Operation(position),
                     });
                 }
             }
@@ -5638,6 +5835,50 @@ pub(super) fn resolve_patch(
                 source: pressure_source_of(source),
                 target: subject_id_of(&key_of(target)),
             },
+            ComponentOp::AdjustAttitude {
+                holder,
+                toward,
+                delta,
+                decay,
+            } => ResolvedOp::AdjustAttitude {
+                holder: subject_id_of(&key_of(holder)),
+                key: AttitudeKey {
+                    toward: AttitudeToward::Subject(subject_id_of(&key_of(toward))),
+                    cause: attitude::deed_cause(*delta, command_id),
+                },
+                delta: *delta,
+                decay: *decay,
+            },
+            ComponentOp::DeclareAttitude {
+                holder,
+                toward,
+                delta,
+                basis,
+                decay,
+            } => ResolvedOp::AdjustAttitude {
+                holder: subject_id_of(&key_of(holder)),
+                key: AttitudeKey {
+                    toward: match toward {
+                        AttitudeTowardRef::Subject(reference) => {
+                            AttitudeToward::Subject(subject_id_of(&key_of(reference)))
+                        }
+                        AttitudeTowardRef::Trait(name) => AttitudeToward::Trait(name.clone()),
+                    },
+                    cause: match basis {
+                        AttitudeBasisRef::Prejudice => AttitudeCause::Prejudice,
+                        AttitudeBasisRef::Rumour { fact } => AttitudeCause::Rumour {
+                            fact: entity_id_of(&key_of(fact)),
+                        },
+                    },
+                },
+                delta: *delta,
+                decay: *decay,
+            },
+            ComponentOp::DeclareTrait { subject, name, fact } => ResolvedOp::DeclareTrait {
+                subject: subject_id_of(&key_of(subject)),
+                name: name.clone(),
+                fact: entity_id_of(&key_of(fact)),
+            },
             ComponentOp::Retire { subject } => ResolvedOp::Retire {
                 subject: subject_id_of(&key_of(subject)),
             },
@@ -6114,6 +6355,8 @@ pub(crate) enum PatchFieldKind {
     Quantity,
     Cost,
     Magnitude,
+    /// A signed regard, `-MAX_ATTITUDE..=MAX_ATTITUDE`; zero is refused at resolve.
+    Attitude,
     Minutes,
     OptionalPeriod,
     Evidence,
@@ -6143,6 +6386,8 @@ pub(crate) enum CompositeShape {
     AudienceRef,
     AuthoredSource,
     PressureSourceRef,
+    AttitudeToward,
+    AttitudeBasis,
     CommitmentKey,
     PreconditionRef,
     RoleSpec,
@@ -6693,6 +6938,51 @@ pub(crate) const PATCH_TOOLS: &[PatchTool] = &[
         },
     },
     PatchTool {
+        name: "adjust_attitude",
+        description: "Record that a deed changed how one subject regards another: a negative delta is a grievance (an insult, a threat, a betrayal, a wreck), a positive one a favor (a gift, a rescue). The regard is what the holder carries into every later meeting, so the holder acts on it. The delta is -100..100; repeated deeds are separate grievances that add up; the optional decay is the number of minutes over which the regard fades, and none is a grudge that stays.",
+        fields: &[
+            field("holder", PatchFieldKind::Reference("subject")),
+            field("toward", PatchFieldKind::Reference("subject")),
+            field("delta", PatchFieldKind::Attitude),
+            field("decay", PatchFieldKind::OptionalPeriod),
+        ],
+        shape: PatchToolShape::Operate {
+            variant: "adjust_attitude",
+        },
+    },
+    PatchTool {
+        name: "declare_attitude",
+        description: "Declare a regard that rests on no deed of the player's: prejudice toward a trait (the holder dislikes everyone it learns is an outlander) or toward one person for reasons nobody can name, or an opinion resting on a rumour the holder must still believe. Prejudice toward a trait applies only to subjects the holder knows carry it (see declare_trait). The delta is -100..100.",
+        fields: &[
+            field("holder", PatchFieldKind::Reference("subject")),
+            field(
+                "toward",
+                PatchFieldKind::Composite(CompositeShape::AttitudeToward),
+            ),
+            field("delta", PatchFieldKind::Attitude),
+            field(
+                "basis",
+                PatchFieldKind::Composite(CompositeShape::AttitudeBasis),
+            ),
+            field("decay", PatchFieldKind::OptionalPeriod),
+        ],
+        shape: PatchToolShape::Operate {
+            variant: "declare_attitude",
+        },
+    },
+    PatchTool {
+        name: "declare_trait",
+        description: "Declare that a subject carries a trait (a species, a faction, a look, a rumour about them), evidenced by one fact. A holder's prejudice against the trait reaches the subject only while the holder knows that fact; one who never learned it is untouched.",
+        fields: &[
+            field("subject", PatchFieldKind::Reference("subject")),
+            field("name", PatchFieldKind::Name("the trait's name")),
+            field("fact", PatchFieldKind::Reference("fact")),
+        ],
+        shape: PatchToolShape::Operate {
+            variant: "declare_trait",
+        },
+    },
+    PatchTool {
         name: "retire",
         description: "Retire a subject for good: no opportunity, no position, no audience, its history kept. Only the owner and the play table may retire.",
         fields: &[field("subject", PatchFieldKind::Reference("subject"))],
@@ -6790,6 +7080,10 @@ fn field_schema(kind: PatchFieldKind) -> Value {
         PatchFieldKind::Quantity => tool_schema::bounded_integer(1, u64::MAX),
         PatchFieldKind::Cost => tool_schema::bounded_integer(1, u64::from(MAX_ROUTE_COST)),
         PatchFieldKind::Magnitude => tool_schema::bounded_integer(1, u64::from(u32::MAX)),
+        PatchFieldKind::Attitude => tool_schema::signed_integer(
+            -i64::from(MAX_ATTITUDE),
+            i64::from(MAX_ATTITUDE),
+        ),
         PatchFieldKind::Minutes => tool_schema::described(
             tool_schema::bounded_integer(0, u64::MAX),
             "a reading of the world clock in fictional minutes; the prompt states the current reading, and a due must be later than it",
@@ -6919,6 +7213,27 @@ fn composite_schema(shape: CompositeShape) -> Value {
                     Some(composite_schema(CompositeShape::DependencyRef)),
                 ),
                 ("subject", Some(subject_ref_schema())),
+            ],
+        ),
+        CompositeShape::AttitudeToward => tool_schema::variant_content(
+            "toward",
+            "of",
+            vec![
+                ("subject", Some(subject_ref_schema())),
+                (
+                    "trait",
+                    Some(tool_schema::canonical_string("the trait's name")),
+                ),
+            ],
+        ),
+        CompositeShape::AttitudeBasis => tool_schema::variant(
+            "basis",
+            vec![
+                ("prejudice", vec![]),
+                (
+                    "rumour",
+                    vec![("fact".to_owned(), tool_schema::reference("fact"))],
+                ),
             ],
         ),
         CompositeShape::CommitmentKey => tool_schema::object(vec![
@@ -7229,6 +7544,25 @@ fn component_op_kind_schema() -> Value {
                 )],
             ),
             ("resolve_pressure", vec![]),
+            (
+                "adjust_attitude",
+                vec![
+                    (
+                        "delta".to_owned(),
+                        tool_schema::signed_integer(
+                            -i64::from(MAX_ATTITUDE),
+                            i64::from(MAX_ATTITUDE),
+                        ),
+                    ),
+                    (
+                        "decay".to_owned(),
+                        tool_schema::nullable(tool_schema::bounded_integer(
+                            1,
+                            u64::from(MAX_ROUTE_COST),
+                        )),
+                    ),
+                ],
+            ),
         ],
     )
 }
@@ -7248,6 +7582,7 @@ pub(super) fn field_example(kind: PatchFieldKind) -> Value {
         PatchFieldKind::Statement => json!("The lower hinge flooded."),
         PatchFieldKind::Quantity | PatchFieldKind::Minutes => json!(7),
         PatchFieldKind::Cost | PatchFieldKind::Magnitude => json!(3),
+        PatchFieldKind::Attitude => json!(-30),
         PatchFieldKind::OptionalPeriod => Value::Null,
         PatchFieldKind::Evidence => json!("vault:example/1"),
         PatchFieldKind::Flag => json!(false),
@@ -7461,7 +7796,7 @@ mod catalog_tests {
             .iter()
             .filter(|entry| matches!(entry.shape, PatchToolShape::Operate { .. }))
             .count();
-        assert_eq!((declarations, operations, PATCH_TOOLS.len()), (7, 34, 43));
+        assert_eq!((declarations, operations, PATCH_TOOLS.len()), (7, 37, 46));
 
         // Every declaration variant the vocabulary owns is reachable, and the
         // two payload-carrying entity kinds are not exposed as an `Entity`
@@ -7559,6 +7894,9 @@ mod catalog_tests {
                 ComponentOp::AdvancePressure { .. } => "advance_pressure",
                 ComponentOp::ReducePressure { .. } => "reduce_pressure",
                 ComponentOp::ResolvePressure { .. } => "resolve_pressure",
+                ComponentOp::AdjustAttitude { .. } => "adjust_attitude",
+                ComponentOp::DeclareAttitude { .. } => "declare_attitude",
+                ComponentOp::DeclareTrait { .. } => "declare_trait",
                 ComponentOp::Retire { .. } => "retire",
                 ComponentOp::GrantAffordance { .. } => "grant_affordance",
                 ComponentOp::RevokeAffordance { .. } => "revoke_affordance",
@@ -7616,7 +7954,7 @@ mod catalog_tests {
             .count();
         assert_eq!(
             (declare_tools, operate_tools, PATCH_TOOLS.len()),
-            (7, 34, 43)
+            (7, 37, 46)
         );
 
         let declarations = every_declaration();
@@ -7816,16 +8154,26 @@ mod catalog_tests {
                 let inner = schema.get("items").unwrap_or(&Value::Null);
                 items.iter().all(|item| admits(inner, item))
             }),
-            Some("integer") => value.as_u64().is_some_and(|number| {
-                schema
-                    .get("minimum")
-                    .and_then(Value::as_u64)
-                    .is_none_or(|minimum| number >= minimum)
-                    && schema
-                        .get("maximum")
-                        .and_then(Value::as_u64)
-                        .is_none_or(|maximum| number <= maximum)
-            }),
+            Some("integer") => {
+                // Signed as well as unsigned: a regard may be negative, and
+                // `u64::MAX` ceilings still need to fit.
+                let wide = |number: &Value| {
+                    number
+                        .as_i64()
+                        .map(i128::from)
+                        .or_else(|| number.as_u64().map(i128::from))
+                };
+                wide(value).is_some_and(|number| {
+                    schema
+                        .get("minimum")
+                        .and_then(wide)
+                        .is_none_or(|minimum| number >= minimum)
+                        && schema
+                            .get("maximum")
+                            .and_then(wide)
+                            .is_none_or(|maximum| number <= maximum)
+                })
+            }
             Some("boolean") => value.is_boolean(),
             Some("string") => value.is_string(),
             Some("null") => value.is_null(),

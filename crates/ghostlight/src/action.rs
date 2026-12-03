@@ -928,6 +928,14 @@ fn lower(
                 source: patch::PressureSourceRef::Subject(patch::Ref::Existing(actor)),
                 target: subject(0)?,
             },
+            // The regarded subject is the actor, so a proposer cannot aim one
+            // person's grudge at a third party; the delta is the entry's.
+            ComponentOpKind::AdjustAttitude { delta, decay } => patch::ComponentOp::AdjustAttitude {
+                holder: subject(0)?,
+                toward: patch::Ref::Existing(actor),
+                delta: *delta,
+                decay: *decay,
+            },
             ComponentOpKind::Relocate => patch::ComponentOp::Relocate {
                 subject: subject(0)?,
                 via: edge(1)?,
@@ -2834,7 +2842,8 @@ mod tests {
                 | ComponentOpKind::CreateCommitment { .. }
                 | ComponentOpKind::AdvancePressure { .. }
                 | ComponentOpKind::ReducePressure { .. }
-                | ComponentOpKind::ResolvePressure => false,
+                | ComponentOpKind::ResolvePressure
+                | ComponentOpKind::AdjustAttitude { .. } => false,
             }
         }
 

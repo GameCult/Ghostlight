@@ -130,6 +130,9 @@ const PLAY_TOOLS: &[&str] = &[
     "discharge_commitment",
     "advance_pressure",
     "reduce_pressure",
+    "adjust_attitude",
+    "declare_attitude",
+    "declare_trait",
     "open_route",
     "close_route",
     "declare_place",
@@ -182,6 +185,9 @@ are not furniture. When the player speaks to someone, give that person their own
 one `react` call. A person's turn comes back as prose that is only a draft: it is in the world, and so \
 heard by the player, only once you commit what they said and did through their own `<handle>__speak` \
 tool, each `text` an exact quote from their prose. Commit every answer before you end the turn.\n\
+- A deed that changes how someone regards another is state: record it with `adjust_attitude`, so the regard is \
+carried into every later meeting. A regard held with no deed behind it is `declare_attitude`, and the trait it turns \
+on is `declare_trait`.\n\
 - Call `end_turn` when the round's consequences are settled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -11378,6 +11384,9 @@ pub(crate) mod tests {
             "discharge_commitment",
             "advance_pressure",
             "reduce_pressure",
+            "adjust_attitude",
+            "declare_attitude",
+            "declare_trait",
             "open_route",
             "close_route",
             "declare_place",
@@ -11391,7 +11400,7 @@ pub(crate) mod tests {
             "revoke_affordance",
         ];
         assert_eq!(PLAY_TOOLS, EXPECTED);
-        assert_eq!(PLAY_TOOLS.len(), 24);
+        assert_eq!(PLAY_TOOLS.len(), 27);
         assert!(!PLAY_TOOLS.contains(&"communicate"));
     }
 
