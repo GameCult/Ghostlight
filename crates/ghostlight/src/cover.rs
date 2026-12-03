@@ -62,9 +62,12 @@ impl std::fmt::Display for CellId {
     }
 }
 
-fn derive_uuid(name: &str) -> Uuid {
+/// sha256 over a fixed namespace and a name, first sixteen bytes: the one id
+/// recipe the scheduler's derived ids share (cells here, hierarchy nodes in
+/// `hierarchy.rs`), so the two cannot drift apart.
+pub(crate) fn derive_uuid(namespace: &str, name: &str) -> Uuid {
     let mut hasher = Sha256::new();
-    hasher.update(COVER_NAMESPACE.as_bytes());
+    hasher.update(namespace.as_bytes());
     hasher.update([0u8]);
     hasher.update(name.as_bytes());
     let bytes: [u8; 16] = hasher.finalize()[..16]
@@ -81,7 +84,7 @@ fn cell_id(world: WorldId, tick: TickIndex, members: &[SubjectId]) -> CellId {
         .first()
         .copied()
         .expect("a cell always has at least one member");
-    CellId(derive_uuid(&format!(
+    CellId(derive_uuid(COVER_NAMESPACE, &format!(
         "cell|{world:?}|{}|{}|{lowest:?}",
         tick.0,
         members.len()
@@ -90,7 +93,7 @@ fn cell_id(world: WorldId, tick: TickIndex, members: &[SubjectId]) -> CellId {
 
 /// The stable, derived identity a cell's controller-work row is keyed by.
 pub(crate) fn cell_work_uuid(world: WorldId, cell: CellId, tick: TickIndex) -> Uuid {
-    derive_uuid(&format!("cell-work|{world:?}|{cell}|{}", tick.0))
+    derive_uuid(COVER_NAMESPACE, &format!("cell-work|{world:?}|{cell}|{}", tick.0))
 }
 
 /// One constituent's submission id. Deterministic, so a resumed cell re-submits
@@ -101,7 +104,7 @@ pub(crate) fn cell_constituent_uuid(
     subject: SubjectId,
     tick: TickIndex,
 ) -> Uuid {
-    derive_uuid(&format!("cell-act|{world:?}|{cell}|{subject:?}|{}", tick.0))
+    derive_uuid(COVER_NAMESPACE, &format!("cell-act|{world:?}|{cell}|{subject:?}|{}", tick.0))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -54,6 +54,12 @@
 //! ```compile_fail,E0425
 //! let _ = ghostlight::fixture_inference_output("prose", "receipt");
 //! ```
+//!
+//! ```compile_fail,E0599
+//! fn no_lane_reads_it(port: &ghostlight::ControllerPort) {
+//!     let _ = port.hierarchy();
+//! }
+//! ```
 
 mod action;
 mod aetheria;
@@ -64,6 +70,7 @@ mod controllers;
 mod cover;
 mod elaboration;
 mod grammar;
+mod hierarchy;
 #[cfg(test)]
 mod import_key_tests;
 mod journal;
@@ -104,6 +111,7 @@ pub use aetheria::{
     AetheriaCatalog, AetheriaFaction, CatalogReadError, VerbRule, read_aetheria_catalog,
 };
 pub use cover::{AgencyGraph, Cell, Cover, CoverBudget, CoverBudgetError, TickIndex, derive_cover};
+pub use hierarchy::{Hierarchy, Node, NodeAnchor, NodeId};
 pub use elaboration::{
     ElaborationCheckpoint, ElaborationRunner, ElaboratorSession, SweepReport, EvidenceError, EvidenceQuery,
     EvidenceReceipt, EvidenceSource, NullEvidenceSource, SeedCheckpoint, SeedOutcome, SeedRunner, select_row,
@@ -1747,6 +1755,14 @@ impl WorldKernel {
     fn agency_graph(&self) -> Result<AgencyGraph, KernelError> {
         self.journal.ensure_healthy()?;
         Ok(agency_graph(&self.state))
+    }
+
+    /// The gestalt hierarchy. Separate from `snapshot` for the reason
+    /// `agency_graph` is: it is wider than any subject view, so a field on
+    /// `WorldSnapshot` would be reachable from every prompt builder.
+    fn hierarchy(&self) -> Result<Hierarchy, KernelError> {
+        self.journal.ensure_healthy()?;
+        Ok(hierarchy::derive_hierarchy(&self.state))
     }
 
     fn submit(

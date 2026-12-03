@@ -1,5 +1,5 @@
 use super::{
-    AgencyGraph, AuthenticatedCaller, CallerId, CommandBody, CommandEnvelope, CommandId,
+    AgencyGraph, AuthenticatedCaller, Hierarchy, CallerId, CommandBody, CommandEnvelope, CommandId,
     ConsumerId, CreateWorld, CreateWorldIntent, CreationReceipt, DecisionInvocation,
     DecisionOpportunity, Declaration, DraftHandle, EntityDeclaration, EntityKind, JurisdictionKey,
     KernelError, NewController, OperatorEvent, PatchAnswer, PrincipalCommandIntent, PrincipalId,
@@ -82,6 +82,11 @@ enum Request {
     /// only the tick driver may hold it.
     AgencyGraph {
         reply: oneshot::Sender<Result<AgencyGraph, KernelError>>,
+    },
+    /// The gestalt hierarchy, derived from world state. Separate from
+    /// `Snapshot` as `AgencyGraph` is: only the tick driver may hold it.
+    Hierarchy {
+        reply: oneshot::Sender<Result<Hierarchy, KernelError>>,
     },
     /// The tick driver's opportunity list. Separate from `Snapshot` so the
     /// list a cover is derived from has one door, held by the driver.
@@ -489,6 +494,23 @@ impl WorldMailbox {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(Request::AgencyGraph { reply })
+            .await
+            .map_err(|_| MailboxError::Unavailable)?;
+
+        response
+            .await
+            .map_err(|_| MailboxError::Unavailable)?
+            .map_err(MailboxError::Kernel)
+    }
+
+    /// The tick driver's projection of the gestalt hierarchy, derived afresh
+    /// from the world on every call. It is on `WorldMailbox` and on neither
+    /// `ControllerPort` nor `ElaborationPort`, as `agency_graph` is: the tree
+    /// is wider than any subject view.
+    pub async fn hierarchy(&self) -> Result<Hierarchy, MailboxError> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(Request::Hierarchy { reply })
             .await
             .map_err(|_| MailboxError::Unavailable)?;
 
@@ -1090,6 +1112,19 @@ async fn run_owner(mut owned: OwnedWorld, mut receiver: mpsc::Receiver<Request>)
                     return;
                 }
             }
+            Request::Hierarchy { reply } => {
+                let result = match &owned {
+                    OwnedWorld::Empty(_) => Err(KernelError::WorldNotCreated),
+                    OwnedWorld::Live(kernel) => kernel.hierarchy(),
+                };
+                let owner_must_stop = result
+                    .as_ref()
+                    .is_err_and(KernelError::requires_owner_restart);
+                let _ = reply.send(result);
+                if owner_must_stop {
+                    return;
+                }
+            }
             Request::Opportunities { reply } => {
                 let result = match &owned {
                     OwnedWorld::Empty(_) => Err(KernelError::WorldNotCreated),
@@ -1246,6 +1281,22 @@ mod tests {
             caller: CallerId::Principal(PrincipalId::new("owner")),
             body: CommandBody::ApproveDraft,
         }
+    }
+
+    #[tokio::test]
+    async fn hierarchy_is_derived_from_the_world_through_the_mailbox() {
+        let (_directory, _path, mailbox, task, _authenticated, _input, _receipt) = fixture().await;
+        let hierarchy = mailbox.hierarchy().await.unwrap();
+        let snapshot = mailbox.snapshot().await.unwrap();
+        // The fixture world holds one Human operator in one room: placed under
+        // that room's node, no voice anywhere.
+        assert_eq!(hierarchy.home.len(), 1);
+        assert!(hierarchy.nodes.values().all(|node| node.voice.is_none() && node.loose.is_empty()));
+        assert_eq!(hierarchy.nodes.len(), 2);
+        assert_eq!(hierarchy, mailbox.hierarchy().await.unwrap());
+        assert_eq!(snapshot.subjects.len(), 1);
+        drop(mailbox);
+        task.await.unwrap();
     }
 
     #[tokio::test]
