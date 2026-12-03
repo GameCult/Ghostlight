@@ -666,8 +666,6 @@ pub enum WaveStop {
 pub struct NodeOutcome {
     pub node: NodeId,
     pub distance: u8,
-    /// Frozen cells of the node the wave reached.
-    pub cells: u32,
     /// Every command the node's cells hold a receipt for, in cell order. A
     /// decline is a commit, so it is listed.
     pub committed: Vec<CommandId>,
@@ -709,7 +707,6 @@ pub async fn run_frozen_cells(
                 nodes.push(NodeOutcome {
                     node: frozen.node,
                     distance: frozen.distance,
-                    cells: 0,
                     committed: Vec::new(),
                     refusals: Vec::new(),
                     unattributed: Vec::new(),
@@ -719,7 +716,6 @@ pub async fn run_frozen_cells(
             }
         };
         let node = &mut nodes[slot];
-        node.cells += 1;
         let fresh = match mailbox.opportunities().await {
             Ok(fresh) => fresh,
             Err(_) => {
