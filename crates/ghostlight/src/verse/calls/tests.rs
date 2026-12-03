@@ -555,6 +555,16 @@ async fn a_following_open_takes_new_limits_and_keeps_the_spend() {
     lowered.infer(prepared.clone()).await.expect_err("the lane is exhausted");
     assert_eq!(inner.calls(), 2);
     drop(lowered);
+    // Either limit alone changing is followed too: the cap with the same lanes, the lanes with the same cap.
+    let lane = |wave: u64, elaboration: u64| LaneTokens { wave, elaboration };
+    let other = |cap: u64, lanes: LaneTokens| {
+        RecordingInferencePort::open_following(inner.clone(), store.clone(), run.clone(), cap, lanes, &start())
+    };
+    drop(other(bound * 3, lane(bound / 2, bound / 2)).unwrap());
+    drop(other(bound * 3, lane(bound, bound)).unwrap());
+    drop(other(bound * 3, lane(bound, bound)).unwrap());
+    assert_eq!(other(bound * 3, lane(bound, bound)).unwrap().cap(), bound * 3);
+    drop(other(bound / 2, lanes(bound / 2)).unwrap());
     // The limits the ledger now holds are the followed ones: a plain open of them is accepted.
     drop(open(bound / 2, false).unwrap());
 }

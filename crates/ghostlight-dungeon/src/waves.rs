@@ -1095,6 +1095,25 @@ pub(crate) mod tests {
         assert!(!view.contains("Off-screen since"), "{view}");
     }
 
+    /// Only the target no one could act for is told: the gatehouse took its
+    /// turn, the player's room had no one to give one.
+    #[tokio::test]
+    async fn only_the_target_nobody_could_act_for_is_told() {
+        let fixture = Fixture::unwatched().await;
+        let port = ScriptedPort::new(vec![speaks("w0", "The gate holds.")]);
+        let (timelines, _stopped) = fixture.open(port.clone());
+        let host = timelines.host(&fixture.id).await.unwrap();
+        let world = host.world.snapshot().await.unwrap();
+        let ids: Vec<String> = world.places.iter().map(|place| id_text(place.id)).collect();
+        let mut doc = host.knobs.lock().await.current();
+        doc.forced = knobs::run_world(&serde_json::json!({"targets": ids}).to_string(), &world).unwrap();
+        host.knobs.lock().await.replace(doc).unwrap();
+        run_waves(&host, 1).await;
+        let wave = wave_of(&host, 1).await.unwrap();
+        assert_eq!(wave.quiet, vec!["The Commons".to_owned()], "the gatehouse had a Warden");
+        assert_eq!(wave.report.unwrap().nodes.len(), 1);
+    }
+
     /// A tune made while the window at the current revision is open binds it:
     /// the allowance that refused a wave is raised and the next wave at the
     /// same revision runs, spending what the ledger already held on top.
