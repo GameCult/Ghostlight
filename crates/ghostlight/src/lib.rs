@@ -141,7 +141,7 @@ pub use sdk_inference::{DEFAULT_SDK_MODEL_PREFIX, SdkBinding};
 pub use table::{
     DecodedBatch, PatchSite, TableError, actor_tools, authoring_tools, decode_actor_call,
     decode_authoring_call, decode_authoring_calls, describe_refusal, describe_refusal_to_actor,
-    id_text, id_text_matches, table_view,
+    handle_for, id_text, id_text_matches, table_view,
 };
 pub use vault::{
     ImportOutcome, SnapshotId, VAULT_PROFILE_SCHEMA, VAULT_SNAPSHOT_SCHEMA, VaultError,
@@ -1301,6 +1301,36 @@ impl WorldSnapshot {
     pub fn standing_place(&self, subject: SubjectId) -> Option<&str> {
         let position = self.subjects.iter().find(|candidate| candidate.id == subject)?.position?;
         self.places.iter().find(|place| place.id == position).map(|place| place.label.as_str())
+    }
+
+    /// The live subjects with a controller other than a human's that stand in
+    /// the same place as `subject`, ascending by id; `subject` itself is never
+    /// among them. For the owner's own surfaces (the Dungeon's room-level
+    /// reaction derives its audience here): no controller lane reads it, since
+    /// one subject must not learn who else stands beside it from a list the
+    /// kernel built for the table.
+    pub fn co_located(&self, subject: SubjectId) -> Vec<SubjectId> {
+        let Some(position) = self
+            .subjects
+            .iter()
+            .find(|candidate| candidate.id == subject)
+            .and_then(|candidate| candidate.position)
+        else {
+            return Vec::new();
+        };
+        let mut present: Vec<SubjectId> = self
+            .subjects
+            .iter()
+            .filter(|other| {
+                other.id != subject
+                    && !other.retired
+                    && other.position == Some(position)
+                    && matches!(other.controller_mode, Some(mode) if mode != ControllerMode::Human)
+            })
+            .map(|other| other.id)
+            .collect();
+        present.sort();
+        present
     }
 
     /// What every lane reads as the world's guidance: the era line, then the

@@ -1095,6 +1095,17 @@ pub fn id_text(id: impl std::fmt::Debug) -> String {
     }
 }
 
+/// A subject's own short handle: the first 8 hex digits of its id. Actor tool
+/// names are `<handle>__<kind>` and a kind may run to 48 chars, so the full id
+/// text would break a common 64-char function-name limit; the Gestalt round's
+/// section headers carry the same handle, so a reply splits on a token that
+/// names exactly one subject even when two share a label. A collision between
+/// two subjects is astronomically unlikely but not impossible; each caller that
+/// keys on handles refuses it rather than addressing the wrong subject.
+pub fn handle_for(id: crate::SubjectId) -> String {
+    id_text(id).chars().filter(char::is_ascii_hexdigit).take(8).collect()
+}
+
 /// The parser matching `id_text` above (PA.f113): `text` names `id` only
 /// when it is exactly the bytes `id_text(id)` would print — no brackets, no
 /// padding, no case folding, because this is plain string equality against
