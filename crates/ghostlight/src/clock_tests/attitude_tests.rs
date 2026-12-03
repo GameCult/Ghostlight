@@ -578,7 +578,7 @@ fn a_deed_the_room_saw_is_an_open_grievance_until_something_answers_it() {
 
     strike(&mut kernel, &clockwork, -30);
     let block = open_grievances(&kernel);
-    assert_eq!(block.matches("wronged").count(), 1, "one doer, no other: {block}");
+    assert_eq!(block.matches("; acts seen by:").count(), 1, "one doer, no other: {block}");
     assert!(block.contains("The Yard Farmer"), "{block}");
     assert!(segment(&block, "wronged", ";").contains("The Yard Reeve"), "{block}");
     let seen = segment(&block, "acts seen by:", "forums covering");

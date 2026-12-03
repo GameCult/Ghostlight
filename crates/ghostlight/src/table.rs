@@ -994,10 +994,7 @@ fn render_open_grievances(snapshot: &WorldSnapshot) -> String {
     use crate::attitude::AttitudeCause;
     use crate::patch::KnowledgeSource;
     let name = |id: SubjectId| {
-        label_for_any_id(snapshot, &id_text(id)).map_or_else(
-            || format!("[{}]", id_text(id)),
-            |label| format!("{label} [{}]", id_text(id)),
-        )
+        label_for_any_id(snapshot, &id_text(id)).unwrap_or_else(|| format!("[{}]", id_text(id)))
     };
     let mut out = String::from("\n  Open grievances (derived: who was wronged, who saw it, what answers it):");
     let mut any = false;
