@@ -6786,6 +6786,80 @@ pub(crate) mod tests {
         assert!(!prompt.contains(&format!("=== {}:", handle_for(borin))), "{prompt}");
     }
 
+
+    /// Naming subjects reacts exactly those, whoever else stands in the room.
+    /// Mutation: `react_omits_subjects` returning true.
+    #[tokio::test]
+    async fn react_with_named_subjects_reacts_only_them() {
+        let fixture = play_world(Some("Mara"), "player-react-named").await;
+        let commons = commons_of(&fixture.world.snapshot().await.unwrap());
+        declare_standing(&fixture.world, "borin", "Borin", "person", "narrative_persona", &commons).await;
+        let snapshot = fixture.world.snapshot().await.unwrap();
+        let (mara, borin) = (subject_by_label(&snapshot, "Mara"), subject_by_label(&snapshot, "Borin"));
+        let reply = format!("=== {}: Mara ===\nMara nods.\n", handle_for(mara));
+        let directory = tempfile::tempdir().unwrap();
+        let (table, port) = react_table(
+            &fixture,
+            vec![output("gestalt", vec![text_event(&reply)]), output("narrate", vec![text_event("Quiet.")])],
+            vec![react_then_end(serde_json::json!({"subjects": [subject_id_text(&snapshot, mara)]}))],
+            &directory.path().join("play-turn-v1.cc"),
+        );
+        table.run(&fixture.principal, test_turn_id(1307), "Hello.".into()).await.unwrap();
+        let prompt = gestalt_prompt(&port).unwrap();
+        assert!(!prompt.contains(&handle_for(borin)), "{prompt}");
+    }
+
+    /// `dispatch` never derives a room: with no `subjects` it is refused, as
+    /// before. Mutation: deriving for any tool.
+    #[tokio::test]
+    async fn dispatch_without_subjects_is_still_refused() {
+        let fixture = play_world(Some("Mara"), "player-dispatch-omits").await;
+        let round = output(
+            "r0",
+            vec![
+                call_event("c0", DISPATCH_TOOL, serde_json::json!({})),
+                call_event("c1", END_TURN_TOOL, serde_json::json!({})),
+            ],
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let (table, _port) = react_table(
+            &fixture,
+            vec![output("narrate", vec![text_event("Quiet.")])],
+            vec![round],
+            &directory.path().join("play-turn-v1.cc"),
+        );
+        table.run(&fixture.principal, test_turn_id(1308), "Hello.".into()).await.unwrap();
+        let result = call_result(&table, 0).await;
+        assert!(result.contains("no `subjects` key"), "{result}");
+        let stored = table.store.lock().await;
+        assert!(stored.current().unwrap().persona_turns.is_empty());
+    }
+
+    /// With nobody else present, react says so; an explicit empty dispatch does
+    /// not claim a room. Mutations on the empty-result guard.
+    #[tokio::test]
+    async fn react_in_an_empty_room_says_so() {
+        let fixture = play_world(None, "player-react-empty").await;
+        let round = output(
+            "r0",
+            vec![
+                call_event("c0", REACT_TOOL, serde_json::json!({})),
+                call_event("c1", DISPATCH_TOOL, serde_json::json!({"subjects": []})),
+                call_event("c2", END_TURN_TOOL, serde_json::json!({})),
+            ],
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let (table, port) = react_table(
+            &fixture,
+            vec![output("narrate", vec![text_event("Quiet.")])],
+            vec![round],
+            &directory.path().join("play-turn-v1.cc"),
+        );
+        table.run(&fixture.principal, test_turn_id(1309), "Hello.".into()).await.unwrap();
+        assert!(call_result(&table, 0).await.contains("no one else is in the room"));
+        assert!(!call_result(&table, 1).await.contains("no one else"));
+        assert!(gestalt_prompt(&port).is_none());
+    }
     /// `co_located` is the owner's room query: live non-Human subjects sharing
     /// the subject's place, never the subject itself, ascending.
     #[tokio::test]

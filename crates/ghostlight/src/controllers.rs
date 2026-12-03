@@ -16716,6 +16716,108 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         task.await.unwrap();
     }
 
+    /// The owner's room query over a real world: Iris and Mara share the
+    /// commons, Otho stands alone in the vault.
+    #[tokio::test]
+    async fn co_located_lists_the_others_standing_in_the_same_place() {
+        let (_directory, mailbox, _task, _stale, _mara, _a, _b) = persona_lane_world().await;
+        let snapshot = mailbox.snapshot().await.unwrap();
+        let by = |prefix: &str| {
+            snapshot.subjects.iter().find(|subject| subject.label.starts_with(prefix)).unwrap().id
+        };
+        let (iris, mara, otho) = (by("Iris"), by("Mara"), by("Otho"));
+        assert_eq!(snapshot.co_located(iris), vec![mara]);
+        assert_eq!(snapshot.co_located(mara), vec![iris]);
+        assert!(snapshot.co_located(otho).is_empty(), "Otho is alone in the vault");
+        let mut room = vec![iris, mara];
+        room.sort();
+        assert_eq!(room.iter().filter(|id| snapshot.co_located(**id).len() == 1).count(), 2);
+    }
+
+    /// The Human is the player, not an onlooker: no human subject is ever listed.
+    #[tokio::test]
+    async fn co_located_never_lists_a_human_or_the_subject_itself() {
+        let (_directory, _mailbox, _task, snapshot, human, _operational, _heard, _secret) =
+            mixed_controller_world().await;
+        let room = snapshot.co_located(human);
+        assert!(!room.contains(&human));
+        for id in &room {
+            let mode = snapshot.subjects.iter().find(|subject| subject.id == *id).unwrap().controller_mode;
+            assert_ne!(mode, Some(ControllerMode::Human));
+        }
+        assert!(!room.is_empty(), "the fixture's other subjects share the human's place");
+    }
+
+    /// Runs one Gestalt round over the named people of `persona_lane_world`,
+    /// the scripted reply built from their handles in order.
+    async fn gestalt_round(
+        who: &[&str],
+        reply: impl Fn(&[String]) -> String,
+    ) -> (Vec<PersonaTurn>, String, Vec<SubjectId>) {
+        let (_directory, mailbox, _task, _stale, _mara, _a, _b) = persona_lane_world().await;
+        let snapshot = mailbox.snapshot().await.unwrap();
+        let ids: Vec<SubjectId> = who
+            .iter()
+            .map(|prefix| snapshot.subjects.iter().find(|s| s.label.starts_with(prefix)).unwrap().id)
+            .collect();
+        let handles: Vec<String> = ids.iter().map(|id| handle_for(*id)).collect();
+        let opportunities: Vec<DecisionOpportunity> = ids.iter().map(|id| opportunity_for(&snapshot, *id)).collect();
+        let capturing = Arc::new(CapturingPort {
+            prepared: Mutex::new(Vec::new()),
+            outputs: Mutex::new(vec![output(vec![InferenceEvent::Text(reply(&handles))], "gestalt")]),
+        });
+        let lane = PersonaLane::new(
+            ControllerPort::new(mailbox.clone()),
+            capturing.clone(),
+            "projector-model".into(),
+            "persona-model".into(),
+        )
+        .unwrap();
+        let turns = lane.gestalt(CommandId::new(), &opportunities).await.unwrap();
+        let prompt = request_text(&capturing.prepared.lock().unwrap()[0]);
+        (turns, prompt, ids)
+    }
+
+    /// Each section is the text between its handle's header line and the next
+    /// handle's; a header whose label the model rewrote still splits; the prompt
+    /// names every handle with its label.
+    #[tokio::test]
+    async fn gestalt_splits_the_reply_on_handles() {
+        let (turns, prompt, ids) = gestalt_round(&["Iris", "Mara"], |h| {
+            format!(
+                "=== {}: Iris, renamed by the model ===\nIris counts the coins twice.\nShe frowns.\n=== {}: Mara at the rain gate ===\nMara laughs.",
+                h[0], h[1]
+            )
+        })
+        .await;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].source_prose(), "Iris counts the coins twice.\nShe frowns.");
+        assert_eq!(turns[1].source_prose(), "Mara laughs.");
+        assert!(prompt.contains(&format!("=== {}: Iris in the tollhouse ===", handle_for(ids[0]))), "{prompt}");
+        assert!(prompt.contains(&format!("=== {}: Mara at the rain gate ===", handle_for(ids[1]))), "{prompt}");
+    }
+
+    /// A person the reply leaves out, or who writes nothing, is silent.
+    #[tokio::test]
+    async fn gestalt_keeps_silent_for_a_missing_or_empty_section() {
+        let (turns, _prompt, _ids) =
+            gestalt_round(&["Iris", "Mara"], |h| format!("=== {}: Iris ===\n\n", h[0])).await;
+        assert_eq!(turns[0].source_prose(), "Silent.");
+        assert_eq!(turns[1].source_prose(), "Silent.");
+    }
+
+    /// The handle is the first 8 hex digits of the id's own text.
+    #[tokio::test]
+    async fn handle_for_is_eight_hex_digits_of_the_id() {
+        let (_directory, mailbox, _task, _stale, mara, _a, _b) = persona_lane_world().await;
+        let _ = mailbox;
+        let handle = handle_for(mara);
+        assert_eq!(handle.len(), 8);
+        assert!(handle.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(crate::id_text(mara).replace('-', "").starts_with(&handle));
+        assert_ne!(handle, "xyzzy");
+    }
+
     /// Adjacency is a scheduler projection, not a subject view. Two subjects in
     /// one room are related through the kernel's own containment closure, which
     /// no union of `SubjectSnapshot`s could produce for a channel, and the
