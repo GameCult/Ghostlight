@@ -34,8 +34,9 @@ target and probed body facts are `notes/ghostlight-verse-target.md` and
 2. `AGENTS.md`: invariants and where things are.
 3. `docs/architecture/ghostlight-world-ontology.md`: the kernel's vocabulary and
    current mechanism.
-4. `docs/architecture/ghostlight-dungeon-mvp.md`: the parked Dungeon's authority
-   architecture. History until Thing 2 revives it.
+4. `docs/architecture/ghostlight-dungeon-mvp.md`: the earlier Dungeon / parked Eve
+   surface authority architecture (historical design record; `crates/ghostlight-dungeon`
+   is the live playtest daemon).
 5. `docs/architecture/ghostlight-play-agent-cut.md`: the dated record of the play
    agent and of the first deploy on 2026-09-23 (findings PA.f198 to PA.f216).
    It is history; the mind says which findings are still open.

@@ -2,7 +2,8 @@
 
 **Ghostlight is a world kernel: typed world state that a language model can
 propose changes to and can never write.** The valuable part is
-`crates/ghostlight`. The Dungeon game, one client of it, is parked (below).
+`crates/ghostlight`. The live Dungeon playtest daemon (`crates/ghostlight-dungeon`,
+below) is one client of it; the earlier Eve surface is parked.
 
 **The thesis.** World state is typed documents. Every change to it, and every
 narrative dependency on it, is an operation in a closed, predefined algebra.
@@ -13,9 +14,9 @@ committed. A model-as-game-master holds the world in a context window and
 drifts; here the world is a digest-chained journal that survives restarts and
 cannot be talked into contradicting itself.
 
-**Use it as a structured state backend.** Do not judge it by the parked Dungeon's
-prose. The kernel is a library; prose comes from whichever model you plug into
-its ports.
+**Use it as a structured state backend.** Do not judge it by the Dungeon playtest's
+or the earlier parked Eve surface's prose. The kernel is a library; prose comes
+from whichever model you plug into its ports.
 
 - `crates/ghostlight`: the sealed library. A consumer gets create/open
   (`WorldMailbox::open`, `create`), immutable snapshots (`snapshot`), command
