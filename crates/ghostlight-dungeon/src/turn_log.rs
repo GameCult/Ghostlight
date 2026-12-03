@@ -105,6 +105,11 @@ impl TurnLog {
         Ok(Self { store, entries })
     }
 
+    /// The `seq` of the newest entry; 0 for an empty log.
+    pub(crate) fn last_seq(&self) -> u64 {
+        self.entries.len() as u64
+    }
+
     pub(crate) fn contains(&self, seq: u64) -> bool {
         seq >= 1 && seq <= self.entries.len() as u64
     }

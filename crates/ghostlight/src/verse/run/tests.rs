@@ -8,7 +8,8 @@ use crate::controllers::{
 use crate::cover::derive_cover;
 use crate::controllers::{CellRun, ConstituentRefusalReason, ControllerError};
 use crate::cover::{CellId, TickIndex};
-use crate::wave::{CellEnd, absorb, classify, pending_code, refreshed};
+use crate::wave::{CellEnd, WaveOutcome, absorb, classify, node_label, pending_code, refreshed};
+use crate::NodeAnchor;
 use crate::{Cell, CoverBudget, CoverBudgetError, EntityId, SubmitReceipt};
 use crate::tests::stock_weights;
 use crate::verse::{

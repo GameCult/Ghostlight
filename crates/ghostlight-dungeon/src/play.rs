@@ -60,6 +60,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::turn_log::{NewEntry, Page as TurnPage, TurnLog, TurnStatus};
+use crate::waves::{WaveLog, offscreen_view};
 
 const STORE_TYPE: &str = "ghostlight.play_turn_store.v1";
 /// PA.f172 bumped this from v1 to v2 when `question_surface_version` was
@@ -193,6 +194,7 @@ on is `declare_trait`.\n\
 view lists the open grievances the world has not answered. An office, a victim's kin and the witnesses answer \
 through their own people: give them their turns, and rule pressure (`advance_pressure`, from whoever would lean) or \
 a sworn reckoning (`create_commitment`, the victim's kin with the doer as counterparty) where you judge the world would.\n\
+- The world beyond the room moves between turns: the view opens with what moved off-screen since your last turn and which nodes were due but deferred. That is yours to know; the player learns of it only as it reaches them.
 - Call `end_turn` when the round's consequences are settled.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1317,6 +1319,9 @@ pub(crate) struct PlayTable {
     /// itself.
     permits: Arc<Semaphore>,
     store: Mutex<PlayTurnStore>,
+    /// The timeline's world waves, whose unseen reports open the next turn's
+    /// view. Absent on a table with no timeline around it.
+    waves: Option<WaveLog>,
     /// What the player was shown, turn by turn (`turn_log`): written from the
     /// row in `persist`, right after the row commits, and never edited.
     log: Mutex<TurnLog>,
@@ -1392,6 +1397,7 @@ impl PlayTable {
             model,
             permits,
             store: Mutex::new(store),
+            waves: None,
             log: Mutex::new(log),
             pending_retry: std::sync::Mutex::new(None),
             store_path,
@@ -1403,6 +1409,18 @@ impl PlayTable {
             #[cfg(test)]
             forced_round_snapshot: std::sync::Mutex::new(None),
         })
+    }
+
+    /// The table with the timeline's wave store behind its opening views.
+    pub(crate) fn with_waves(mut self, waves: WaveLog) -> Self {
+        self.waves = Some(waves);
+        self
+    }
+
+    /// The `seq` of the newest turn log entry, 0 when nothing was shown yet: the
+    /// name a closed turn's world wave is keyed by.
+    pub(crate) async fn last_logged(&self) -> u64 {
+        self.log.lock().await.last_seq()
     }
 
     /// PA.f186/PA.f193-E: the most recent sidecar this store's directory
@@ -1748,13 +1766,20 @@ impl PlayTable {
     /// live snapshot, not from the caller's own evidence.
     async fn begin_turn(&self, key: String, text: String) -> Result<PlayTurn, PlayError> {
         let snapshot = self.play.snapshot().await?;
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        // What moved off-screen since the table last looked, from the waves
+        // this turn is the first to see.
+        let moved = match &self.waves {
+            Some(waves) => offscreen_view(&waves.lock().await.take_unseen(&turn_id)?),
+            None => String::new(),
+        };
         let opening_prompt = format!(
-            "{}\n\nThe player writes:\n{}\n",
+            "{}\n\n{moved}The player writes:\n{}\n",
             table_view(&snapshot),
             text
         );
         Ok(PlayTurn {
-            turn_id: uuid::Uuid::new_v4().to_string(),
+            turn_id,
             applied_keys: vec![key],
             opening_prompt,
             player_prose: vec![text],

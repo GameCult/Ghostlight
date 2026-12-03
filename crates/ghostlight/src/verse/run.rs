@@ -26,12 +26,12 @@ use super::calls::{RecordingInferencePort, WaveSpend, canonical};
 use crate::cover::TickIndex;
 use crate::wave::{
     Deferral, DeferredNode, FrozenCell, Focus, GestaltKnobs, GestaltKnobsError, NodeReport, Refusal,
-    RefusalReason, UnattributedCall, WaveClock, WaveOutcome, WaveStop, act_line, acts_since,
-    deferred_nodes, node_label, node_reports, plan_wave, run_frozen_cells,
+    RefusalReason, UnattributedCall, WaveClock, WaveStop, act_line, acts_since,
+    deferred_nodes, node_reports, plan_wave, run_frozen_cells,
 };
 use crate::{
     AgencyGraph, CommandId, ControllerRunner, DecisionOpportunity, FictionalMinutes, Hierarchy, MailboxError,
-    NodeAnchor, NodeId, OperatorEvent, SubjectId, TickMinutes, WorldId, WorldMailbox,
+    NodeId, OperatorEvent, SubjectId, TickMinutes, WorldId, WorldMailbox,
     WorldSnapshot,
 };
 use chrono::Utc;
@@ -131,7 +131,7 @@ pub struct RecordedKnobs {
 }
 
 impl RecordedKnobs {
-    fn of(knobs: &GestaltKnobs) -> Self {
+    pub fn of(knobs: &GestaltKnobs) -> Self {
         Self {
             bands: knobs.bands.iter().map(|band| band.minutes()).collect(),
             depth: knobs.depth,
