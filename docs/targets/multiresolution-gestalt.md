@@ -270,6 +270,20 @@ Research notes of pass `gestalt-map` (`ghostlight-verse:research:gestalt-map.*`)
   stay a concurrency bound. The verse's `COVER` constant becomes a knob value.
   The verse's run token cap is the wave lane's allowance.
 
+Landed (cut `gestalt-ledger`, on Ghostlight `main` `1419b3b`): call records are
+`ghostlight.verse_provider_call.v2` (lane and request id) and a run's ledger
+`ghostlight.verse_run_ledger.v2` (allowances and spend by lane). A call that
+could pass its lane's allowance is refused `budget_exhausted` in `reserve`,
+beside the run cap, before the provider is called; the play agent has no lane
+and is refused at the port. `WaveSpend::of` joins records to a frozen wave by
+the command id a request id begins with, so node spend is a join and
+`NodeOutcome.spent` is gone. The verse tick is `ghostlight.verse_tick.v3` and
+records what the plan deferred; the tick report lists deferred nodes with why
+(not due, over the node-turn bound, past the allowance). The Dungeon's run-ahead
+spends in `window-<world revision>` of the timeline's `calls.cc`, with
+`GHOSTLIGHT_WINDOW_WAVE_TOKENS` and `GHOSTLIGHT_WINDOW_ELABORATION_TOKENS`
+(unset is unbounded) until `dm-gestalt-knobs` sets them from the knobs.
+
 ### Deletion line
 
 Before the hierarchy lands nothing is deleted. In order: `react`'s mandatory
