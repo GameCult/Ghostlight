@@ -8536,6 +8536,89 @@ pub(crate) mod tests {
         );
     }
 
+    /// The table's loop is cached under the long lifetime, and what the
+    /// provider caches against is stable: the instructions and the tools, which
+    /// come first, are identical on every round of a turn and into the next
+    /// turn while the world's grants do not change, and each round's
+    /// conversation extends the previous round's byte for byte, so the one
+    /// breakpoint at its end is read by the next round, including the one that
+    /// resumes after the player answers a question.
+    #[tokio::test]
+    async fn the_play_loop_is_cached_with_a_prefix_that_is_stable_across_rounds_and_turns() {
+        use model_connector::CacheRetention;
+        let fixture = play_world(None, "player-cache-prefix").await;
+        let personas = PersonaLane::new(
+            ControllerPort::new(fixture.world.clone()),
+            ScriptedPort::new(vec![]),
+            "gpt-5.6-sol".into(),
+            "gpt-5.6-sol".into(),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let port = ScriptedPort::new(vec![
+            output("r0", vec![call_event("c0", ADVANCE_TIME_TOOL, serde_json::json!({"minutes": 5}))]),
+            output("r1", vec![call_event("c1", ASK_PLAYER_TOOL, serde_json::json!({"question": "Which way?"}))]),
+            output("r2", vec![call_event("c2", END_TURN_TOOL, serde_json::json!({}))]),
+            output("r3", vec![call_event("c3", END_TURN_TOOL, serde_json::json!({}))]),
+        ]);
+        let table = PlayTable::new(
+            fixture.world.clone(),
+            personas,
+            port.clone(),
+            "gpt-5.6-terra".into(),
+            Arc::new(Semaphore::new(2)),
+            directory.path().join("play-turn-v1.cc"),
+        )
+        .unwrap();
+        table
+            .run(&fixture.principal, test_turn_id(610), "I stand at a crossroads.".into())
+            .await
+            .unwrap();
+        let question_id = table.store.lock().await.current().unwrap().open_question_id().unwrap();
+        table
+            .run(
+                &fixture.principal,
+                test_turn_id(611),
+                PlayRequest {
+                    text: "Left.".into(),
+                    answers: Some(question_id),
+                },
+            )
+            .await
+            .unwrap();
+        table
+            .run(&fixture.principal, test_turn_id(612), "I walk on.".into())
+            .await
+            .unwrap();
+
+        let seen = port.seen_requests();
+        assert_eq!(seen.len(), 4, "three rounds of the first turn and one of the next");
+        let wires: Vec<(Vec<InputItem>, String, String, Option<CacheRetention>)> = seen
+            .iter()
+            .map(|request| {
+                let wire = request.provider_request();
+                (
+                    wire.input.clone(),
+                    wire.instructions.clone(),
+                    serde_json::to_string(&wire.tools).unwrap(),
+                    wire.cache_retention,
+                )
+            })
+            .collect();
+        for (_, instructions, tools, retention) in &wires {
+            assert_eq!(*retention, Some(CacheRetention::Long));
+            assert_eq!(instructions, &wires[0].1, "instructions are the same bytes every request");
+            assert_eq!(tools, &wires[0].2, "the tool set is the same bytes every request");
+        }
+        for pair in wires[..3].windows(2) {
+            assert!(
+                pair[1].0.starts_with(&pair[0].0) && pair[1].0.len() > pair[0].0.len(),
+                "a round's conversation extends the previous round's"
+            );
+        }
+        assert_ne!(wires[3].0[0], wires[0].0[0], "the next turn opens on its own view");
+    }
+
     fn ask_round_repeat() -> InferenceOutput {
         output(
             "r2",

@@ -32,7 +32,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::Utc;
 use model_connector::{
-    ConnectorClient, ConnectorClientError, FailureKind, InputItem, ProviderRequest, ReasoningEffort,
+    CacheRetention, ConnectorClient, ConnectorClientError, FailureKind, InputItem, ProviderRequest, ReasoningEffort,
     Refusal,
     ToolChoice, ToolDefinition, TransportDisposition, TransportEventPayload, TransportInvocation,
     TransportResult,
@@ -136,6 +136,47 @@ impl InferenceRequest {
     /// one decision that has to be made on an unprepared request.
     pub(crate) fn provider_model(&self) -> &str {
         &self.provider.model
+    }
+
+    /// The provider request this will send, read for inspection.
+    pub fn provider_request(&self) -> &ProviderRequest {
+        &self.provider
+    }
+
+    /// This request without a cache breakpoint. For a call that is its own
+    /// whole conversation: nothing will ever read what a breakpoint writes,
+    /// and a write costs more than plain input.
+    pub fn uncached(mut self) -> Self {
+        self.provider.cache_retention = None;
+        self
+    }
+}
+
+/// The one owner of how long a lane's prompt prefix is kept by the provider.
+///
+/// The connector places one breakpoint, on the last block of the last message,
+/// and the provider caches everything before it: tools, then instructions,
+/// then the conversation so far. A later request reads that entry only if its
+/// own prefix is byte-identical up to the entry's end, and every lane's
+/// conversation is an append-only rebuild of its recorded opening prompt and
+/// completed rounds, so the next round of the same loop is what reads it.
+///
+/// - `Play`, the table's loop: a turn can wait on the player (`ask_player`)
+///   for minutes between two rounds, past the short lifetime, so the entry is
+///   kept for the long one.
+/// - The tool loops that run unattended (`Interpreter`, `OperationalAgent`,
+///   `GroupedAgent`, `Elaboration`, which carries seed sessions too): rounds
+///   follow each other in seconds, so the short lifetime covers them at the
+///   cheaper write price.
+/// - `Projector` and `Persona` are single-round prose: nothing reads a write.
+fn lane_cache_retention(purpose: InferencePurpose) -> Option<CacheRetention> {
+    match purpose {
+        InferencePurpose::Play => Some(CacheRetention::Long),
+        InferencePurpose::Interpreter
+        | InferencePurpose::OperationalAgent
+        | InferencePurpose::GroupedAgent
+        | InferencePurpose::Elaboration => Some(CacheRetention::Short),
+        InferencePurpose::Projector | InferencePurpose::Persona => None,
     }
 }
 
@@ -7170,6 +7211,7 @@ pub(super) fn tool_request(
     );
     provider.input = input;
     provider.reasoning_effort = Some(ReasoningEffort::Medium);
+    provider.cache_retention = lane_cache_retention(purpose);
     provider.tools = tools;
     provider.tool_choice = ToolChoice::Auto;
     provider.parallel_tool_calls = shape.parallel_tool_calls;
@@ -7866,13 +7908,49 @@ mod tests {
     }
 
     /// v4 requests carry a required output allowance and a typed effort, and
-    /// name no cache retention Ghostlight never chose.
+    /// choose each lane's cache retention in `lane_cache_retention`.
     #[test]
     fn every_lane_builds_a_bounded_typed_v4_request() {
         let persona = persona_request(CommandId::new(), "claude-haiku-5-5", "Speak.".into()).unwrap();
         assert_eq!(persona.provider.max_output_tokens, 1_200);
         assert_eq!(persona.provider.reasoning_effort, Some(ReasoningEffort::Low));
         assert_eq!(persona.provider.cache_retention, None::<CacheRetention>);
+        let tooled = |purpose| {
+            tool_request(
+                CommandId::new(),
+                0,
+                purpose,
+                "claude-haiku-5-5",
+                "Decide.",
+                vec![InputItem::UserText { text: "x".into() }],
+                Vec::new(),
+                DECISION_REQUEST_SHAPE,
+            )
+            .unwrap()
+            .provider
+            .cache_retention
+        };
+        assert_eq!(tooled(InferencePurpose::Play), Some(CacheRetention::Long));
+        for purpose in [
+            InferencePurpose::Interpreter,
+            InferencePurpose::OperationalAgent,
+            InferencePurpose::GroupedAgent,
+            InferencePurpose::Elaboration,
+        ] {
+            assert_eq!(tooled(purpose), Some(CacheRetention::Short), "{purpose:?}");
+        }
+        let play = InferenceRequest::play(
+            CommandId::new(),
+            0,
+            "claude-haiku-5-5",
+            "Play.",
+            vec![InputItem::UserText { text: "x".into() }],
+            Vec::new(),
+            100,
+        )
+        .unwrap();
+        assert_eq!(play.provider.cache_retention, Some(CacheRetention::Long));
+        assert_eq!(play.uncached().provider.cache_retention, None);
         let interpreter =
             interpreter_request(CommandId::new(), 0, "claude-haiku-5-5", vec![InputItem::UserText { text: "x".into() }])
                 .unwrap();
