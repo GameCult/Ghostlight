@@ -1344,10 +1344,16 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
+    /// The place a subject stands in, for the owner's own surfaces; no
+    /// subject-facing lane reads this.
+    pub fn place_of(&self, subject: SubjectId) -> Option<EntityId> {
+        self.subjects.iter().find(|candidate| candidate.id == subject)?.position
+    }
+
     /// The label of the place a subject stands in, for the owner's own
     /// surfaces and tests; no subject-facing lane reads this.
     pub fn standing_place(&self, subject: SubjectId) -> Option<&str> {
-        let position = self.subjects.iter().find(|candidate| candidate.id == subject)?.position?;
+        let position = self.place_of(subject)?;
         self.places.iter().find(|place| place.id == position).map(|place| place.label.as_str())
     }
 

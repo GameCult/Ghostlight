@@ -262,9 +262,14 @@ Research notes of pass `gestalt-map` (`ghostlight-verse:research:gestalt-map.*`)
   round budget and the per-call output cap, and is reported but never starved
   by background lanes: background lanes run after the turn closes.
 - **Elaboration focus.** The elaborator's sweep takes the focus as its first
-  claim key: boundaries and deficits under focus places first, then the
-  current order. It answers "what is the player looking at" with structure,
-  where waves answer it with action.
+  claim key: boundaries and deficits at focus places first, then the
+  current order. A place is at focus when it is a focus place, inside one, or
+  one open route from one (read either way); a boundary's place is its
+  destination's, or the position of the subject it names; a deficit's is its
+  jurisdiction root; the uncovered residual is nowhere. The partition is stable,
+  so an empty focus is today's order. Fair claims still puts an untried entry
+  before a tried one. It answers "what is the player looking at" with
+  structure, where waves answer it with action.
 - **Demotions.** `Scale::sweep_sessions` and `sweep_permits` stop deciding
   how much elaboration happens; the elaboration allowance does, and permits
   stay a concurrency bound. The verse's `COVER` constant becomes a knob value.
