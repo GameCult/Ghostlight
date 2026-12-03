@@ -1269,6 +1269,8 @@ per-patch evidence references are not readable outside the kernel, so an entry n
 #[tokio::test]
 #[ignore = "live: spends connector credit; run through scripts/playtest-yggdrasil.sh --atlas on Yggdrasil"]
 async fn live_atlas() {
+    // Faults the lanes only log (a failed seed names its cause there) reach the run log.
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stdout).try_init();
     let options = AtlasOptions::from_reader(|name| std::env::var(name).ok()).expect("the atlas environment");
     let root = run(options).await.expect("the atlas run");
     println!("ATLAS {}", root.display());
