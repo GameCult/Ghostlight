@@ -898,6 +898,7 @@ fn open_or_find(
         opportunities,
         graph,
         &Focus::default(),
+        &[],
         &config.knobs,
     )?;
     let tick = VerseTick {

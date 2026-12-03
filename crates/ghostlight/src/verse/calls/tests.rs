@@ -528,6 +528,46 @@ async fn one_run_has_one_ledger_and_one_owner() {
 }
 
 #[tokio::test]
+async fn a_following_open_takes_new_limits_and_keeps_the_spend() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, _) = store_in(&directory);
+    let prepared = prepared_for("follow", 1_200);
+    let bound = bound_of(&prepared);
+    let inner = ScriptedPort::new(vec![Ok(reply("a", "r1")), Ok(reply("b", "r2")), Ok(reply("c", "r3"))]);
+    let run = RunId::new("run-follow").unwrap();
+    let open = |cap: u64, follow: bool| {
+        let open = if follow { RecordingInferencePort::open_following } else { RecordingInferencePort::open };
+        open(inner.clone(), store.clone(), run.clone(), cap, lanes(cap), &start())
+    };
+    let first = open(bound, false).unwrap();
+    first.infer(prepared.clone()).await.unwrap();
+    first.infer(prepared.clone()).await.expect_err("the one call the limits allowed was made");
+    drop(first);
+    assert_eq!(open(bound * 2, false).err(), Some(CallRecordError::RunMismatch(RunField::Cap)), "a plain reopen still refuses other limits");
+    // Raised: the open ledger takes the new limits and the call that was refused runs.
+    let raised = open(bound * 2, true).unwrap();
+    assert_eq!(raised.spent(), bound, "the spend is kept");
+    raised.infer(prepared.clone()).await.unwrap();
+    drop(raised);
+    // Lowered below what is already held: the open succeeds and the lane is exhausted.
+    let lowered = open(bound / 2, true).unwrap();
+    assert_eq!(lowered.spent(), bound * 2);
+    lowered.infer(prepared.clone()).await.expect_err("the lane is exhausted");
+    assert_eq!(inner.calls(), 2);
+    drop(lowered);
+    // Either limit alone changing is followed too: the cap with the same lanes, the lanes with the same cap.
+    let other = |cap: u64, lanes: LaneTokens| {
+        RecordingInferencePort::open_following(inner.clone(), store.clone(), run.clone(), cap, lanes, &start())
+    };
+    drop(other(bound * 3, lanes(bound / 2)).unwrap());
+    drop(other(bound * 3, lanes(bound)).unwrap());
+    assert_eq!(other(bound * 3, lanes(bound)).unwrap().cap(), bound * 3);
+    drop(other(bound / 2, lanes(bound / 2)).unwrap());
+    // The limits the ledger now holds are the followed ones: a plain open of them is accepted.
+    drop(open(bound / 2, false).unwrap());
+}
+
+#[tokio::test]
 async fn usage_over_the_bound_is_charged_in_full_and_faults_the_call() {
     let directory = tempfile::tempdir().unwrap();
     let (store, _) = store_in(&directory);

@@ -226,17 +226,22 @@ fn folded(hierarchy: &Hierarchy, open: &BTreeSet<NodeId>, node: &Node) -> bool {
 
 /// The wave: pure over its arguments. `opportunities` arrives in the kernel's
 /// attention order and is never re-sorted; `graph` is the whole agency graph,
-/// restricted here to each node's voices.
+/// restricted here to each node's voices. `forced` names nodes a driver wants
+/// turned now: each is opened like a focus node, is due whatever its band, and
+/// runs before every node that is not forced.
 pub fn plan_wave(
     clock: WaveClock,
     hierarchy: &Hierarchy,
     opportunities: &[DecisionOpportunity],
     graph: &AgencyGraph,
     focus: &Focus,
+    forced: &[NodeId],
     knobs: &GestaltKnobs,
 ) -> Result<Wave, GestaltKnobsError> {
     knobs.validate()?;
-    let (open, distance) = open_and_distance(hierarchy, focus, knobs);
+    let mut attended = focus.clone();
+    attended.nodes.extend(forced.iter().copied());
+    let (open, distance) = open_and_distance(hierarchy, &attended, knobs);
     let active: BTreeSet<SubjectId> = opportunities
         .iter()
         .filter(|opportunity| opportunity.controller_mode != super::ControllerMode::Human)
@@ -291,7 +296,7 @@ pub fn plan_wave(
 
     // Due-ness: the most neglected voice against the band's period. `None`
     // sorts first, so a never-attended voice is both due and most neglected.
-    let mut due: Vec<(u8, Option<FictionalMinutes>, NodeId)> = Vec::new();
+    let mut due: Vec<(bool, u8, Option<FictionalMinutes>, NodeId)> = Vec::new();
     let mut deferred: Vec<(NodeId, Deferral)> = Vec::new();
     for (id, at, voices) in &units {
         let oldest = if voices.iter().all(|voice| hierarchy.last_attended.contains_key(voice)) {
@@ -302,24 +307,26 @@ pub fn plan_wave(
         } else {
             None
         };
-        let is_due = match oldest {
-            None => true,
-            Some(stamp) => clock.now.since(stamp) >= u64::from(knobs.period(*at)),
-        };
+        let forced_now = forced.contains(id);
+        let is_due = forced_now
+            || match oldest {
+                None => true,
+                Some(stamp) => clock.now.since(stamp) >= u64::from(knobs.period(*at)),
+            };
         if is_due {
-            due.push((*at, oldest, *id));
+            due.push((!forced_now, *at, oldest, *id));
         } else {
             deferred.push((*id, Deferral::NotDue));
         }
     }
     due.sort();
     let bound = usize::from(knobs.max_node_turns);
-    for (_, _, id) in due.iter().skip(bound) {
+    for (_, _, _, id) in due.iter().skip(bound) {
         deferred.push((*id, Deferral::OverBound));
     }
 
     let mut turns = Vec::new();
-    for (at, _, id) in due.into_iter().take(bound) {
+    for (_, at, _, id) in due.into_iter().take(bound) {
         let voices = &units
             .iter()
             .find(|(unit, _, _)| *unit == id)
@@ -1018,6 +1025,7 @@ mod tests {
             &opportunities(&f.state),
             &AgencyGraph::default(),
             focus,
+            &[],
             knobs,
         )
         .unwrap()
@@ -1085,6 +1093,46 @@ mod tests {
             places: vec![realm.tap_room],
             nodes: Vec::new(),
         }
+    }
+
+    /// A forced node is open at the head of the wave and due whatever its
+    /// band, ahead of a node that is due by itself and inside the node-turn
+    /// bound; planned without it, nothing about it runs.
+    #[test]
+    fn a_forced_node_runs_first_though_its_band_has_not_passed() {
+        let r = realm();
+        let knobs = knobs(&[10, 360, 5000], 1, 1);
+        let empire_node = node(&r.f, NodeAnchor::Institution(r.empire));
+        let mut hierarchy = derive_hierarchy(&r.f.state);
+        let root = hierarchy.root();
+        for voice in [r.empire, r.herald, r.council, r.drinker, r.wanderers] {
+            hierarchy.last_attended.insert(voice, FictionalMinutes(999));
+        }
+        let world = r.f.state.world_id;
+        let opportunities = opportunities(&r.f.state);
+        let run = |forced: &[NodeId]| {
+            plan_wave(
+                WaveClock { world, ordinal: TickIndex(7), now: FictionalMinutes(1000) },
+                &hierarchy,
+                &opportunities,
+                &AgencyGraph::default(),
+                &Focus::default(),
+                forced,
+                &knobs,
+            )
+            .unwrap()
+        };
+        let plain = run(&[]);
+        assert!(plain.turns.iter().all(|turn| turn.node != empire_node), "the empire attended a minute ago is not due");
+        let forced = run(&[empire_node]);
+        assert_eq!(forced.turns.len(), 1, "the node-turn bound still holds");
+        assert_eq!(forced.turns[0].node, empire_node);
+        assert!(forced.turns[0].open && forced.turns[0].distance == 0);
+        assert!(
+            forced.deferred.contains(&(root, Deferral::OverBound)),
+            "the never-attended world waits behind the forced node: {:?}",
+            forced.deferred
+        );
     }
 
     #[test]
@@ -1219,6 +1267,7 @@ mod tests {
             &opportunities(&r.f.state),
             &AgencyGraph::default(),
             &at_tap_room(&r),
+            &[],
             &knobs,
         )
         .unwrap();

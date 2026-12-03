@@ -469,18 +469,26 @@ impl CallRecordStore {
     /// The first claim of a run writes its ledger: the cap it is opened under
     /// the lane allowances, and the world it starts from. A later claim must name
     /// the same cap and allowances; the start is not compared, because a resumed world has moved on.
+    /// With `follow`, a ledger already begun takes the cap and allowances named
+    /// here in place of its own, its spend kept: a caller whose limits change
+    /// while a run is open (the Dungeon's tuned allowances) owns them, and a
+    /// limit below what is already held only exhausts the lane.
     fn claim(
         &self,
         run: &RunId,
         cap: u64,
         allowances: LaneTokens,
         start: &RunStart,
+        follow: bool,
     ) -> Result<(), CallRecordError> {
         let mut state = self.lock()?;
         if !state.owned.insert(run.as_str().to_owned()) {
             return Err(CallRecordError::RunInUse);
         }
-        let begun = match state.runs.get(run.as_str()).and_then(|t| t.ledger.as_ref()) {
+        let begun = match state.runs.get(run.as_str()).and_then(|t| t.ledger.clone()) {
+            Some(ledger) if follow && (ledger.cap != cap || ledger.allowances != allowances) => {
+                Self::write_ledger(&mut state, RunLedger { cap, allowances, ..ledger })
+            }
             Some(ledger) if ledger.cap != cap => Err(CallRecordError::RunMismatch(RunField::Cap)),
             Some(ledger) if ledger.allowances != allowances => {
                 Err(CallRecordError::RunMismatch(RunField::Allowances))
@@ -680,14 +688,24 @@ impl RecordingInferencePort {
         allowances: LaneTokens,
         start: &RunStart,
     ) -> Result<Self, CallRecordError> {
-        store.claim(&run, cap_tokens, allowances, start)?;
-        Ok(Self {
-            inner,
-            store,
-            run,
-            cap: cap_tokens,
-            allowances,
-        })
+        store.claim(&run, cap_tokens, allowances, start, false)?;
+        Ok(Self { inner, store, run, cap: cap_tokens, allowances })
+    }
+
+    /// `open`, except that a run already begun follows the cap and allowances
+    /// given here instead of refusing them: its ledger takes them, the spend
+    /// already held stays, and a lane whose allowance now sits below its spend
+    /// refuses further calls as exhausted.
+    pub fn open_following(
+        inner: Arc<dyn InferencePort>,
+        store: Arc<CallRecordStore>,
+        run: RunId,
+        cap_tokens: u64,
+        allowances: LaneTokens,
+        start: &RunStart,
+    ) -> Result<Self, CallRecordError> {
+        store.claim(&run, cap_tokens, allowances, start, true)?;
+        Ok(Self { inner, store, run, cap: cap_tokens, allowances })
     }
 
     /// The run this port records.

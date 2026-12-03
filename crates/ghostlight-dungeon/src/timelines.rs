@@ -6,6 +6,7 @@
 
 use crate::{
     catalog::timeline_directory_name,
+    knobs::{KnobLog, KnobStore},
     play::PlayTable,
     state_layout::prepare_timeline_directory,
     waves::{WaveLog, WaveStore},
@@ -44,6 +45,8 @@ pub(crate) struct TimelineHost {
     /// The world waves this timeline's closed turns planned, and what the DM
     /// has been shown of them.
     pub(crate) waves: WaveLog,
+    /// The DM's standing knobs for this timeline's world beyond the room.
+    pub(crate) knobs: KnobLog,
     inference: Arc<dyn InferencePort>,
 }
 
@@ -53,7 +56,9 @@ impl TimelineHost {
     /// through, reserving each call in the window's ledger first. The window's
     /// cap is its allowances together. A window at the same revision is the same
     /// ledger, so a trigger that finds nothing changed spends no new allowance,
-    /// and a wave resumed after a restart reopens the ledger it opened in.
+    /// and a wave resumed after a restart reopens the ledger it opened in. The
+    /// caller passes the knobs' allowances every time and the ledger follows them,
+    /// keeping its spend: a tune binds the window already open.
     /// `world` is the world the window is opened over now.
     pub(crate) fn window(
         &self,
@@ -62,7 +67,7 @@ impl TimelineHost {
         allowances: LaneTokens,
     ) -> Result<RecordingInferencePort, CallRecordError> {
         let run = RunId::new(&format!("window-{revision}"))?;
-        RecordingInferencePort::open(
+        RecordingInferencePort::open_following(
             self.inference.clone(),
             self.background.clone(),
             run,
@@ -118,6 +123,9 @@ impl Timelines {
         let waves: WaveLog = Arc::new(Mutex::new(
             WaveStore::open(directory.join("waves.cc")).context("the wave store could not be opened")?,
         ));
+        let knobs: KnobLog = Arc::new(Mutex::new(
+            KnobStore::open(directory.join("gestalt-knobs.cc")).context("the knob store could not be opened")?,
+        ));
         let controllers = ControllerRunner::open(
             world.clone(),
             self.shared.inference.clone(),
@@ -138,7 +146,7 @@ impl Timelines {
             self.shared.permits.clone(),
             directory.join("play-turn-v1.cc"),
         )?
-        .with_waves(waves.clone());
+        .with_gears(waves.clone(), knobs.clone());
         let (changes, _) = broadcast::channel(16);
         let host = Arc::new(TimelineHost {
             world,
@@ -148,6 +156,7 @@ impl Timelines {
             sweeping: Mutex::new(()),
             background,
             waves,
+            knobs,
             inference: self.shared.inference.clone(),
         });
         hosts.insert(id.to_owned(), host.clone());

@@ -2613,7 +2613,17 @@ pub(super) const ACTOR_ROLE: &str = "actor";
 /// alphabet: world-declared, kernel-opaque, and safe to surface in a generated
 /// tool description.
 pub(crate) fn is_civic_name(value: &str) -> bool {
-    is_tool_name(value, 48)
+    is_tool_name(value, CIVIC_NAME_MAX)
+}
+
+/// The longest civic name, in characters. The kernel check above and the
+/// schema every civic-name field carries both read this one number.
+const CIVIC_NAME_MAX: usize = 48;
+
+/// The tool-schema property for a value the kernel will hold to
+/// [`is_civic_name`]: the model reads the rule where it fills the field.
+fn civic_name_schema(description: &str) -> Value {
+    tool_schema::civic_name(description, CIVIC_NAME_MAX)
 }
 
 /// `[a-z][a-z0-9_]{0,max-1}`. Affordance kinds and roles become generated tool
@@ -2740,7 +2750,7 @@ fn validate_affordance(
     mismatches: &mut Vec<Mismatch>,
 ) {
     let site = || Site::Declaration(handle.clone());
-    if !is_tool_name(&kind.0, 48) || roles.iter().any(|spec| !is_tool_name(&spec.role.0, 32)) {
+    if !is_tool_name(&kind.0, CIVIC_NAME_MAX) || roles.iter().any(|spec| !is_tool_name(&spec.role.0, 32)) {
         mismatches.push(Mismatch::InvalidAffordanceName {
             handle: handle.clone(),
         });
@@ -7175,15 +7185,12 @@ fn field_schema(kind: PatchFieldKind) -> Value {
             tool_schema::canonical_string("an exact evidence receipt retrieved for this answer")
         }
         PatchFieldKind::Flag => json!({"type": "boolean"}),
-        PatchFieldKind::Text(description) | PatchFieldKind::Name(description) => {
-            tool_schema::canonical_string(description)
-        }
+        PatchFieldKind::Text(description) => tool_schema::canonical_string(description),
+        PatchFieldKind::Name(description) => civic_name_schema(description),
         PatchFieldKind::TextList(description) => {
             tool_schema::list(tool_schema::canonical_string(description))
         }
-        PatchFieldKind::NameSet(description) => {
-            tool_schema::list(tool_schema::canonical_string(description))
-        }
+        PatchFieldKind::NameSet(description) => tool_schema::list(civic_name_schema(description)),
         PatchFieldKind::Choice(values) => tool_schema::name_enum(values),
         PatchFieldKind::OptionalChoice(values) => {
             tool_schema::nullable(tool_schema::name_enum(values))
@@ -7216,7 +7223,7 @@ fn composite_schema(shape: CompositeShape) -> Value {
                     "restricted",
                     vec![(
                         "requires".to_owned(),
-                        tool_schema::canonical_string("the authority kind that opens this route"),
+                        civic_name_schema("the authority kind that opens this route"),
                     )],
                 ),
             ],
@@ -7241,7 +7248,7 @@ fn composite_schema(shape: CompositeShape) -> Value {
         CompositeShape::AuthorityGrantRef => tool_schema::object(vec![
             (
                 "kind".to_owned(),
-                tool_schema::canonical_string("the authority kind"),
+                civic_name_schema("the authority kind"),
             ),
             (
                 "over".to_owned(),
@@ -7305,7 +7312,7 @@ fn composite_schema(shape: CompositeShape) -> Value {
                 ("subject", Some(subject_ref_schema())),
                 (
                     "trait",
-                    Some(tool_schema::canonical_string("the trait's name")),
+                    Some(civic_name_schema("the trait's name")),
                 ),
             ],
         ),
@@ -7440,7 +7447,7 @@ fn precondition_ref_schema() -> Value {
                     ),
                     (
                         "kind".to_owned(),
-                        tool_schema::canonical_string("the authority kind"),
+                        civic_name_schema("the authority kind"),
                     ),
                 ],
             ),
@@ -7448,7 +7455,7 @@ fn precondition_ref_schema() -> Value {
                 "has_standing",
                 vec![(
                     "grievance".to_owned(),
-                    tool_schema::canonical_string("the grievance kind"),
+                    civic_name_schema("the grievance kind"),
                 )],
             ),
             (
@@ -7522,7 +7529,7 @@ fn precondition_schema() -> Value {
                     ("over".to_owned(), role()),
                     (
                         "kind".to_owned(),
-                        tool_schema::canonical_string("the authority kind"),
+                        civic_name_schema("the authority kind"),
                     ),
                 ],
             ),
@@ -7530,7 +7537,7 @@ fn precondition_schema() -> Value {
                 "has_standing",
                 vec![(
                     "grievance".to_owned(),
-                    tool_schema::canonical_string("the grievance kind"),
+                    civic_name_schema("the grievance kind"),
                 )],
             ),
             (
@@ -7565,13 +7572,13 @@ fn component_op_kind_schema() -> Value {
     let authority_kind = || {
         vec![(
             "kind".to_owned(),
-            tool_schema::canonical_string("the authority kind"),
+            civic_name_schema("the authority kind"),
         )]
     };
     let office = || {
         vec![(
             "office".to_owned(),
-            tool_schema::canonical_string("the office's name"),
+            civic_name_schema("the office's name"),
         )]
     };
     tool_schema::variant(
@@ -8359,6 +8366,133 @@ mod tests {
     use crate::{
         CallerId, CommandBody, CommandId, KernelError, SubmitReceipt, WorldKernel, WorldPhase,
     };
+
+    /// Every leaf string schema in `value`.
+    fn string_leaves<'a>(value: &'a Value, out: &mut Vec<&'a serde_json::Map<String, Value>>) {
+        match value {
+            Value::Object(fields) => {
+                if fields.get("type") == Some(&json!("string")) {
+                    out.push(fields);
+                }
+                fields.values().for_each(|inner| string_leaves(inner, out));
+            }
+            Value::Array(items) => items.iter().for_each(|inner| string_leaves(inner, out)),
+            _ => {}
+        }
+    }
+
+    fn civic_rule_text() -> String {
+        format!("lowercase snake_case, starting with a letter, at most {CIVIC_NAME_MAX} characters")
+    }
+
+    /// Owner: `is_civic_name` and `CIVIC_NAME_MAX`. The model reads the rule
+    /// where it fills the field; an unstated rule refused 17 of 17 patches in
+    /// the Zyphos atlas run. Each description below names a value that reaches
+    /// `is_civic_name` (affordance kind, grant and precondition kinds, offices,
+    /// delegated kinds, grievances, trait names).
+    #[test]
+    fn every_civic_field_carries_the_rule() {
+        let civic_phrases = [
+            "the affordance's tool name",
+            "the authority kind",
+            "the grievance kind",
+            "the office's name",
+            "the trait's name",
+            "an authority kind the office lends",
+        ];
+        let pattern = format!("^[a-z][a-z0-9_]{{0,{}}}$", CIVIC_NAME_MAX - 1);
+        let mut seen = std::collections::BTreeSet::new();
+        for tool in patch_tools() {
+            let schema: Value = serde_json::from_str(&tool.parameters_json).unwrap();
+            let mut leaves = Vec::new();
+            string_leaves(&schema, &mut leaves);
+            for leaf in leaves {
+                let description = leaf
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(phrase) = civic_phrases
+                    .iter()
+                    .find(|phrase| description.starts_with(**phrase))
+                else {
+                    continue;
+                };
+                seen.insert(*phrase);
+                assert_eq!(
+                    leaf.get("pattern"),
+                    Some(&json!(pattern)),
+                    "{}: {description}",
+                    tool.name
+                );
+                assert!(
+                    description.contains(&civic_rule_text()),
+                    "{}: {description}",
+                    tool.name
+                );
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            civic_phrases.len(),
+            "the walk missed a civic field: {seen:?}"
+        );
+        // Every Name and NameSet field resolves into a civic schema, whatever its words.
+        for entry in PATCH_TOOLS {
+            for field in entry.fields {
+                let leaf = match field.kind {
+                    PatchFieldKind::Name(_) => field_schema(field.kind),
+                    PatchFieldKind::NameSet(_) => field_schema(field.kind)["items"].clone(),
+                    _ => continue,
+                };
+                assert_eq!(leaf["pattern"], json!(pattern), "{}", entry.name);
+                assert!(
+                    leaf["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&civic_rule_text())
+                );
+            }
+        }
+    }
+
+    /// The exemplar the schema ships is itself a civic name, and the boundary
+    /// the text states is the boundary `is_civic_name` enforces.
+    #[test]
+    fn the_exemplar_and_the_stated_rule_agree_with_the_kernel() {
+        for kind in [PatchFieldKind::Name("x"), PatchFieldKind::NameSet("x")] {
+            let example = field_example(kind);
+            let names = match &example {
+                Value::Array(items) => items.clone(),
+                single => vec![single.clone()],
+            };
+            for name in names {
+                assert!(is_civic_name(name.as_str().unwrap()), "{name}");
+            }
+        }
+        assert!(is_civic_name("toll_command"));
+        assert!(is_civic_name(&"a".repeat(CIVIC_NAME_MAX)));
+        assert!(!is_civic_name(&"a".repeat(CIVIC_NAME_MAX + 1)));
+        for bad in ["", "Toll", "1toll", "_toll", "toll-command", "toll command", "t\u{f6}ll"] {
+            assert!(!is_civic_name(bad), "{bad:?}");
+        }
+    }
+
+    /// Free-text fields are untouched: no pattern, same words.
+    #[test]
+    fn text_fields_are_unchanged() {
+        assert_eq!(
+            field_schema(PatchFieldKind::Label),
+            json!({"type": "string", "description": "a display label"})
+        );
+        assert_eq!(
+            field_schema(PatchFieldKind::Statement),
+            json!({"type": "string", "description": "the committed world text this fact carries"})
+        );
+        assert_eq!(
+            field_schema(PatchFieldKind::Text("some prose")),
+            json!({"type": "string", "description": "some prose"})
+        );
+    }
 
     /// Owner: `WorldPatch::sets_persona_of_existing_subject`. Consumer:
     /// `ghostlight-dungeon`'s play agent (PA.f61, parked at
