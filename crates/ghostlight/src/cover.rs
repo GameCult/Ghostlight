@@ -236,6 +236,27 @@ impl AgencyGraph {
         }
     }
 
+    /// The adjacency among `members` alone: one node's voices partition over
+    /// the edges that run between them. A star's centre outside `members`
+    /// leaves its rays unlinked, which is honest: they were adjacent through
+    /// somebody who is not at this table.
+    pub(crate) fn restricted(&self, members: &BTreeSet<SubjectId>) -> Self {
+        Self {
+            subjects: self
+                .subjects
+                .iter()
+                .copied()
+                .filter(|subject| members.contains(subject))
+                .collect(),
+            edges: self
+                .edges
+                .iter()
+                .copied()
+                .filter(|(one, other)| members.contains(one) && members.contains(other))
+                .collect(),
+        }
+    }
+
     pub(crate) fn link(&mut self, one: SubjectId, other: SubjectId) {
         if one == other {
             return;
