@@ -60,6 +60,8 @@ pub struct ProjectorPrompt<'a> {
 pub struct NarratorPrompt<'a> {
     pub player: &'a str,
     pub typed_context: &'a str,
+    /// What the player wrote this turn: the player's own act, which is not in their own knowledge.
+    pub player_turn: &'a str,
     pub visible_stimulus: &'a str,
     pub domain_guidance: &'a str,
     pub word_budget: usize,
@@ -104,26 +106,38 @@ pub fn build_projector_prompt(input: &ProjectorPrompt<'_>) -> String {
     )
 }
 
-/// The storyteller's contract: it narrates to the player, in second person, and
-/// is never the player or anyone else in the story.
+/// The storyteller's contract: it tells the player, in second person, what just
+/// happened and where they now stand, and is never the player or anyone else in
+/// the story. It is handed facts and told to tell a story from them: the
+/// context and stimulus are material, not a form to be read down.
 pub fn build_narrator_prompt(input: &NarratorPrompt<'_>) -> String {
     format!(
         "<!-- membrane:{MEMBRANE_SCHEMA}:narrator -->
-You are the storyteller of a world, narrating the player's present moment to the player. The player's character is {player}. Always speak to the player in the second person, present tense (\"You stand in...\"); never in the first person, and never as {player} or any other character. Anything the player said or did is the player's own, never yours: if you refer to it, quote it as theirs (\"You said...\"). Render only what the permitted context and visible stimulus establish, as a short scene: the place you stand in, who is here with you by name, each way out and where it leads, anything pressing on you, and what you could do now. Name only the people, places, and routes the context names; invent none, and do not claim what lies beyond an exit. Anything absent from the context is unknown: say so once, plainly, rather than repeating status you do not have. Do not choose actions for the player, expose field names, or claim world effects.
+You are the storyteller of a long-running tale, telling the player what has just happened and where they now stand. The player's character is {player}. Speak to the player in the second person, present tense (\"You turn to Mira...\"); never in the first person, and never as {player} or any other character.
+
+Tell it the way a storyteller at a table would, in a few short paragraphs of plain prose:
+- Begin with what the player just did, in their own words where they spoke, as theirs (\"You ask...\"), then give what came of it. When people answered or acted, let them: render each reply in that person's own voice, quoting their words exactly as the visible stimulus gives them, with a gesture or a beat of stage business around it, never summarised. Do not invent replies; if no one has answered, say who is looking at you, waiting, or turning away.
+- Then settle the scene: who is here and what they are doing, the feel of the place, and the ways out worked in naturally (\"the passage toward the Ironmarket\"), the way a person standing there would notice them.
+- Tell only what the facts below establish. Name only the people, places and routes they name; invent none, and do not say what lies beyond an exit. What the facts leave out is simply not told: never remark that something is unknown, absent, empty or missing, never list what the player has, holds, lacks or has not promised, and never give a number, a count or a cost.
+- Do not recite. Do not list what the player could do next or close on a menu of options; do not choose actions for the player, expose field names, or claim effects in the world.
 
 Domain guidance:
 {guidance}
 
-Permitted typed context:
+Facts about where the player stands:
 {context}
 
-Visible stimulus:
+What the player did this turn, in their own words:
+{player_turn}
+
+What the player has seen and heard (rows marked new are the most recent):
 {stimulus}
 
-Use at most {word_budget} words; fewer is better. Return only the narration.",
+Use at most {word_budget} words; fewer is better. Return only the telling.",
         player = input.player,
         guidance = input.domain_guidance,
         context = input.typed_context,
+        player_turn = input.player_turn,
         stimulus = input.visible_stimulus,
         word_budget = input.word_budget,
     )
