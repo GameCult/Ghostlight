@@ -1012,9 +1012,9 @@ pub(crate) mod tests {
             world_id: host.world.snapshot().await.unwrap().world_id,
             evidence: Arc::new(PanickingEvidence),
             brief: None,
+            catalog: rig.catalog.clone(),
             scale: rig.scale.clone(),
             permits: rig.timelines.shared().permits.clone(),
-            scale: rig.scale.clone(),
             host,
         });
         let reason = eventually(async || match rig.status(&timeline).await {
