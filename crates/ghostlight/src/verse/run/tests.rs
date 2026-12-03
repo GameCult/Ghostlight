@@ -3194,6 +3194,10 @@ async fn a_tick_report_lists_deferred_nodes_with_their_reasons() {
     };
     let ran = report.nodes.iter().find(|node| node.acts.len() == 1).unwrap();
     let stopped = report.nodes.iter().find(|node| node.acts.is_empty()).unwrap();
+    // Each node's spend is its own join: the one that ran paid, the one the
+    // allowance refused made no recorded call.
+    assert!(ran.spent > 0);
+    assert_eq!(stopped.spent, 0);
     assert_eq!(
         report.deferred,
         vec![
