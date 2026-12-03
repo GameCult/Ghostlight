@@ -6276,7 +6276,7 @@ pub(crate) mod tests {
             .queue
             .lock()
             .unwrap()
-            .push_back(Err("provider unavailable".into()));
+            .push_back(Err(InferenceFault::recovery_required("provider unavailable")));
         personas_port
             .queue
             .lock()
