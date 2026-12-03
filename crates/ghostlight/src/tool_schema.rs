@@ -43,6 +43,20 @@ pub(super) fn canonical_string(description: &str) -> Value {
     json!({"type": "string", "description": description})
 }
 
+/// A string the kernel will hold to its civic-name rule, `[a-z][a-z0-9_]` up to
+/// `max` characters. The rule is stated twice on purpose: as a `pattern` a
+/// strict decoder can enforce, and in the description the model reads. `max` is
+/// the kernel's own bound, passed in so the rule has one owner.
+pub(super) fn civic_name(description: &str, max: usize) -> Value {
+    json!({
+        "type": "string",
+        "pattern": format!("^[a-z][a-z0-9_]{{0,{}}}$", max - 1),
+        "description": format!(
+            "{description}: lowercase snake_case, starting with a letter, at most {max} characters (e.g. toll_command)"
+        ),
+    })
+}
+
 pub(super) fn bounded_integer(min: u64, max: u64) -> Value {
     json!({"type": "integer", "minimum": min, "maximum": max})
 }
