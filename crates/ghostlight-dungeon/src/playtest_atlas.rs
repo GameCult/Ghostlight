@@ -15,7 +15,8 @@
 //! parse verbatim rather than dropping it. Run it with
 //! `scripts/playtest-yggdrasil.sh --atlas`.
 
-use super::{Client, Harness, Plan, dollars, open_harness, poll_seed};
+use super::{Client, Harness, open_harness, poll_seed};
+use crate::test_support::CountingPort;
 use crate::{begin::Scale, run_ahead::evidence_of};
 use anyhow::{Context, bail};
 use axum::http::Method;
@@ -66,7 +67,8 @@ pub(super) struct AtlasOptions {
     sweeps: u32,
     sessions_per_sweep: usize,
     seed_sessions: usize,
-    cost_cap: f64,
+    /// Prompt plus completion tokens across every model; the elaboration stops at it.
+    token_cap: u64,
     /// Concurrent connector calls, for Begin's seed and every sweep.
     concurrency: usize,
 }
@@ -91,7 +93,7 @@ impl AtlasOptions {
             sweeps: number(&read, "GHOSTLIGHT_ATLAS_SWEEPS", 40)?,
             sessions_per_sweep: number(&read, "GHOSTLIGHT_ATLAS_SWEEP_SESSIONS", 8)?,
             seed_sessions: number(&read, "GHOSTLIGHT_ATLAS_SEED_SESSIONS", 2)?,
-            cost_cap: number(&read, "GHOSTLIGHT_ATLAS_COST_CAP", 40.0)?,
+            token_cap: number(&read, "GHOSTLIGHT_ATLAS_TOKEN_CAP", 10_000_000)?,
             concurrency: number(&read, "GHOSTLIGHT_ATLAS_CONCURRENCY", 2)?,
         })
     }
@@ -697,8 +699,15 @@ struct SweepRow {
     failed: usize,
     boundaries: usize,
     deficits: String,
-    cost: f64,
+    tokens: u64,
     wall_secs: f64,
+}
+
+/// Prompt plus completion tokens the whole run has spent. A dollar figure replaces this
+/// only when the connector's receipts carry one.
+fn spent(global: &CountingPort) -> u64 {
+    let totals = global.totals();
+    totals.prompt + totals.completion
 }
 
 fn deficit_line(world: &WorldSnapshot) -> String {
@@ -750,7 +759,6 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
             options.concurrency
         );
     }
-    let plan = Plan::checked_in();
     let stamp = options.stamp.clone().unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H%MZ").to_string());
     let root = options.out.join(stamp);
     std::fs::create_dir_all(&root)?;
@@ -812,11 +820,11 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
                 seed_secs = secs;
                 break;
             }
-            Err(fault) if attempt < SEED_ATTEMPTS => log(format!("seed attempt {attempt} failed: {fault}; ${:.2} spent", dollars(&plan, &global.by_model()))),
+            Err(fault) if attempt < SEED_ATTEMPTS => log(format!("seed attempt {attempt} failed: {fault}; {} tokens spent", spent(&global))),
             Err(fault) => bail!("the seed failed {SEED_ATTEMPTS} times: {fault}"),
         }
     }
-    log(format!("seeded in {seed_secs:.0}s; ${:.2}", dollars(&plan, &global.by_model())));
+    log(format!("seeded in {seed_secs:.0}s; {} tokens", spent(&global)));
 
     let host = state.timelines.host(&timeline).await?;
     // Begin's own run-ahead sweep holds this lock; ours waits for it, and a
@@ -841,9 +849,9 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
     let mut stop = format!("the {} sweeps were used", options.sweeps);
     let mut stalled = 0;
     for sweep in 1..=options.sweeps as usize {
-        let cost = dollars(&plan, &global.by_model());
-        if cost >= options.cost_cap {
-            stop = format!("cost cap ${:.2} reached at ${cost:.2}", options.cost_cap);
+        let tokens = spent(&global);
+        if tokens >= options.token_cap {
+            stop = format!("token cap {} reached at {tokens}", options.token_cap);
             break;
         }
         let before = host.world.snapshot().await?;
@@ -884,14 +892,14 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
             failed: report.failed.len(),
             boundaries: after.boundaries.len(),
             deficits: deficit_line(&after),
-            cost: dollars(&plan, &global.by_model()),
+            tokens: spent(&global),
             wall_secs: began.elapsed().as_secs_f64(),
         };
         let usage = global.totals();
         log(format!(
-            "sweep {sweep}: claimed {} started {} committed {} rejected {} no_patch {} abandoned {} failed {} | places {} subjects {} boundaries {} | {} | ${:.2} | {} calls {} in {} out | {:.0}s",
+            "sweep {sweep}: claimed {} started {} committed {} rejected {} no_patch {} abandoned {} failed {} | places {} subjects {} boundaries {} | {} | {} tokens | {} calls {} in {} out | {:.0}s",
             row.claimed, row.started, row.committed, row.rejected, row.no_patch, row.abandoned, row.failed,
-            after.places.len(), after.subjects.len(), row.boundaries, row.deficits, row.cost, usage.calls, usage.prompt, usage.completion, row.wall_secs
+            after.places.len(), after.subjects.len(), row.boundaries, row.deficits, row.tokens, usage.calls, usage.prompt, usage.completion, row.wall_secs
         ));
         for failure in report.failed.iter().take(3) {
             log(format!("  failed: {failure}"));
@@ -913,7 +921,7 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
     let final_snapshot = host.world.snapshot().await?;
     let view = table_view(&final_snapshot);
     let world = parse_world(&view);
-    let cost = dollars(&plan, &global.by_model());
+    let tokens = spent(&global);
     let usage = global.totals();
     let header = Header {
         title: final_snapshot.title.clone(),
@@ -922,7 +930,7 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
         snapshot_id: &snapshot_id,
         snapshot_note: &snapshot_note,
         stop: &stop,
-        cost,
+        tokens,
         calls: usage.calls,
         wall_minutes: started.elapsed().as_secs_f64() / 60.0,
         boundaries_left: final_snapshot.boundaries.len(),
@@ -948,7 +956,8 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
             "commitments": world.commitments.len(),
             "sweeps": rows.len(),
             "stop": stop,
-            "cost_usd": cost,
+            "tokens": tokens,
+            "cost": "from the connector, not yet available",
             "calls": usage.calls,
             "prompt_tokens": usage.prompt,
             "completion_tokens": usage.completion,
@@ -957,7 +966,7 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
         }))?,
     )?;
     log(format!(
-        "atlas written: {} places, {} institutions, {people} people, {} populations, {} facts; ${cost:.2}",
+        "atlas written: {} places, {} institutions, {people} people, {} populations, {} facts; {tokens} tokens",
         world.places.len(),
         count("institution"),
         count("population"),
@@ -975,7 +984,7 @@ struct Header<'a> {
     snapshot_id: &'a str,
     snapshot_note: &'a str,
     stop: &'a str,
-    cost: f64,
+    tokens: u64,
     calls: u64,
     wall_minutes: f64,
     boundaries_left: usize,
@@ -1049,10 +1058,10 @@ fn render_atlas(header: &Header, world: &World, seen: &BTreeMap<String, Seen>, r
         world.commitments.len()
     ));
     out.push_str(&format!(
-        "Run: {} sweeps, ${:.2} of a ${:.2} cap, {} model calls, {:.0} minutes, concurrency {}. Stopped because: {}.\n\nVault snapshot `{}`: {}.\n\n",
+        "Run: {} sweeps, {} of a {} token cap, {} model calls, {:.0} minutes, concurrency {}. Stopped because: {}.\n\nVault snapshot `{}`: {}.\n\n",
         rows.len(),
-        header.cost,
-        header.options.cost_cap,
+        header.tokens,
+        header.options.token_cap,
         header.calls,
         header.wall_minutes,
         header.options.concurrency,
@@ -1070,11 +1079,11 @@ per-patch evidence references are not readable outside the kernel, so an entry n
     );
 
     // Timeline.
-    out.push_str("## Elaboration timeline\n\n| Sweep | Claimed | Started | Committed | Rejected | No patch | Abandoned | Failed | Boundaries left | Scale | Cumulative $ | Seconds |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("## Elaboration timeline\n\n| Sweep | Claimed | Started | Committed | Rejected | No patch | Abandoned | Failed | Boundaries left | Scale | Cumulative tokens | Seconds |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for row in rows {
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.0} |\n",
-            row.sweep, row.claimed, row.started, row.committed, row.rejected, row.no_patch, row.abandoned, row.failed, row.boundaries, row.deficits, row.cost, row.wall_secs
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.0} |\n",
+            row.sweep, row.claimed, row.started, row.committed, row.rejected, row.no_patch, row.abandoned, row.failed, row.boundaries, row.deficits, row.tokens, row.wall_secs
         ));
     }
     out.push('\n');
@@ -1400,14 +1409,14 @@ mod tests {
             snapshot_id: "abc",
             snapshot_note: "matches",
             stop: "test",
-            cost: 1.5,
+            tokens: 1500,
             calls: 3,
             wall_minutes: 2.0,
             boundaries_left: 0,
             deficits: "person 3/40".into(),
             lens_weights: "Patina 1".into(),
         };
-        let rows = [SweepRow { sweep: 1, claimed: 2, started: 2, committed: 1, rejected: 0, no_patch: 0, abandoned: 0, failed: 0, boundaries: 3, deficits: "person 3/40".into(), cost: 1.5, wall_secs: 9.0 }];
+        let rows = [SweepRow { sweep: 1, claimed: 2, started: 2, committed: 1, rejected: 0, no_patch: 0, abandoned: 0, failed: 0, boundaries: 3, deficits: "person 3/40".into(), tokens: 1500, wall_secs: 9.0 }];
         let atlas = render_atlas(&header, &world, &seen, &rows, &recorder);
         let group = atlas.find("### The Queens' Council\n\n#### Hive Hall").expect("people sit under their institution, then place");
         assert!(atlas.find("## People").unwrap() < group);
@@ -1423,7 +1432,7 @@ mod tests {
     fn the_options_default_to_the_ruled_scale_and_a_two_call_ceiling() {
         let options = AtlasOptions::from_reader(|name| (name == "GHOSTLIGHT_ATLAS_OUT").then(|| "/tmp/x".to_owned())).unwrap();
         assert_eq!((options.persons, options.institutions, options.populations), (40, 12, 6));
-        assert_eq!((options.concurrency, options.cost_cap), (2, 40.0));
+        assert_eq!((options.concurrency, options.token_cap), (2, 10_000_000));
         assert_eq!((options.vault.as_str(), options.era.as_str()), ("zyphos", "imperial-present"));
         let scale = options.scale();
         assert_eq!(scale.targets[&SubjectKind::Person], 40);
