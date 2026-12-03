@@ -16598,6 +16598,55 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         }
     }
 
+    /// A grouped member that proposes nothing still has its turn recorded: it
+    /// declines, and the kernel stamps `last_opportunity_at`, which is what
+    /// takes its node off the wave planner's due list.
+    #[tokio::test]
+    async fn a_grouped_member_that_proposes_nothing_is_stamped_attended() {
+        let (_directory, mailbox, task) = active_cell_mailbox(vec![
+            NewController::OperationalAgent,
+            NewController::OperationalAgent,
+            NewController::OperationalAgent,
+        ])
+        .await;
+        let cell = one_group(&mailbox).await;
+        assert!(mailbox.hierarchy().await.unwrap().last_attended.is_empty());
+        let (runner, _store) = grouped_runner(
+            &mailbox,
+            vec![
+                output(
+                    vec![
+                        speak_call("c0", "c0__speak", "Hold the bridge."),
+                        InferenceEvent::ToolCall {
+                            call_id: "c1".into(),
+                            name: "c1__finish_without_proposal".into(),
+                            arguments: "{}".into(),
+                        },
+                        InferenceEvent::ToolCall {
+                            call_id: "c2".into(),
+                            name: "c2__finish_without_proposal".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                    "silent-one",
+                ),
+                output(vec![InferenceEvent::Text("Nothing further.".into())], "silent-two"),
+            ],
+        );
+        let CellRun::Grouped(run) = runner.run_cell(&cell).await.unwrap() else {
+            panic!("a coarse cell did not run the grouped lane")
+        };
+        assert!(run.refused.is_empty(), "{:?}", run.refused);
+        assert_eq!(run.submissions.len(), 3);
+        let attended = mailbox.hierarchy().await.unwrap().last_attended;
+        for member in cell.members() {
+            assert!(attended.contains_key(&member.subject), "a member was left due");
+        }
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
     /// The call's arguments are not kept at all: only the name is.
     #[test]
     fn the_name_of_a_call_naming_no_handle_is_kept_and_its_arguments_are_not() {

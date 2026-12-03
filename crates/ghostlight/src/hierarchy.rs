@@ -88,6 +88,9 @@ pub struct Hierarchy {
     /// When each voice last consumed a decision opportunity; absent means
     /// never. Read from the kernel's `last_opportunity_at`.
     pub last_attended: BTreeMap<SubjectId, FictionalMinutes>,
+    /// The voices that are populations. A closed place node still speaks for
+    /// its populations; its persons are silent.
+    pub populations: BTreeSet<SubjectId>,
     /// For every place, the node that governs it: its own place node if one
     /// exists, else its innermost governing institution, else the nearest
     /// enclosing place node, else the root.
@@ -390,17 +393,29 @@ pub(super) fn derive_hierarchy(state: &WorldState) -> Hierarchy {
         })
         .collect();
 
+    let populations = voices
+        .iter()
+        .copied()
+        .filter(|voice| {
+            state
+                .subjects
+                .get(voice)
+                .is_some_and(|record| record.kind == SubjectKind::Population)
+        })
+        .collect();
+
     Hierarchy {
         root,
         nodes,
         home,
         last_attended,
+        populations,
         governing,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::patch::{
         AuthorityGrant, AuthorityKindName, EntityRecord, Office, OfficeName, Position,
@@ -409,13 +424,13 @@ mod tests {
         ControllerAssignment, ControllerId, DecisionScope, PrincipalId, SubjectState,
     };
 
-    struct Fixture {
-        state: WorldState,
+    pub(crate) struct Fixture {
+        pub(crate) state: WorldState,
         next: u128,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 state: WorldState::empty(
                     WorldId(Uuid::from_u128(0xfeed)),
@@ -432,7 +447,7 @@ mod tests {
             Uuid::from_u128(self.next)
         }
 
-        fn place(&mut self, label: &str, container: Option<EntityId>) -> EntityId {
+        pub(crate) fn place(&mut self, label: &str, container: Option<EntityId>) -> EntityId {
             let id = EntityId(self.uuid());
             self.state.entities.insert(
                 id,
@@ -445,7 +460,7 @@ mod tests {
             id
         }
 
-        fn subject(&mut self, label: &str, kind: SubjectKind, at: Option<EntityId>) -> SubjectId {
+        pub(crate) fn subject(&mut self, label: &str, kind: SubjectKind, at: Option<EntityId>) -> SubjectId {
             let id = SubjectId(self.uuid());
             let controller_id = ControllerId(self.uuid());
             self.state.subjects.insert(
@@ -466,7 +481,7 @@ mod tests {
             id
         }
 
-        fn player(&mut self, at: EntityId) -> SubjectId {
+        pub(crate) fn player(&mut self, at: EntityId) -> SubjectId {
             let id = self.subject("Player", SubjectKind::Person, Some(at));
             let controller_id = ControllerId(self.uuid());
             self.state.controller_assignments.insert(
@@ -479,7 +494,7 @@ mod tests {
             id
         }
 
-        fn office(&mut self, institution: SubjectId, name: &str, incumbent: SubjectId) {
+        pub(crate) fn office(&mut self, institution: SubjectId, name: &str, incumbent: SubjectId) {
             self.state.selection.entry(institution).or_default().insert(
                 OfficeName(name.into()),
                 Office {
@@ -489,7 +504,7 @@ mod tests {
             );
         }
 
-        fn grant(&mut self, holder: SubjectId, over: AuthorityTarget) {
+        pub(crate) fn grant(&mut self, holder: SubjectId, over: AuthorityTarget) {
             self.state.authority.entry(holder).or_default().insert(AuthorityGrant {
                 kind: AuthorityKindName("rule".into()),
                 over,

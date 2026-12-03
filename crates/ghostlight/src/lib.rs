@@ -83,6 +83,7 @@ mod table;
 mod tool_schema;
 mod vault;
 mod verse;
+mod wave;
 
 pub(crate) use action::ActionMismatch;
 pub(crate) use attitude::{
@@ -112,6 +113,9 @@ pub use aetheria::{
 };
 pub use cover::{AgencyGraph, Cell, Cover, CoverBudget, CoverBudgetError, TickIndex, derive_cover};
 pub use hierarchy::{Hierarchy, Node, NodeAnchor, NodeId};
+pub use wave::{
+    Deferral, Focus, GestaltKnobs, GestaltKnobsError, NodeTurn, Wave, WaveClock, plan_wave,
+};
 pub use elaboration::{
     ElaborationCheckpoint, ElaborationRunner, ElaboratorSession, SweepReport, EvidenceError, EvidenceQuery,
     EvidenceReceipt, EvidenceSource, NullEvidenceSource, SeedCheckpoint, SeedOutcome, SeedRunner, select_row,

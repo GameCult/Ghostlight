@@ -236,6 +236,27 @@ impl AgencyGraph {
         }
     }
 
+    /// The adjacency among `members` alone: one node's voices partition over
+    /// the edges that run between them. A star's centre outside `members`
+    /// leaves its rays unlinked, which is honest: they were adjacent through
+    /// somebody who is not at this table.
+    pub(crate) fn restricted(&self, members: &BTreeSet<SubjectId>) -> Self {
+        Self {
+            subjects: self
+                .subjects
+                .iter()
+                .copied()
+                .filter(|subject| members.contains(subject))
+                .collect(),
+            edges: self
+                .edges
+                .iter()
+                .copied()
+                .filter(|(one, other)| members.contains(one) && members.contains(other))
+                .collect(),
+        }
+    }
+
     pub(crate) fn link(&mut self, one: SubjectId, other: SubjectId) {
         if one == other {
             return;
@@ -599,6 +620,21 @@ mod tests {
             graph,
             budget,
         )
+    }
+
+    #[test]
+    fn restriction_keeps_only_the_edges_between_the_members() {
+        let mut graph = AgencyGraph {
+            subjects: vec![subject(1), subject(2), subject(3), subject(4)],
+            edges: BTreeSet::new(),
+        };
+        graph.link(subject(1), subject(2));
+        graph.link(subject(2), subject(3));
+        graph.link(subject(3), subject(4));
+        let members = BTreeSet::from([subject(1), subject(2), subject(4)]);
+        let kept = graph.restricted(&members);
+        assert_eq!(kept.subjects, vec![subject(1), subject(2), subject(4)]);
+        assert_eq!(kept.edges, BTreeSet::from([(subject(1), subject(2))]));
     }
 
     /// Verification 21, at the design profile: 2,400 subjects, 240 cells, a cap
