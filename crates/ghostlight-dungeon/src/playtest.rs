@@ -42,6 +42,8 @@ use std::{
 use tokio::sync::{Mutex, mpsc};
 use tower::ServiceExt;
 
+// A sibling file, not a subdirectory: two api tests read every entry of src/ as a file.
+#[path = "playtest_atlas.rs"]
 mod atlas;
 
 const PLAN_JSON: &str = include_str!("../playtest/plan.json");
