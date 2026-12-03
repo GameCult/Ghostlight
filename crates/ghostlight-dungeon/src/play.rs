@@ -3512,7 +3512,7 @@ pub(crate) mod tests {
     /// exercise `world.play`'s own staleness comparison against a question
     /// that actually opened, rather than one hand-built.
     pub(crate) struct ScriptedPort {
-        queue: StdMutex<VecDeque<Result<InferenceOutput, &'static str>>>,
+        queue: StdMutex<VecDeque<Result<InferenceOutput, InferenceFault>>>,
         seen: StdMutex<Vec<InferenceRequest>>,
         /// A deferred port waits for its next scripted answer instead of
         /// refusing: a test writes the answer once it has read the world the
@@ -3541,6 +3541,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn push(&self, answer: Result<InferenceOutput, &'static str>) {
+            self.push_answer(answer.map_err(InferenceFault::recovery_required));
+        }
+
+        /// The same, for a fault the test builds itself, such as a retryable one.
+        pub(crate) fn push_answer(&self, answer: Result<InferenceOutput, InferenceFault>) {
             self.queue.lock().unwrap().push_back(answer);
             self.pushed.notify_waiters();
             self.pushed.notify_one();
@@ -3563,7 +3568,7 @@ pub(crate) mod tests {
                 let waiting = self.pushed.notified();
                 match self.queue.lock().unwrap().pop_front() {
                     Some(Ok(output)) => return Ok(output),
-                    Some(Err(detail)) => return Err(InferenceFault::recovery_required(detail)),
+                    Some(Err(fault)) => return Err(fault),
                     None if !self.deferred => {
                         return Err(InferenceFault::recovery_required("scripted port exhausted"));
                     }
