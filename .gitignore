@@ -12,3 +12,6 @@ target/
 
 # Claude Code agent worktrees (Hands/Soul isolation); never source
 .claude/worktrees/
+
+# Captured probe screenshots (scripts and fixtures under probes/page/ stay tracked)
+probes/page/*.png

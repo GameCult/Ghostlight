@@ -4,19 +4,20 @@ This is a pointer. It does not carry open work; the Eureka mind does.
 
 ## What exists
 
-Nothing is deployed. The Dungeon (daemon, play table, Eve surface, browser host,
-`vendor/eve`, Idunn recipe) is parked at the tag `parked/ghostlight-eve-surface`
-and is not on main. A Thing 2 rebuild starts from that tag.
+`crates/ghostlight-dungeon` and `deployment/idunn/recipe.toml` are live on `main`
+for the Dungeon playtest (brake release admitted in
+`ghostlight-verse:ruling:ghostlight-brake-release-granted`). The earlier Eve
+surface remains at tag `parked/ghostlight-eve-surface` as history.
 
 What is in the tree is the kernel (`crates/ghostlight`), the persona projection
-(`crates/ghostlight-persona-projection`) and the verse runner
-(`crates/ghostlight-verse`). `cargo test` runs them on Linux; use the
-`ygg-verify` stopgap on Yggdrasil, not the workstation, and say which host
-you used.
+(`crates/ghostlight-persona-projection`), the verse runner
+(`crates/ghostlight-verse`), and the Dungeon daemon (`crates/ghostlight-dungeon`).
+`cargo test` runs them on Linux; use the `ygg-verify` stopgap on Yggdrasil, not
+the workstation, and say which host you used.
 
-The Idunn target `ghostlight` is braked and stopped, not retired. Its state is in
-`gamecult-ops/runbooks/ghostlight-dungeon-yggdrasil.md`. Do not run
-`idunn up ghostlight`, the v1 actuator, or `ghostlight-dungeon.service`.
+Dungeon deployment and lifecycle on Yggdrasil are managed through Idunn from
+`deployment/idunn/recipe.toml` (runbook: `gamecult-ops/runbooks/ghostlight-dungeon-yggdrasil.md`).
+Do not run the legacy v1 actuator or `ghostlight-dungeon.service`.
 
 ## Where open work is
 

@@ -71,12 +71,12 @@ advances it a number of ticks under a token cap, reporting per tick what each
 faction did and what it cost. Nothing loads AetheriaLore prose, models
 storylets, or produces episodes yet. Targets: `notes/ghostlight-verse-target.md`.
 
-## Ghostlight Dungeon (parked)
+## Ghostlight Dungeon
 
-The single-player, DM-led client and its daemon, Eve play surface and browser
-host are parked at tag `parked/ghostlight-eve-surface`. Nothing is deployed and
-nothing on main serves HTTP. The Dungeon returns when Thing 2 gives it a UI
-(follow-up `dungeon-ui-on-thing2`); the rebuild starts from the tag.
+`crates/ghostlight-dungeon` and `deployment/idunn/recipe.toml` are live on `main`
+for the Dungeon playtest: one Rust binary serving the compiled browser page,
+the Deru HTTPS API, and the Idunn/Odin CultNet runtime-presence endpoints. The
+earlier Eve surface remains at tag `parked/ghostlight-eve-surface` as history.
 
 ## Repo map
 
