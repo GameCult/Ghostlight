@@ -143,7 +143,12 @@ fn serve(mut stream: TcpStream, served: &AtomicUsize, status: u16) {
 }
 
 fn run(state: &Path, responder: &Responder, ticks: &str, cap: &str) -> Output {
-    verse(&[
+    run_with(state, responder, ticks, cap, &[])
+}
+
+fn run_with(state: &Path, responder: &Responder, ticks: &str, cap: &str, extra: &[&str]) -> Output {
+    let url = responder.url();
+    let mut arguments = vec![
         "run",
         "--state",
         state.to_str().unwrap(),
@@ -156,8 +161,32 @@ fn run(state: &Path, responder: &Responder, ticks: &str, cap: &str) -> Output {
         "--model",
         "local/scripted",
         "--base-url",
-        &responder.url(),
-    ])
+        &url,
+    ];
+    arguments.extend_from_slice(extra);
+    verse(&arguments)
+}
+
+#[test]
+fn binary_run_takes_depth_and_band_flags_and_reports_by_node() {
+    let state = tempfile::tempdir().unwrap();
+    assert!(genesis(state.path()).status.success());
+    let responder = Responder::start();
+    let output = run_with(
+        state.path(),
+        &responder,
+        "1",
+        "1000000",
+        &["--depth", "8", "--band", "0=60", "--band", "1=240"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    // Opened to every institution, each faction is its own node; with no focus
+    // each sits at the last band's index.
+    for faction in ["Adrasteia", "Brannoch"] {
+        assert!(text.contains(&format!("  node {faction} (distance 1): ")), "{text}");
+    }
+    assert!(text.contains("tick 0 closed: 2 cells, 2 acts, 0 refused\n"), "{text}");
 }
 
 #[test]
@@ -266,7 +295,7 @@ fn the_command_refuses_what_it_cannot_run_and_never_echoes_a_value() {
 
     let secret = "sk-not-a-real-key-0000";
     let key = state.path().join(secret);
-    let cases: [(Vec<&str>, &str); 9] = [
+    let cases: [(Vec<&str>, &str); 11] = [
         (vec![], "usage"),
         (vec!["fly"], "unknown command"),
         (
@@ -321,6 +350,22 @@ fn the_command_refuses_what_it_cannot_run_and_never_echoes_a_value() {
                 "--base-url", "http://127.0.0.1:1", "--key-file", key.to_str().unwrap(),
             ],
             "a local model takes no --key-file",
+        ),
+        (
+            vec![
+                "run", "--state", state.path().to_str().unwrap(), "--ticks", "1",
+                "--token-cap", "1", "--tick-span-minutes", "60", "--model", "local/x",
+                "--base-url", "http://127.0.0.1:1", "--band", "1=60",
+            ],
+            "--band must name distances 0, 1, 2",
+        ),
+        (
+            vec![
+                "run", "--state", state.path().to_str().unwrap(), "--ticks", "1",
+                "--token-cap", "1", "--tick-span-minutes", "60", "--model", "local/x",
+                "--base-url", "http://127.0.0.1:1", "--depth", "0",
+            ],
+            "--depth is not a positive integer",
         ),
     ];
     for (arguments, expected) in cases {

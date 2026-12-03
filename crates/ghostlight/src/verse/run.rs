@@ -1,18 +1,19 @@
 //! The manual verse run: the tick driver and its record.
 //!
 //! One invocation advances the world tick by tick. A tick reads the world,
-//! opens (or finds open) its tick document, runs each frozen cell through the
-//! controller organ, advances the clock once by the frozen span, and
-//! checkpoints. The driver owns the order of those steps and nothing else:
-//! cells decide what factions do, the recording port owns spend, the kernel
-//! owns time.
+//! opens (or finds open) its tick document, which freezes one planned wave
+//! (`plan_wave` over the derived hierarchy, with no focus), runs the frozen
+//! cells through the wave runner (`run_frozen_cells`), advances the clock once
+//! by the frozen span, and checkpoints. The driver owns the order of those
+//! steps and nothing else: the planner chooses nodes and cells, cells decide
+//! what factions do, the recording port owns spend, the kernel owns time.
 //!
 //! A tick is named by the world's clock-advance count, never by `now`. The
 //! resume point is the open tick document (world, ordinal), written before the
-//! tick's first cell and read by any later run: it froze the span, the cover
-//! budget and the cells when the tick opened, so a run under another span or
-//! budget finishes the open tick as it was opened and applies its own config
-//! from the next tick it opens. A tick whose cells did not all finish never
+//! tick's first cell and read by any later run: it froze the span, the knobs
+//! and the cells (each with its node and distance) when the tick opened, so a
+//! run under another span or knobs finishes the open tick as it was opened and
+//! applies its own config from the next tick it opens. A tick whose cells did not all finish never
 //! advances the clock, so the same ordinal, cells and command ids come back,
 //! the controller-work rows pick up where they stopped, and the kernel answers
 //! every re-submission with the original receipt. A run record reports a run
@@ -22,17 +23,15 @@
 //! repeats.
 
 use super::calls::{RecordingInferencePort, canonical};
-use crate::controllers::{
-    CellRun, ConstituentRefusalReason, ControllerError, ControllerPendingReason, ControllerRunner, InferenceFaultClass,
-    NarrativeRun, OperationalRun, SubmissionDisposition,
-};
-use crate::cover::{
-    Cell, CellId, Constituent, CoverBudget, CoverBudgetError, TickIndex, derive_cover,
+use crate::cover::TickIndex;
+use crate::wave::{
+    FrozenCell, Focus, GestaltKnobs, GestaltKnobsError, Refusal, RefusalReason, UnattributedCall,
+    WaveClock, WaveOutcome, WaveStop, plan_wave, run_frozen_cells,
 };
 use crate::{
-    AgencyGraph, CommandId, DecisionOpportunity, KernelError, MailboxError, OperatorEvent,
-    RenderPath,
-    SubjectId, SubmitReceipt, TickMinutes, WorldId, WorldMailbox, WorldSnapshot,
+    AgencyGraph, CommandId, ControllerRunner, DecisionOpportunity, FictionalMinutes, Hierarchy, MailboxError,
+    NodeAnchor, NodeId, OperatorEvent, RenderPath, SubjectId, TickMinutes, WorldId, WorldMailbox,
+    WorldSnapshot,
 };
 use chrono::Utc;
 use cultcache_rs::{CacheBackingStore, CultCacheEnvelope, OwnedRedbMessagePackBackingStore};
@@ -41,11 +40,15 @@ use std::{collections::BTreeMap, ops::ControlFlow, path::Path, sync::Mutex};
 use thiserror::Error;
 
 /// The run record document's schema.
-pub const RUN_RECORD_SCHEMA: &str = "ghostlight.verse_run.v1";
-const RUN_ROW: &str = "verse_run.v1";
+pub const RUN_RECORD_SCHEMA: &str = "ghostlight.verse_run.v2";
+const RUN_ROW: &str = "verse_run.v2";
 /// The tick document's schema.
-pub const TICK_RECORD_SCHEMA: &str = "ghostlight.verse_tick.v1";
-const TICK_ROW: &str = "verse_tick.v1";
+pub const TICK_RECORD_SCHEMA: &str = "ghostlight.verse_tick.v2";
+const TICK_ROW: &str = "verse_tick.v2";
+/// The schemas the knobs replaced the flat cover budget under. No store holding
+/// one is read: the verse store has never held a live run, so there is no
+/// migration, and a v1 row is refused by name.
+const RETIRED_SCHEMAS: [&str; 2] = ["ghostlight.verse_run.v1", "ghostlight.verse_tick.v1"];
 const CLOCK_NAMESPACE: &str = "ghostlight.verse.clock";
 
 /// Why a run could not be recorded or started. Every variant names a kind of
@@ -64,8 +67,10 @@ pub enum VerseRunError {
     ConfigNotThisClaim,
     #[error("the world is not at the revision its claim was made from")]
     WorldMovedSinceClaim,
-    #[error("the cover budget is not valid: {0}")]
-    Budget(#[from] CoverBudgetError),
+    #[error("the knobs are not valid: {0}")]
+    Knobs(#[from] GestaltKnobsError),
+    #[error("the run store holds a row of a retired schema (v1 run or tick); it is not migrated")]
+    RetiredSchema,
     #[error(transparent)]
     Mailbox(#[from] MailboxError),
 }
@@ -88,55 +93,6 @@ pub enum RunStatus {
     Stopped,
 }
 
-/// Why a cell committed nothing and the run went on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RefusalReason {
-    /// A narrative turn the world moved under and could not lower again.
-    Interrupted,
-    /// The world refused the cell's submission.
-    WorldRejected,
-    /// The cell's subject no longer holds an opportunity.
-    OpportunityGone,
-    /// The cell's work was bound to a scope that has since moved. Work still
-    /// reasoning is refused by the operational lane's world check before each
-    /// inference round. Work whose submission body
-    /// was persisted but never sent is submitted and refused by the world with
-    /// `ScopeChanged`. Narrative work is never refused for a moved scope at
-    /// resume: the kernel refuses it at submit and the same prose is
-    /// re-lowered once, and only a second move ends it overtaken. A cell whose
-    /// command already committed does not end this way: the controller answers it with its receipt whatever the scope
-    /// has done since.
-    ScopeMoved,
-    /// A grouped member's own tool call could not be decoded and it proposed
-    /// nothing else. No turn was submitted for it.
-    ProposalUndecodable,
-    /// A resumed cell's persisted row did not hold this member. No turn was
-    /// submitted for it.
-    RowDisagreesWithCell,
-    /// A tool call in the member's cell named no handle and the member
-    /// finished with no choice of its own, so no turn was submitted for it.
-    CallUnattributed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Refusal {
-    /// The cell's position in the tick's cover.
-    pub cell: u32,
-    /// The frozen member that committed nothing. Every member of a closed
-    /// tick's cells is in `committed` or here, once.
-    pub subject: SubjectId,
-    pub reason: RefusalReason,
-}
-
-/// A tool call in a grouped cell that named no handle in it. The name is the
-/// call's own, capped; its arguments are never kept.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnattributedCall {
-    /// The cell's position in the tick's cover.
-    pub cell: u32,
-    pub tool: String,
-}
-
 /// A tick as the run left it. A closed tick has all its cells run and the
 /// clock advanced by the tick's frozen span. The tick a run ended inside is
 /// recorded too, unclosed, so what its cells committed is not lost; a later
@@ -157,34 +113,27 @@ pub struct TickCheckpoint {
     pub tokens: u64,
 }
 
-/// The cover budget as the record carries it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedCoverBudget {
+/// The knobs as a record carries them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedKnobs {
+    /// Band periods in fictional minutes, by distance.
+    pub bands: Vec<u32>,
+    pub depth: u8,
+    pub max_node_turns: u16,
     pub cells: u16,
     pub constituent_cap: u16,
     pub urgency_slots: u16,
 }
 
-/// A cell as the tick document froze it: the partition's identity and its
-/// members, decided once when the tick opened.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrozenCell {
-    pub id: CellId,
-    /// True for a `Cell::Group`, even one a refresh has left a single member.
-    pub group: bool,
-    pub members: Vec<SubjectId>,
-}
-
-impl FrozenCell {
-    fn of(cell: &Cell) -> Self {
-        let (id, group) = match cell {
-            Cell::Singleton { id, .. } => (*id, false),
-            Cell::Group { id, .. } => (*id, true),
-        };
+impl RecordedKnobs {
+    fn of(knobs: &GestaltKnobs) -> Self {
         Self {
-            id,
-            group,
-            members: cell.members().iter().map(|member| member.subject).collect(),
+            bands: knobs.bands.iter().map(|band| band.minutes()).collect(),
+            depth: knobs.depth,
+            max_node_turns: knobs.max_node_turns,
+            cells: knobs.cover.cells,
+            constituent_cap: knobs.cover.constituent_cap,
+            urgency_slots: knobs.cover.urgency_slots,
         }
     }
 }
@@ -200,7 +149,7 @@ pub enum TickClose {
     World,
 }
 
-/// What a tick decided when it opened. Document `ghostlight.verse_tick.v1`,
+/// What a tick decided when it opened. Document `ghostlight.verse_tick.v2`,
 /// keyed (world, ordinal). Written once before the tick's first cell, closed
 /// once, never reopened or deleted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +159,7 @@ pub struct VerseTick {
     pub opened_now: u64,
     pub opened_revision: u64,
     pub span_minutes: u32,
-    pub cover_budget: RecordedCoverBudget,
+    pub knobs: RecordedKnobs,
     pub oversubscribed: bool,
     pub cells: Vec<FrozenCell>,
     pub opened_by_run: u64,
@@ -218,7 +167,7 @@ pub struct VerseTick {
 }
 
 /// One invocation of the verse runner: what it was asked, what it did.
-/// Document `ghostlight.verse_run.v1`, keyed (world, run sequence).
+/// Document `ghostlight.verse_run.v2`, keyed (world, run sequence).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerseRunRecord {
     pub world_id: WorldId,
@@ -226,7 +175,7 @@ pub struct VerseRunRecord {
     pub token_cap: u64,
     pub ticks_requested: u32,
     pub tick_span_minutes: u32,
-    pub cover_budget: RecordedCoverBudget,
+    pub knobs: RecordedKnobs,
     /// The world's revision when the run began.
     pub start_revision: u64,
     pub checkpoints: Vec<TickCheckpoint>,
@@ -242,24 +191,47 @@ impl VerseRunRecord {
 
 /// What a caller asks of one run. The token cap is not here: the recording
 /// port owns it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct VerseRunConfig {
     pub ticks: u32,
     pub tick_span: TickMinutes,
-    pub cover: CoverBudget,
+    pub knobs: GestaltKnobs,
+}
+
+/// What one node's turn did in a tick, as the operator reads it.
+#[derive(Clone, Debug)]
+pub struct NodeReport {
+    /// The node's anchor's label; `-` when the world no longer names the
+    /// anchor, and for acts no frozen cell claims.
+    pub label: String,
+    /// Hierarchy distance from the focus when the wave was planned; none for
+    /// acts no frozen cell claims.
+    pub distance: Option<u8>,
+    /// The acts the node's members committed, from the operator log.
+    pub acts: Vec<OperatorEvent>,
+    pub refusals: Vec<Refusal>,
+    /// Tokens charged while the node's cells ran in this invocation.
+    pub spent: u64,
 }
 
 /// A tick as the operator reads it, including the one a run ended inside.
 #[derive(Clone, Debug)]
 pub struct TickReport {
     pub checkpoint: TickCheckpoint,
-    /// Every act the tick committed, from the operator log.
-    pub acts: Vec<OperatorEvent>,
+    /// The tick's nodes in run order, each with its acts and refusals.
+    pub nodes: Vec<NodeReport>,
     /// The labels of the subjects the checkpoint's refusals name, from the
     /// snapshot the tick opened on.
     pub labels: BTreeMap<SubjectId, String>,
     pub spent: u64,
     pub remaining: u64,
+}
+
+impl TickReport {
+    /// Every act the tick committed, grouped by node in run order.
+    pub fn acts(&self) -> impl Iterator<Item = &OperatorEvent> {
+        self.nodes.iter().flat_map(|node| node.acts.iter())
+    }
 }
 
 impl std::fmt::Display for RunStatus {
@@ -274,9 +246,10 @@ impl std::fmt::Display for RunStatus {
     }
 }
 
-/// The tick as the operator reads it: a header, one line per committed act
-/// (who, which verb, how it renders, what its roles are bound to, what was
-/// said or shown), one per refusal, and the spend.
+/// The tick as the operator reads it: a header, then per node its label,
+/// distance and spend, one line per committed act (who, which verb, how it
+/// renders, what its roles are bound to, what was said or shown) and one per
+/// refusal, then the spend.
 impl std::fmt::Display for TickReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let checkpoint = &self.checkpoint;
@@ -286,39 +259,47 @@ impl std::fmt::Display for TickReport {
             checkpoint.tick,
             if checkpoint.closed { "closed" } else { "open" },
             checkpoint.cells,
-            self.acts.len(),
+            self.acts().count(),
             checkpoint.refusals.len()
         )?;
-        for act in &self.acts {
-            let path = match act.render_path {
-                Some(RenderPath::ShipAction) => "ship_action",
-                Some(RenderPath::Conversation) => "conversation",
-                None => "-",
-            };
-            write!(f, "  {} {} [{path}]", act.speaker_label, act.verb)?;
-            for role in &act.roles {
-                write!(f, " {}={}", role.role, role.target)?;
+        for node in &self.nodes {
+            match node.distance {
+                Some(distance) => {
+                    writeln!(f, "  node {} (distance {distance}): {} tokens", node.label, node.spent)?
+                }
+                None => writeln!(f, "  node {}: {} tokens", node.label, node.spent)?,
             }
-            if let Some(speech) = &act.speech {
-                write!(f, " says {:?}", speech.as_str())?;
+            for act in &node.acts {
+                let path = match act.render_path {
+                    Some(RenderPath::ShipAction) => "ship_action",
+                    Some(RenderPath::Conversation) => "conversation",
+                    None => "-",
+                };
+                write!(f, "    {} {} [{path}]", act.speaker_label, act.verb)?;
+                for role in &act.roles {
+                    write!(f, " {}={}", role.role, role.target)?;
+                }
+                if let Some(speech) = &act.speech {
+                    write!(f, " says {:?}", speech.as_str())?;
+                }
+                if let Some(display) = &act.display {
+                    write!(f, " shows {:?}", display.as_str())?;
+                }
+                writeln!(f)?;
             }
-            if let Some(display) = &act.display {
-                write!(f, " shows {:?}", display.as_str())?;
+            for refusal in &node.refusals {
+                let reason = match refusal.reason {
+                    RefusalReason::Interrupted => "interrupted",
+                    RefusalReason::WorldRejected => "world_rejected",
+                    RefusalReason::OpportunityGone => "opportunity_gone",
+                    RefusalReason::ScopeMoved => "scope_moved",
+                    RefusalReason::ProposalUndecodable => "proposal_undecodable",
+                    RefusalReason::RowDisagreesWithCell => "row_disagrees_with_cell",
+                    RefusalReason::CallUnattributed => "call_unattributed",
+                };
+                let label = self.labels.get(&refusal.subject).map_or("-", String::as_str);
+                writeln!(f, "    refused: cell {} {label} {reason}", refusal.cell)?;
             }
-            writeln!(f)?;
-        }
-        for refusal in &checkpoint.refusals {
-            let reason = match refusal.reason {
-                RefusalReason::Interrupted => "interrupted",
-                RefusalReason::WorldRejected => "world_rejected",
-                RefusalReason::OpportunityGone => "opportunity_gone",
-                RefusalReason::ScopeMoved => "scope_moved",
-                RefusalReason::ProposalUndecodable => "proposal_undecodable",
-                RefusalReason::RowDisagreesWithCell => "row_disagrees_with_cell",
-                RefusalReason::CallUnattributed => "call_unattributed",
-            };
-            let label = self.labels.get(&refusal.subject).map_or("-", String::as_str);
-            writeln!(f, "  refused: cell {} {label} {reason}", refusal.cell)?;
         }
         for call in &checkpoint.unattributed {
             writeln!(f, "  note: cell {} call names no handle: tool {:?}", call.cell, call.tool)?;
@@ -446,6 +427,9 @@ impl VerseRunStore {
                     }
                     ticks.push(tick);
                 }
+                (_, Some(schema)) if RETIRED_SCHEMAS.contains(&schema) => {
+                    return Err(VerseRunError::RetiredSchema);
+                }
                 _ => return Err(VerseRunError::Corrupt),
             }
         }
@@ -557,18 +541,14 @@ impl VerseRunStore {
         token_cap: u64,
         config: &VerseRunConfig,
     ) -> Result<RunClaim, VerseRunError> {
-        let cover_budget = config.cover.validated()?;
+        config.knobs.validate()?;
         let record = VerseRunRecord {
             world_id: snapshot.world_id,
             sequence: self.next_sequence(snapshot.world_id)?,
             token_cap,
             ticks_requested: config.ticks,
             tick_span_minutes: config.tick_span.minutes(),
-            cover_budget: RecordedCoverBudget {
-                cells: cover_budget.cells,
-                constituent_cap: cover_budget.constituent_cap,
-                urgency_slots: cover_budget.urgency_slots,
-            },
+            knobs: RecordedKnobs::of(&config.knobs),
             start_revision: snapshot.revision,
             checkpoints: Vec::new(),
             status: RunStatus::Running,
@@ -629,217 +609,19 @@ impl VerseRunStore {
     }
 }
 
-/// How an error ends a cell.
-enum CellEnd {
-    Budget,
-    Fatal(&'static str),
-    Refused(RefusalReason),
-}
-
-fn classify(error: &ControllerError) -> CellEnd {
-    match error {
-        ControllerError::Inference { source, .. }
-            if source.class() == InferenceFaultClass::BudgetExhausted =>
-        {
-            CellEnd::Budget
-        }
-        _ if error.requires_quarantine() => CellEnd::Fatal("controller_quarantined"),
-        ControllerError::World(KernelError::ScopeChanged { .. }) => {
-            CellEnd::Refused(RefusalReason::ScopeMoved)
-        }
-        ControllerError::World(_) => CellEnd::Refused(RefusalReason::WorldRejected),
-        ControllerError::NoOpportunity { .. }
-        | ControllerError::AmbiguousOpportunity
-        | ControllerError::OpportunityMismatch => CellEnd::Refused(RefusalReason::OpportunityGone),
-        ControllerError::ScopeMoved => CellEnd::Refused(RefusalReason::ScopeMoved),
-        _ => CellEnd::Fatal("controller_error"),
-    }
-}
-
-fn pending_code(reason: ControllerPendingReason) -> &'static str {
-    match reason {
-        ControllerPendingReason::InferenceRetryable => "inference_retryable",
-        ControllerPendingReason::InferenceRecoveryRequired => "inference_recovery_required",
-        ControllerPendingReason::WorldUnavailable => "world_unavailable",
-        ControllerPendingReason::WorldOutcomeUnknown => "world_outcome_unknown",
-        ControllerPendingReason::StoreReopenRequired => "store_reopen_required",
-    }
-}
-
-fn command_of(submission: &SubmissionDisposition) -> CommandId {
-    match submission {
-        SubmissionDisposition::NoProposal(receipt) | SubmissionDisposition::Completed(receipt) => {
-            match receipt {
-                SubmitReceipt::Applied(commit) | SubmitReceipt::AlreadyApplied(commit) => {
-                    commit.command_id
-                }
-            }
-        }
-        SubmissionDisposition::PreviouslyConfirmed(commit) => commit.command_id,
-    }
-}
-
-/// Folds one cell's outcome into the tick. Returns the status that ends the
-/// run, when the cell did not finish. A pending cell's unreached members are
-/// not refusals: the tick stays open and they resume.
-fn absorb(
-    result: Result<CellRun, ControllerError>,
-    cell: &Cell,
-    position: u32,
-    committed: &mut Vec<CommandId>,
-    refusals: &mut Vec<Refusal>,
-    unattributed: &mut Vec<UnattributedCall>,
-) -> Option<RunStatus> {
-    match result {
-        Ok(run) => {
-            absorb_run(run, cell, position, committed, refusals, unattributed).map(failed)
-        }
-        Err(error) => match classify(&error) {
-            CellEnd::Budget => Some(RunStatus::BudgetExhausted),
-            CellEnd::Fatal(code) => Some(failed(code)),
-            CellEnd::Refused(reason) => {
-                refusals.extend(refuse_all(cell, position, reason));
-                None
-            }
-        },
-    }
-}
-
-/// A finished cell's commits and refusals; the code of the pending state when
-/// it did not finish.
-fn absorb_run(
-    run: CellRun,
-    cell: &Cell,
-    position: u32,
-    committed: &mut Vec<CommandId>,
-    refusals: &mut Vec<Refusal>,
-    unattributed: &mut Vec<UnattributedCall>,
-) -> Option<&'static str> {
-    match run {
-        CellRun::Narrative(NarrativeRun::Completed(decision)) => {
-            committed.push(command_of(decision.submission()));
-            None
-        }
-        CellRun::Narrative(NarrativeRun::Pending(pending)) => Some(pending_code(pending.reason())),
-        CellRun::Narrative(NarrativeRun::Interrupted(_)) => {
-            refusals.extend(refuse_all(cell, position, RefusalReason::Interrupted));
-            None
-        }
-        CellRun::Operational(OperationalRun::Completed(decision)) => {
-            committed.push(command_of(decision.submission()));
-            None
-        }
-        CellRun::Operational(OperationalRun::Pending(pending)) => {
-            Some(pending_code(pending.reason()))
-        }
-        CellRun::Grouped(run) => {
-            // The controller owns who is in the cell and says, for each
-            // member, committed or refused. The driver copies. A finished
-            // cell whose lists miss a member, or name one it lacks, is a
-            // broken invariant and ends the run, not a relabel.
-            unattributed.extend(run.unattributed.iter().map(|tool| UnattributedCall {
-                cell: position,
-                tool: tool.clone(),
-            }));
-            for entry in &run.submissions {
-                committed.push(command_of(&entry.submission));
-            }
-            for refused in &run.refused {
-                refusals.push(Refusal {
-                    cell: position,
-                    subject: refused.subject,
-                    reason: match refused.reason {
-                        ConstituentRefusalReason::LeftBeforeSelection => {
-                            RefusalReason::OpportunityGone
-                        }
-                        ConstituentRefusalReason::ScopeChanged => RefusalReason::ScopeMoved,
-                        ConstituentRefusalReason::WorldRefused => RefusalReason::WorldRejected,
-                        ConstituentRefusalReason::ProposalUndecodable => {
-                            RefusalReason::ProposalUndecodable
-                        }
-                        ConstituentRefusalReason::RowDisagreesWithCell => {
-                            RefusalReason::RowDisagreesWithCell
-                        }
-                        ConstituentRefusalReason::CallUnattributed => {
-                            RefusalReason::CallUnattributed
-                        }
-                    },
-                });
-            }
-            if run.pending.is_none() {
-                let listed: Vec<SubjectId> = run
-                    .submissions
-                    .iter()
-                    .map(|entry| entry.subject)
-                    .chain(run.refused.iter().map(|refused| refused.subject))
-                    .collect();
-                let members = cell.members();
-                let exact = listed.len() == members.len()
-                    && members.iter().all(|member| listed.contains(&member.subject));
-                if !exact {
-                    return Some("cell_membership");
-                }
-            }
-            run.pending.map(pending_code)
-        }
-    }
-}
-
-/// One refusal per member of the cell.
-fn refuse_all(cell: &Cell, position: u32, reason: RefusalReason) -> impl Iterator<Item = Refusal> {
-    cell.members().iter().map(move |member| Refusal {
-        cell: position,
-        subject: member.subject,
-        reason,
-    })
-}
-
-/// The frozen cell with each member bound to the opportunity the world holds
-/// for that subject now, and the frozen members that hold none. The partition
-/// is fixed when the tick opens; an opportunity is the world's current binding
-/// for a subject, and an earlier cell's act can move it (a word spoken in a
-/// shared room changes what its listeners know). A subject that no longer holds
-/// an opportunity leaves the cell, and an empty cell is gone.
-fn refreshed(
-    frozen: &FrozenCell,
-    tick: TickIndex,
-    fresh: &[DecisionOpportunity],
-) -> (Option<Cell>, Vec<SubjectId>) {
-    let mut gone = Vec::new();
-    let mut members: Vec<Constituent> = Vec::new();
-    for subject in &frozen.members {
-        match fresh
-            .iter()
-            .find(|opportunity| opportunity.scope.subject_id == *subject)
-        {
-            Some(opportunity) => members.push(Constituent {
-                subject: *subject,
-                opportunity: opportunity.clone(),
-            }),
-            None => gone.push(*subject),
-        }
-    }
-    let cell = if frozen.group {
-        (!members.is_empty()).then(|| Cell::Group {
-            id: frozen.id,
-            tick,
-            members,
-        })
-    } else {
-        members.into_iter().next().map(|member| Cell::Singleton {
-            id: frozen.id,
-            tick,
-            member,
-        })
-    };
-    (cell, gone)
-}
-
 enum TickEnd {
     /// Every cell finished and the clock advanced.
     Closed,
     /// The run ends inside this tick with this status.
     Open(RunStatus),
+}
+
+/// The run status a wave's stop ends the run with.
+fn status_of(stop: WaveStop) -> RunStatus {
+    match stop {
+        WaveStop::Budget => RunStatus::BudgetExhausted,
+        WaveStop::Fault(code) => failed(code),
+    }
 }
 
 fn failed(reason: &str) -> RunStatus {
@@ -881,13 +663,10 @@ pub async fn run_manual(
     }
     let sequence = claim.sequence;
     let mut record = store.claimed(&claim)?;
-    let cover_budget = match config.cover.validated() {
-        Ok(cover_budget) if record_matches(&record, config, cover_budget) => cover_budget,
-        _ => {
-            store.abandon(claim, "config_not_this_claim")?;
-            return Err(VerseRunError::ConfigNotThisClaim);
-        }
-    };
+    if config.knobs.validate().is_err() || !record_matches(&record, config) {
+        store.abandon(claim, "config_not_this_claim")?;
+        return Err(VerseRunError::ConfigNotThisClaim);
+    }
     // The record names the revision the run started from, so the run starts
     // from it.
     if record.start_revision != begun.revision {
@@ -904,7 +683,6 @@ pub async fn run_manual(
             store,
             sequence,
             config,
-            cover_budget,
             spent_before,
             || mailbox.operator_log(),
         )
@@ -940,15 +718,10 @@ pub async fn run_manual(
 }
 
 /// Whether the record a claim wrote was made under this config.
-fn record_matches(record: &VerseRunRecord, config: &VerseRunConfig, cover: CoverBudget) -> bool {
+fn record_matches(record: &VerseRunRecord, config: &VerseRunConfig) -> bool {
     record.ticks_requested == config.ticks
         && record.tick_span_minutes == config.tick_span.minutes()
-        && record.cover_budget
-            == RecordedCoverBudget {
-                cells: cover.cells,
-                constituent_cap: cover.constituent_cap,
-                urgency_slots: cover.urgency_slots,
-            }
+        && record.knobs == RecordedKnobs::of(&config.knobs)
 }
 
 /// The key a run's provider calls are recorded under: the run's sequence, so a
@@ -967,7 +740,6 @@ pub(crate) fn clock_command_id(world: WorldId, ordinal: u64) -> CommandId {
 
 /// One tick. The report is absent only when the world or the tick document
 /// could not be read at all.
-#[allow(clippy::too_many_arguments)]
 async fn run_tick<ReadLog, Log>(
     mailbox: &WorldMailbox,
     runner: &ControllerRunner,
@@ -975,7 +747,6 @@ async fn run_tick<ReadLog, Log>(
     store: &VerseRunStore,
     sequence: u64,
     config: &VerseRunConfig,
-    cover_budget: CoverBudget,
     spent_before: u64,
     read_log: ReadLog,
 ) -> (TickEnd, Option<TickReport>)
@@ -988,10 +759,11 @@ where
         let ordinal = mailbox.clock_advances().await?;
         let opportunities = mailbox.opportunities().await?;
         let graph = mailbox.agency_graph().await?;
-        Ok::<_, MailboxError>((snapshot, ordinal, opportunities, graph))
+        let hierarchy = mailbox.hierarchy().await?;
+        Ok::<_, MailboxError>((snapshot, ordinal, opportunities, graph, hierarchy))
     }
     .await;
-    let Ok((snapshot, ordinal, opportunities, graph)) = read else {
+    let Ok((snapshot, ordinal, opportunities, graph, hierarchy)) = read else {
         return (TickEnd::Open(failed("world_unavailable")), None);
     };
     let world = snapshot.world_id;
@@ -1000,10 +772,10 @@ where
         ordinal,
         sequence,
         config,
-        cover_budget,
         &snapshot,
         &opportunities,
         &graph,
+        &hierarchy,
     ) else {
         return (TickEnd::Open(failed("run_store")), None);
     };
@@ -1012,41 +784,8 @@ where
         return (TickEnd::Open(failed("run_store")), None);
     };
 
-    let mut committed = Vec::new();
-    let mut refusals = Vec::new();
-    let mut unattributed = Vec::new();
-    let mut open: Option<RunStatus> = None;
-    for (position, frozen) in tick.cells.iter().enumerate() {
-        let position = position as u32;
-        let fresh = match mailbox.opportunities().await {
-            Ok(fresh) => fresh,
-            Err(_) => {
-                open = Some(failed("world_unavailable"));
-                break;
-            }
-        };
-        let (cell, gone) = refreshed(frozen, index, &fresh);
-        refusals.extend(gone.iter().map(|&subject| Refusal {
-            cell: position,
-            subject,
-            reason: RefusalReason::OpportunityGone,
-        }));
-        let Some(cell) = cell else {
-            continue;
-        };
-        let result = runner.run_cell(&cell).await;
-        if let Some(status) = absorb(
-            result,
-            &cell,
-            position,
-            &mut committed,
-            &mut refusals,
-            &mut unattributed,
-        ) {
-            open = Some(status);
-            break;
-        }
-    }
+    let outcome = run_frozen_cells(mailbox, runner, index, &tick.cells, || port.spent()).await;
+    let mut open = outcome.stop.map(status_of);
 
     // The act listing is the tick's report to the operator: a tick whose log
     // cannot be read is not closed, and the run ends there.
@@ -1075,7 +814,22 @@ where
 
     let spent = port.spent();
     let checkpoint_closed = open.is_none();
-    let labels = refusals
+    let mut checkpoint = TickCheckpoint {
+        tick: ordinal,
+        closed: checkpoint_closed,
+        cells: tick.cells.len() as u32,
+        committed: Vec::new(),
+        refusals: Vec::new(),
+        unattributed: Vec::new(),
+        tokens: spent.saturating_sub(spent_before),
+    };
+    for node in &outcome.nodes {
+        checkpoint.committed.extend(node.committed.iter().copied());
+        checkpoint.refusals.extend(node.refusals.iter().copied());
+        checkpoint.unattributed.extend(node.unattributed.iter().cloned());
+    }
+    let labels = checkpoint
+        .refusals
         .iter()
         .filter_map(|refusal| {
             snapshot
@@ -1086,21 +840,101 @@ where
         })
         .collect();
     let report = TickReport {
-        checkpoint: TickCheckpoint {
-            tick: ordinal,
-            closed: checkpoint_closed,
-            cells: tick.cells.len() as u32,
-            committed,
-            refusals,
-            unattributed,
-            tokens: spent.saturating_sub(spent_before),
-        },
-        acts,
+        nodes: node_reports(&tick.cells, &outcome, acts, &snapshot, &hierarchy),
+        checkpoint,
         labels,
         spent,
         remaining: port.cap().saturating_sub(spent),
     };
     (open.map_or(TickEnd::Closed, TickEnd::Open), Some(report))
+}
+
+/// The tick's nodes in the order its frozen cells first name them, each with
+/// the acts its members committed and the refusals its cells ended in. A node
+/// the run never reached and that committed nothing is not listed. An act no
+/// frozen cell claims is kept under a node labelled `-`, never dropped.
+fn node_reports(
+    frozen: &[FrozenCell],
+    outcome: &WaveOutcome,
+    acts: Vec<OperatorEvent>,
+    snapshot: &WorldSnapshot,
+    hierarchy: &Hierarchy,
+) -> Vec<NodeReport> {
+    let mut order: Vec<(NodeId, u8)> = Vec::new();
+    let mut home: BTreeMap<SubjectId, usize> = BTreeMap::new();
+    for cell in frozen {
+        let at = order
+            .iter()
+            .position(|(node, _)| *node == cell.node)
+            .unwrap_or_else(|| {
+                order.push((cell.node, cell.distance));
+                order.len() - 1
+            });
+        home.extend(cell.members.iter().map(|member| (*member, at)));
+    }
+    let mut reports: Vec<NodeReport> = order
+        .iter()
+        .map(|(node, distance)| {
+            let ran = outcome.nodes.iter().find(|ran| ran.node == *node);
+            NodeReport {
+                label: node_label(*node, snapshot, hierarchy),
+                distance: Some(*distance),
+                acts: Vec::new(),
+                refusals: ran.map(|ran| ran.refusals.clone()).unwrap_or_default(),
+                spent: ran.map_or(0, |ran| ran.spent),
+            }
+        })
+        .collect();
+    let ran: Vec<bool> = order
+        .iter()
+        .map(|(node, _)| outcome.nodes.iter().any(|ran| ran.node == *node))
+        .collect();
+    let mut unclaimed = Vec::new();
+    for act in acts {
+        match home.get(&act.speaker) {
+            Some(&at) => reports[at].acts.push(act),
+            None => unclaimed.push(act),
+        }
+    }
+    let mut kept: Vec<NodeReport> = reports
+        .into_iter()
+        .zip(ran)
+        .filter(|(report, ran)| *ran || !report.acts.is_empty())
+        .map(|(report, _)| report)
+        .collect();
+    if !unclaimed.is_empty() {
+        kept.push(NodeReport {
+            label: "-".into(),
+            distance: None,
+            acts: unclaimed,
+            refusals: Vec::new(),
+            spent: 0,
+        });
+    }
+    kept
+}
+
+/// What the operator calls a node: its anchor's label in the snapshot, `world`
+/// for the root, `-` for an anchor the world no longer holds.
+fn node_label(node: NodeId, snapshot: &WorldSnapshot, hierarchy: &Hierarchy) -> String {
+    let subject = |id: SubjectId| {
+        snapshot
+            .subjects
+            .iter()
+            .find(|subject| subject.id == id)
+            .map(|subject| subject.label.clone())
+    };
+    match hierarchy.nodes.get(&node).map(|node| node.anchor) {
+        Some(NodeAnchor::World) => Some("world".to_owned()),
+        Some(NodeAnchor::Institution(id) | NodeAnchor::Subject(id)) => subject(id),
+        Some(NodeAnchor::Place(entity)) => snapshot
+            .places
+            .iter()
+            .find(|place| place.id == entity)
+            .map(|place| place.label.clone()),
+        None => None,
+    }
+    .unwrap_or_else(|| "-".to_owned())
 }
 
 /// The acts a tick committed: the operator log's events past the tick's
@@ -1117,19 +951,20 @@ fn acts_since(
 }
 
 /// The tick document for `ordinal`: the open one a run left, or a new one
-/// frozen from a cover derived now. An open tick the world has moved past is
-/// closed as the world's first. A document already closed at the world's
-/// current ordinal is a store that disagrees with the world.
+/// frozen from a wave planned now over the derived hierarchy with no focus. An
+/// open tick the world has moved past is closed as the world's first. A
+/// document already closed at the world's current ordinal is a store that
+/// disagrees with the world.
 #[allow(clippy::too_many_arguments)]
 fn open_or_find(
     store: &VerseRunStore,
     ordinal: u64,
     sequence: u64,
     config: &VerseRunConfig,
-    cover_budget: CoverBudget,
     snapshot: &WorldSnapshot,
     opportunities: &[DecisionOpportunity],
     graph: &AgencyGraph,
+    hierarchy: &Hierarchy,
 ) -> Result<VerseTick, VerseRunError> {
     let world = snapshot.world_id;
     store.close_ticks_before(world, ordinal)?;
@@ -1140,20 +975,27 @@ fn open_or_find(
             Err(VerseRunError::OutOfSequence)
         };
     }
-    let cover = derive_cover(world, TickIndex(ordinal), opportunities, graph, cover_budget);
+    let wave = plan_wave(
+        WaveClock {
+            world,
+            ordinal: TickIndex(ordinal),
+            now: FictionalMinutes(snapshot.now.0),
+        },
+        hierarchy,
+        opportunities,
+        graph,
+        &Focus::default(),
+        &config.knobs,
+    )?;
     let tick = VerseTick {
         world_id: world,
         ordinal,
         opened_now: snapshot.now.0,
         opened_revision: snapshot.revision,
         span_minutes: config.tick_span.minutes(),
-        cover_budget: RecordedCoverBudget {
-            cells: cover_budget.cells,
-            constituent_cap: cover_budget.constituent_cap,
-            urgency_slots: cover_budget.urgency_slots,
-        },
-        oversubscribed: cover.oversubscribed,
-        cells: cover.cells.iter().map(FrozenCell::of).collect(),
+        knobs: RecordedKnobs::of(&config.knobs),
+        oversubscribed: wave.turns.iter().any(|turn| turn.oversubscribed),
+        cells: wave.frozen(),
         opened_by_run: sequence,
         closed: None,
     };

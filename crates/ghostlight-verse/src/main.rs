@@ -14,7 +14,7 @@ use chrono::{Duration, Utc};
 use ghostlight::{
     CommandBody, CommandId, ControllerModels, ControllerOpenError, ControllerRunner, DEFAULT_HOSTED_MODEL_PREFIX,
     DEFAULT_LOCAL_MODEL_PREFIX, CallRecordStore, CoverBudget, CreateVerseWorldIntent,
-    HostedBinding, Lens, LensWeights, LocalBinding, PrincipalCommandIntent, RecordingInferencePort,
+    GestaltKnobs, HostedBinding, Lens, LensWeights, LocalBinding, PrincipalCommandIntent, RecordingInferencePort,
     RunStart, RunStatus, TickMinutes, VerifiedPrincipalEvidence, VerseRunConfig, VerseRunStore,
     WorldMailbox, call_run_id, id_text, open_controller_work, open_inference,
     read_aetheria_catalog, run_manual,
@@ -27,13 +27,19 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// What a manual run spends per tick on cognition cells. The operator's lever
-/// on cost is the token cap; the partition always covers every faction.
+/// The default knobs' cover: what a manual run spends per tick on cognition
+/// cells inside one node. The operator's lever on cost is the token cap; the
+/// partition covers every voice of a due node.
 const COVER: CoverBudget = CoverBudget {
     cells: 8,
     constituent_cap: 8,
     urgency_slots: 2,
 };
+/// Default depth: only the root is open, so every faction speaks as a voice
+/// of one node at the tick's own rate, the shape of the flat cover.
+const DEPTH: u8 = 1;
+/// Default node-turn bound per tick: far above the world's node count.
+const MAX_NODE_TURNS: u16 = 256;
 
 const RUNTIME_ID: &str = "ghostlight-verse";
 
@@ -61,7 +67,7 @@ async fn command(arguments: Vec<String>) -> Result<ExitCode> {
 }
 
 const GENESIS_FLAGS: [&str; 4] = ["catalog", "aetheria-commit", "state", "owner-hash"];
-const RUN_FLAGS: [&str; 7] = [
+const RUN_FLAGS: [&str; 9] = [
     "state",
     "ticks",
     "token-cap",
@@ -69,16 +75,21 @@ const RUN_FLAGS: [&str; 7] = [
     "model",
     "base-url",
     "key-file",
+    "depth",
+    "band",
 ];
 /// Flags a command may omit.
-const OPTIONAL: [&str; 1] = ["key-file"];
+const OPTIONAL: [&str; 3] = ["key-file", "depth", "band"];
+/// Flags that may be given more than once.
+const REPEATABLE: [&str; 1] = ["band"];
 
-/// `--name value` pairs, each named once and from the command's own list.
-struct Flags(BTreeMap<&'static str, String>);
+/// `--name value` pairs from the command's own list, each named once unless it
+/// is repeatable, in which case its values keep the order given.
+struct Flags(BTreeMap<&'static str, Vec<String>>);
 
 impl Flags {
     fn parse(arguments: &[String], allowed: &[&'static str]) -> Result<Self> {
-        let mut seen = BTreeMap::new();
+        let mut seen: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
         let mut rest = arguments.iter();
         while let Some(flag) = rest.next() {
             let Some(name) = flag.strip_prefix("--") else {
@@ -90,9 +101,11 @@ impl Flags {
             let Some(value) = rest.next() else {
                 bail!("--{known} needs a value");
             };
-            if seen.insert(known, value.clone()).is_some() {
+            let values = seen.entry(known).or_default();
+            if !values.is_empty() && !REPEATABLE.contains(&known) {
                 bail!("--{known} was given twice");
             }
+            values.push(value.clone());
         }
         for &required in allowed {
             if !OPTIONAL.contains(&required) && !seen.contains_key(required) {
@@ -103,7 +116,11 @@ impl Flags {
     }
 
     fn text(&self, name: &str) -> &str {
-        self.0.get(name).map_or("", String::as_str)
+        self.0.get(name).and_then(|values| values.first()).map_or("", String::as_str)
+    }
+
+    fn all(&self, name: &str) -> &[String] {
+        self.0.get(name).map_or(&[], Vec::as_slice)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -116,6 +133,44 @@ impl Flags {
             _ => bail!("--{name} is not a positive integer"),
         }
     }
+}
+
+/// The run's knobs: the flags over the defaults. With no `--band` the one band
+/// is the tick span; `--band DIST=MINUTES` gives the period of the nodes
+/// DIST hops from the focus (the last band is the rest, and a verse tick has no
+/// focus, so only that one governs). Bands must be given for distances 0, 1, 2
+/// and so on, with no gap.
+fn knobs(flags: &Flags, tick_span: TickMinutes) -> Result<GestaltKnobs> {
+    let depth = if flags.0.contains_key("depth") {
+        flags.number::<u8>("depth")?
+    } else {
+        DEPTH
+    };
+    let mut given: BTreeMap<usize, TickMinutes> = BTreeMap::new();
+    for band in flags.all("band") {
+        let parsed = band.split_once('=').and_then(|(distance, minutes)| {
+            Some((distance.parse::<usize>().ok()?, TickMinutes::new(minutes.parse().ok()?)?))
+        });
+        let Some((distance, minutes)) = parsed else {
+            bail!("--band is not DIST=MINUTES with a minutes value inside the clock's span");
+        };
+        if given.insert(distance, minutes).is_some() {
+            bail!("--band names one distance twice");
+        }
+    }
+    let bands = if given.is_empty() {
+        vec![tick_span]
+    } else if given.keys().copied().eq(0..given.len()) {
+        given.into_values().collect()
+    } else {
+        bail!("--band must name distances 0, 1, 2 and so on without a gap");
+    };
+    Ok(GestaltKnobs {
+        bands,
+        depth,
+        max_node_turns: MAX_NODE_TURNS,
+        cover: COVER,
+    })
 }
 
 async fn genesis(flags: Flags) -> Result<ExitCode> {
@@ -174,6 +229,7 @@ async fn run(flags: Flags) -> Result<ExitCode> {
     let cap: u64 = flags.number("token-cap")?;
     let span: u32 = flags.number("tick-span-minutes")?;
     let tick_span = TickMinutes::new(span).context("--tick-span-minutes is outside the clock's span")?;
+    let knobs = knobs(&flags, tick_span)?;
     if !state.join("world.cc").is_file() {
         bail!("the state directory holds no world; run genesis first");
     }
@@ -198,7 +254,7 @@ async fn run(flags: Flags) -> Result<ExitCode> {
     let config = VerseRunConfig {
         ticks,
         tick_span,
-        cover: COVER,
+        knobs,
     };
     let claim = runs
         .claim(&world, cap, &config)
@@ -286,7 +342,7 @@ fn open_lane(
 ) -> Result<Arc<dyn ghostlight::InferencePort>> {
     let (mut hosted, mut local) = (None, None);
     if model.starts_with(DEFAULT_HOSTED_MODEL_PREFIX) {
-        let Some(key) = flags.0.get("key-file") else {
+        let Some(key) = flags.0.get("key-file").and_then(|values| values.first()) else {
             bail!("a hosted model needs --key-file");
         };
         hosted = Some(HostedBinding {

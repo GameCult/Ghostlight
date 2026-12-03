@@ -114,7 +114,9 @@ pub use aetheria::{
 pub use cover::{AgencyGraph, Cell, Cover, CoverBudget, CoverBudgetError, TickIndex, derive_cover};
 pub use hierarchy::{Hierarchy, Node, NodeAnchor, NodeId};
 pub use wave::{
-    Deferral, Focus, GestaltKnobs, GestaltKnobsError, NodeTurn, Wave, WaveClock, plan_wave,
+    Deferral, Focus, FrozenCell, GestaltKnobs, GestaltKnobsError, NodeOutcome, NodeTurn, Refusal,
+    RefusalReason, UnattributedCall, Wave, WaveClock, WaveOutcome, WaveStop, plan_wave,
+    run_frozen_cells,
 };
 pub use elaboration::{
     ElaborationCheckpoint, ElaborationRunner, ElaboratorSession, SweepReport, EvidenceError, EvidenceQuery,
@@ -165,9 +167,9 @@ pub use vault::{
 };
 pub use verse::{
     CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, CreateVerseWorldIntent, ProviderCallRecord,
-    RUN_RECORD_SCHEMA, RecordedCoverBudget, RecordingInferencePort, Refusal, RefusalReason, RunClaim,
+    RUN_RECORD_SCHEMA, NodeReport, RecordedKnobs, RecordingInferencePort, RunClaim,
     ReplayInferencePort, RunField, RunId, RunOutcome, RunStart, RunStatus, TickCheckpoint,
-    TickReport, UnattributedCall, VerseGenesisError, VerseRunConfig, VerseRunError, VerseRunRecord, VerseRunStore,
+    TickReport, VerseGenesisError, VerseRunConfig, VerseRunError, VerseRunRecord, VerseRunStore,
     call_run_id, run_manual,
 };
 use patch::{EdgeRecord, EntityRecord, LedgerDelta, ResolvedOp, ResolvedPatch};

@@ -1,7 +1,9 @@
-//! The wave planner: one pure function that says which nodes of the hierarchy
-//! take a turn now, and how each node's voices partition into cells.
+//! The wave: one pure planner that says which nodes of the hierarchy take a
+//! turn now and how each node's voices partition into cells, and the one runner
+//! that carries a frozen plan through the controller organ.
 //!
-//! This organ owns the plan and nothing else. [`plan_wave`] is pure over its
+//! This organ owns the plan and the order its cells run in, and nothing else.
+//! [`plan_wave`] is pure over its
 //! arguments: no clock read, no entropy, no mailbox, no filesystem, no store.
 //! Due-ness is derived from the kernel's `last_opportunity_at` (carried in the
 //! hierarchy as `last_attended`), so there is no schedule to keep in step with
@@ -23,12 +25,25 @@
 //! rest are reported, never dropped. Inside a node [`derive_cover`] partitions
 //! the voices with the wave ordinal as its tick, so its rotation guarantee and
 //! its oversubscription signal hold per node.
+//!
+//! A driver freezes [`Wave::frozen`] in its own document before the first
+//! inference and hands the frozen cells to [`run_frozen_cells`], which binds
+//! each to what the world holds now, runs it, and folds the outcome into its
+//! node. The runner never advances the clock and never chooses a cell: time
+//! and the document are the driver's.
 
 use super::{
-    AgencyGraph, Cell, CoverBudget, CoverBudgetError, DecisionOpportunity, EntityId,
-    FictionalMinutes, SubjectId, TickIndex, TickMinutes, WorldId, derive_cover,
+    AgencyGraph, Cell, CellId, CommandId, Constituent, CoverBudget, CoverBudgetError,
+    DecisionOpportunity, EntityId, FictionalMinutes, KernelError, SubjectId, SubmitReceipt,
+    TickIndex, TickMinutes, WorldId, WorldMailbox, derive_cover,
+    controllers::{
+        CellRun, ConstituentRefusalReason, ControllerError, ControllerPendingReason,
+        ControllerRunner, InferenceFaultClass, NarrativeRun, OperationalRun,
+        SubmissionDisposition,
+    },
     hierarchy::{Hierarchy, Node, NodeAnchor, NodeId},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The standing knobs: how often each distance band runs, how far the focus
@@ -333,6 +348,411 @@ pub fn plan_wave(
         deferred,
         silent,
     })
+}
+
+/// Why a cell committed nothing and the run went on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefusalReason {
+    /// A narrative turn the world moved under and could not lower again.
+    Interrupted,
+    /// The world refused the cell's submission.
+    WorldRejected,
+    /// The cell's subject no longer holds an opportunity.
+    OpportunityGone,
+    /// The cell's work was bound to a scope that has since moved. Work still
+    /// reasoning is refused by the operational lane's world check before each
+    /// inference round. Work whose submission body
+    /// was persisted but never sent is submitted and refused by the world with
+    /// `ScopeChanged`. Narrative work is never refused for a moved scope at
+    /// resume: the kernel refuses it at submit and the same prose is
+    /// re-lowered once, and only a second move ends it overtaken. A cell whose
+    /// command already committed does not end this way: the controller answers it with its receipt whatever the scope
+    /// has done since.
+    ScopeMoved,
+    /// A grouped member's own tool call could not be decoded and it proposed
+    /// nothing else. No turn was submitted for it.
+    ProposalUndecodable,
+    /// A resumed cell's persisted row did not hold this member. No turn was
+    /// submitted for it.
+    RowDisagreesWithCell,
+    /// A tool call in the member's cell named no handle and the member
+    /// finished with no choice of its own, so no turn was submitted for it.
+    CallUnattributed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    /// The cell's position in the wave's frozen cells.
+    pub cell: u32,
+    /// The frozen member that committed nothing. Every member of a closed
+    /// tick's cells is in `committed` or here, once.
+    pub subject: SubjectId,
+    pub reason: RefusalReason,
+}
+
+/// A tool call in a grouped cell that named no handle in it. The name is the
+/// call's own, capped; its arguments are never kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnattributedCall {
+    /// The cell's position in the wave's frozen cells.
+    pub cell: u32,
+    pub tool: String,
+}
+
+
+/// A cell as the driver's document froze it: the partition's identity, its
+/// members and the node turn it belongs to, decided once when the wave was
+/// planned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenCell {
+    pub id: CellId,
+    /// True for a `Cell::Group`, even one a refresh has left a single member.
+    pub group: bool,
+    pub members: Vec<SubjectId>,
+    /// The node whose turn this cell is part of.
+    pub node: NodeId,
+    /// That node's hierarchy distance from the focus when it was planned.
+    pub distance: u8,
+}
+
+impl FrozenCell {
+    pub(crate) fn of(cell: &Cell, node: NodeId, distance: u8) -> Self {
+        let (id, group) = match cell {
+            Cell::Singleton { id, .. } => (*id, false),
+            Cell::Group { id, .. } => (*id, true),
+        };
+        Self {
+            id,
+            group,
+            members: cell.members().iter().map(|member| member.subject).collect(),
+            node,
+            distance,
+        }
+    }
+}
+
+impl Wave {
+    /// The wave's cells in run order, nearest node first, each carrying its
+    /// node: what a driver writes down before the first inference.
+    pub fn frozen(&self) -> Vec<FrozenCell> {
+        self.turns
+            .iter()
+            .flat_map(|turn| {
+                turn.cells
+                    .iter()
+                    .map(move |cell| FrozenCell::of(cell, turn.node, turn.distance))
+            })
+            .collect()
+    }
+}
+
+/// How an error ends a cell.
+pub(crate) enum CellEnd {
+    Budget,
+    Fatal(&'static str),
+    Refused(RefusalReason),
+}
+
+pub(crate) fn classify(error: &ControllerError) -> CellEnd {
+    match error {
+        ControllerError::Inference { source, .. }
+            if source.class() == InferenceFaultClass::BudgetExhausted =>
+        {
+            CellEnd::Budget
+        }
+        _ if error.requires_quarantine() => CellEnd::Fatal("controller_quarantined"),
+        ControllerError::World(KernelError::ScopeChanged { .. }) => {
+            CellEnd::Refused(RefusalReason::ScopeMoved)
+        }
+        ControllerError::World(_) => CellEnd::Refused(RefusalReason::WorldRejected),
+        ControllerError::NoOpportunity { .. }
+        | ControllerError::AmbiguousOpportunity
+        | ControllerError::OpportunityMismatch => CellEnd::Refused(RefusalReason::OpportunityGone),
+        ControllerError::ScopeMoved => CellEnd::Refused(RefusalReason::ScopeMoved),
+        _ => CellEnd::Fatal("controller_error"),
+    }
+}
+
+pub(crate) fn pending_code(reason: ControllerPendingReason) -> &'static str {
+    match reason {
+        ControllerPendingReason::InferenceRetryable => "inference_retryable",
+        ControllerPendingReason::InferenceRecoveryRequired => "inference_recovery_required",
+        ControllerPendingReason::WorldUnavailable => "world_unavailable",
+        ControllerPendingReason::WorldOutcomeUnknown => "world_outcome_unknown",
+        ControllerPendingReason::StoreReopenRequired => "store_reopen_required",
+    }
+}
+
+fn command_of(submission: &SubmissionDisposition) -> CommandId {
+    match submission {
+        SubmissionDisposition::NoProposal(receipt) | SubmissionDisposition::Completed(receipt) => {
+            match receipt {
+                SubmitReceipt::Applied(commit) | SubmitReceipt::AlreadyApplied(commit) => {
+                    commit.command_id
+                }
+            }
+        }
+        SubmissionDisposition::PreviouslyConfirmed(commit) => commit.command_id,
+    }
+}
+
+/// Folds one cell's outcome into its node. Returns what ends the wave, when the cell did not finish. A pending cell's unreached members are
+/// not refusals: the tick stays open and they resume.
+pub(crate) fn absorb(
+    result: Result<CellRun, ControllerError>,
+    cell: &Cell,
+    position: u32,
+    committed: &mut Vec<CommandId>,
+    refusals: &mut Vec<Refusal>,
+    unattributed: &mut Vec<UnattributedCall>,
+) -> Option<WaveStop> {
+    match result {
+        Ok(run) => {
+            absorb_run(run, cell, position, committed, refusals, unattributed).map(WaveStop::Fault)
+        }
+        Err(error) => match classify(&error) {
+            CellEnd::Budget => Some(WaveStop::Budget),
+            CellEnd::Fatal(code) => Some(WaveStop::Fault(code)),
+            CellEnd::Refused(reason) => {
+                refusals.extend(refuse_all(cell, position, reason));
+                None
+            }
+        },
+    }
+}
+
+/// A finished cell's commits and refusals; the code of the pending state when
+/// it did not finish.
+fn absorb_run(
+    run: CellRun,
+    cell: &Cell,
+    position: u32,
+    committed: &mut Vec<CommandId>,
+    refusals: &mut Vec<Refusal>,
+    unattributed: &mut Vec<UnattributedCall>,
+) -> Option<&'static str> {
+    match run {
+        CellRun::Narrative(NarrativeRun::Completed(decision)) => {
+            committed.push(command_of(decision.submission()));
+            None
+        }
+        CellRun::Narrative(NarrativeRun::Pending(pending)) => Some(pending_code(pending.reason())),
+        CellRun::Narrative(NarrativeRun::Interrupted(_)) => {
+            refusals.extend(refuse_all(cell, position, RefusalReason::Interrupted));
+            None
+        }
+        CellRun::Operational(OperationalRun::Completed(decision)) => {
+            committed.push(command_of(decision.submission()));
+            None
+        }
+        CellRun::Operational(OperationalRun::Pending(pending)) => {
+            Some(pending_code(pending.reason()))
+        }
+        CellRun::Grouped(run) => {
+            // The controller owns who is in the cell and says, for each
+            // member, committed or refused. The driver copies. A finished
+            // cell whose lists miss a member, or name one it lacks, is a
+            // broken invariant and ends the run, not a relabel.
+            unattributed.extend(run.unattributed.iter().map(|tool| UnattributedCall {
+                cell: position,
+                tool: tool.clone(),
+            }));
+            for entry in &run.submissions {
+                committed.push(command_of(&entry.submission));
+            }
+            for refused in &run.refused {
+                refusals.push(Refusal {
+                    cell: position,
+                    subject: refused.subject,
+                    reason: match refused.reason {
+                        ConstituentRefusalReason::LeftBeforeSelection => {
+                            RefusalReason::OpportunityGone
+                        }
+                        ConstituentRefusalReason::ScopeChanged => RefusalReason::ScopeMoved,
+                        ConstituentRefusalReason::WorldRefused => RefusalReason::WorldRejected,
+                        ConstituentRefusalReason::ProposalUndecodable => {
+                            RefusalReason::ProposalUndecodable
+                        }
+                        ConstituentRefusalReason::RowDisagreesWithCell => {
+                            RefusalReason::RowDisagreesWithCell
+                        }
+                        ConstituentRefusalReason::CallUnattributed => {
+                            RefusalReason::CallUnattributed
+                        }
+                    },
+                });
+            }
+            if run.pending.is_none() {
+                let listed: Vec<SubjectId> = run
+                    .submissions
+                    .iter()
+                    .map(|entry| entry.subject)
+                    .chain(run.refused.iter().map(|refused| refused.subject))
+                    .collect();
+                let members = cell.members();
+                let exact = listed.len() == members.len()
+                    && members.iter().all(|member| listed.contains(&member.subject));
+                if !exact {
+                    return Some("cell_membership");
+                }
+            }
+            run.pending.map(pending_code)
+        }
+    }
+}
+
+/// One refusal per member of the cell.
+fn refuse_all(cell: &Cell, position: u32, reason: RefusalReason) -> impl Iterator<Item = Refusal> {
+    cell.members().iter().map(move |member| Refusal {
+        cell: position,
+        subject: member.subject,
+        reason,
+    })
+}
+
+/// The frozen cell with each member bound to the opportunity the world holds
+/// for that subject now, and the frozen members that hold none. The partition
+/// is fixed when the tick opens; an opportunity is the world's current binding
+/// for a subject, and an earlier cell's act can move it (a word spoken in a
+/// shared room changes what its listeners know). A subject that no longer holds
+/// an opportunity leaves the cell, and an empty cell is gone.
+pub(crate) fn refreshed(
+    frozen: &FrozenCell,
+    tick: TickIndex,
+    fresh: &[DecisionOpportunity],
+) -> (Option<Cell>, Vec<SubjectId>) {
+    let mut gone = Vec::new();
+    let mut members: Vec<Constituent> = Vec::new();
+    for subject in &frozen.members {
+        match fresh
+            .iter()
+            .find(|opportunity| opportunity.scope.subject_id == *subject)
+        {
+            Some(opportunity) => members.push(Constituent {
+                subject: *subject,
+                opportunity: opportunity.clone(),
+            }),
+            None => gone.push(*subject),
+        }
+    }
+    let cell = if frozen.group {
+        (!members.is_empty()).then(|| Cell::Group {
+            id: frozen.id,
+            tick,
+            members,
+        })
+    } else {
+        members.into_iter().next().map(|member| Cell::Singleton {
+            id: frozen.id,
+            tick,
+            member,
+        })
+    };
+    (cell, gone)
+}
+
+
+/// Why a wave ended before its last cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveStop {
+    /// A provider call could pass the allowance the port holds.
+    Budget,
+    /// A fixed code naming the kind of fault, never a value.
+    Fault(&'static str),
+}
+
+/// What one node's cells did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeOutcome {
+    pub node: NodeId,
+    pub distance: u8,
+    /// Frozen cells of the node the wave reached.
+    pub cells: u32,
+    /// Every command the node's cells hold a receipt for, in cell order. A
+    /// decline is a commit, so it is listed.
+    pub committed: Vec<CommandId>,
+    pub refusals: Vec<Refusal>,
+    pub unattributed: Vec<UnattributedCall>,
+    /// What `spent` charged while the node's cells ran.
+    pub spent: u64,
+}
+
+/// A wave as it ran: per node, in the order the nodes first appear in the
+/// frozen cells. `stop` says why it did not reach the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaveOutcome {
+    pub nodes: Vec<NodeOutcome>,
+    pub stop: Option<WaveStop>,
+}
+
+/// Runs frozen cells in order, each bound to what the world holds for its
+/// members now, through the controller organ. This owns order and the fold of
+/// each cell's outcome into its node, and nothing else: the cells decide, the
+/// kernel admits, and the driver owns time. A cell that did not finish ends
+/// the wave with the stop that names why; its unreached members are not
+/// refusals. `spent` reads the driver's running token total, so each node can
+/// report what its cells cost.
+pub async fn run_frozen_cells(
+    mailbox: &WorldMailbox,
+    runner: &ControllerRunner,
+    ordinal: TickIndex,
+    frozen: &[FrozenCell],
+    spent: impl Fn() -> u64,
+) -> WaveOutcome {
+    let mut nodes: Vec<NodeOutcome> = Vec::new();
+    let mut stop = None;
+    for (position, frozen) in frozen.iter().enumerate() {
+        let position = position as u32;
+        let slot = match nodes.iter().position(|node| node.node == frozen.node) {
+            Some(slot) => slot,
+            None => {
+                nodes.push(NodeOutcome {
+                    node: frozen.node,
+                    distance: frozen.distance,
+                    cells: 0,
+                    committed: Vec::new(),
+                    refusals: Vec::new(),
+                    unattributed: Vec::new(),
+                    spent: 0,
+                });
+                nodes.len() - 1
+            }
+        };
+        let node = &mut nodes[slot];
+        node.cells += 1;
+        let fresh = match mailbox.opportunities().await {
+            Ok(fresh) => fresh,
+            Err(_) => {
+                stop = Some(WaveStop::Fault("world_unavailable"));
+                break;
+            }
+        };
+        let (cell, gone) = refreshed(frozen, ordinal, &fresh);
+        node.refusals.extend(gone.iter().map(|&subject| Refusal {
+            cell: position,
+            subject,
+            reason: RefusalReason::OpportunityGone,
+        }));
+        let Some(cell) = cell else {
+            continue;
+        };
+        let before = spent();
+        let result = runner.run_cell(&cell).await;
+        let ended = absorb(
+            result,
+            &cell,
+            position,
+            &mut node.committed,
+            &mut node.refusals,
+            &mut node.unattributed,
+        );
+        node.spent += spent().saturating_sub(before);
+        if ended.is_some() {
+            stop = ended;
+            break;
+        }
+    }
+    WaveOutcome { nodes, stop }
 }
 
 #[cfg(test)]

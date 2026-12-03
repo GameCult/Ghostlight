@@ -6,6 +6,10 @@ use crate::controllers::{
     open_controller_work,
 };
 use crate::cover::derive_cover;
+use crate::controllers::{CellRun, ConstituentRefusalReason, ControllerError};
+use crate::cover::CellId;
+use crate::wave::{CellEnd, absorb, classify, pending_code, refreshed};
+use crate::{Cell, CoverBudget, CoverBudgetError, SubmitReceipt};
 use crate::tests::stock_weights;
 use crate::verse::{
     CallRecordStore, CreateVerseWorldIntent, RecordingInferencePort, ReplayInferencePort,
@@ -176,12 +180,33 @@ fn two_cells() -> CoverBudget {
     }
 }
 
+/// The knobs of a flat verse: one band at the tick span and a depth that opens
+/// only the root, so every faction speaks as a voice of one node.
+fn flat_knobs(cover: CoverBudget) -> GestaltKnobs {
+    GestaltKnobs {
+        bands: vec![TickMinutes::new(SPAN).unwrap()],
+        depth: 1,
+        max_node_turns: 256,
+        cover,
+    }
+}
+
 fn config(ticks: u32) -> VerseRunConfig {
     VerseRunConfig {
         ticks,
         tick_span: TickMinutes::new(SPAN).unwrap(),
-        cover: two_cells(),
+        knobs: flat_knobs(two_cells()),
     }
+}
+
+/// One node every hand-built frozen cell belongs to.
+fn test_node() -> NodeId {
+    static WORLD: std::sync::OnceLock<WorldId> = std::sync::OnceLock::new();
+    NodeId::of(*WORLD.get_or_init(WorldId::issue), &NodeAnchor::World)
+}
+
+fn frozen_of(cell: &Cell) -> FrozenCell {
+    FrozenCell::of(cell, test_node(), 0)
 }
 
 /// An opened verse state root: the world, its call records, its run records
@@ -364,12 +389,8 @@ async fn scripted_run_commits_and_checkpoints_every_tick() {
     assert_eq!(outcome.record.tick_span_minutes, SPAN);
     assert_eq!(outcome.record.start_revision, world.revision);
     assert_eq!(
-        outcome.record.cover_budget,
-        RecordedCoverBudget {
-            cells: 2,
-            constituent_cap: 8,
-            urgency_slots: 0
-        }
+        outcome.record.knobs,
+        RecordedKnobs::of(&flat_knobs(two_cells()))
     );
 
     // A tick's tokens are what the call store charged for its two calls.
@@ -389,11 +410,11 @@ async fn scripted_run_commits_and_checkpoints_every_tick() {
     for (tick, report) in reports.iter().enumerate() {
         spent += report.checkpoint.tokens;
         assert!(report.checkpoint.closed);
-        assert_eq!(report.acts.len(), 2);
+        assert_eq!(report.acts().count(), 2);
         assert_eq!(report.spent, spent);
         assert_eq!(report.remaining, 10_000_000 - spent);
         assert_eq!(report.checkpoint, outcome.record.checkpoints[tick]);
-        for act in &report.acts {
+        for act in report.acts() {
             assert_eq!(act.verb, "speak");
             assert_eq!(
                 act.speech.as_ref().unwrap().as_str(),
@@ -404,7 +425,7 @@ async fn scripted_run_commits_and_checkpoints_every_tick() {
     // A tick reports only its own acts.
     let revisions: Vec<u64> = reports
         .iter()
-        .flat_map(|report| report.acts.iter().map(|act| act.revision))
+        .flat_map(|report| report.acts().map(|act| act.revision))
         .collect();
     assert_eq!(revisions.len(), 6);
     assert!(revisions.windows(2).all(|pair| pair[0] < pair[1]));
@@ -444,7 +465,7 @@ async fn budget_exhausted_stops_before_the_clock_and_resumes() {
     // The open tick is reported, unclosed, with what it committed.
     assert_eq!(reports.len(), 1);
     assert!(!reports[0].checkpoint.closed);
-    assert_eq!(reports[0].acts.len(), 1);
+    assert_eq!(reports[0].acts().count(), 1);
     assert_eq!(&reports[0].checkpoint, open);
     assert!(reports[0].remaining < first_bound);
     assert_eq!(
@@ -485,17 +506,17 @@ async fn budget_exhausted_stops_before_the_clock_and_resumes() {
     assert!(closing.refusals.is_empty(), "{closing:?}");
     assert_eq!(resumed.record.ticks_closed(), 2);
     // The tick reports the act this run committed and not the one it found.
-    assert_eq!(resumed_reports[0].acts.len(), 1);
-    assert!(resumed_reports[0].acts[0].revision > reports[0].acts[0].revision);
+    assert_eq!(resumed_reports[0].acts().count(), 1);
+    assert!(resumed_reports[0].acts().next().unwrap().revision > reports[0].acts().next().unwrap().revision);
     assert_ne!(
-        resumed_reports[0].acts[0].speaker_label,
-        reports[0].acts[0].speaker_label
+        resumed_reports[0].acts().next().unwrap().speaker_label,
+        reports[0].acts().next().unwrap().speaker_label
     );
     assert_eq!(resumed.record.checkpoints[1].committed.len(), 2);
 }
 
-/// Both cells of a tick committed through another driver before any run opened
-/// it, one after the other, so each one's act has since moved the other's
+/// Both cells of an open tick committed through another driver before any run
+/// resumed it, one after the other, so each one's act has since moved the other's
 /// scope. The run that opens the tick reaches both committed rows, in whatever
 /// order it froze, and answers each with its receipt: no inference, no refusal,
 /// no second act. `reverse` flips which cell the other driver committed first,
@@ -516,6 +537,10 @@ async fn resumed_after_both_cells_committed_elsewhere(reverse: bool) {
         },
     );
     assert_eq!(cover.cells.len(), 2);
+    // The tick is open with both cells frozen before the other driver acts: a
+    // tick opened after both were attended would plan neither, they are not
+    // yet due again.
+    open_tick_with(&verse, cover.cells.iter().map(frozen_of).collect()).await;
     let elsewhere = ScriptedPort::speaking();
     let runner = ControllerRunner::open(
         verse.mailbox.clone(),
@@ -531,7 +556,7 @@ async fn resumed_after_both_cells_committed_elsewhere(reverse: bool) {
     };
     for cell in order {
         let fresh = verse.mailbox.opportunities().await.unwrap();
-        let bound = refreshed(&FrozenCell::of(cell), TickIndex(0), &fresh).0.unwrap();
+        let bound = refreshed(&frozen_of(cell), TickIndex(0), &fresh).0.unwrap();
         runner.run_cell(&bound).await.unwrap();
     }
     assert_eq!(verse.acts().await, 2);
@@ -719,27 +744,34 @@ fn the_operator_reads_refusals_and_how_a_run_ended() {
         subject,
         reason,
     };
+    let refusals = vec![
+        refusal(1, one, RefusalReason::WorldRejected),
+        refusal(2, two, RefusalReason::OpportunityGone),
+        refusal(0, three, RefusalReason::Interrupted),
+        refusal(5, four, RefusalReason::ScopeMoved),
+        refusal(3, five, RefusalReason::RowDisagreesWithCell),
+        refusal(3, six, RefusalReason::CallUnattributed),
+    ];
     let report = TickReport {
         checkpoint: TickCheckpoint {
             tick: 4,
             closed: false,
             cells: 3,
             committed: Vec::new(),
-            refusals: vec![
-                refusal(1, one, RefusalReason::WorldRejected),
-                refusal(2, two, RefusalReason::OpportunityGone),
-                refusal(0, three, RefusalReason::Interrupted),
-                refusal(5, four, RefusalReason::ScopeMoved),
-                refusal(3, five, RefusalReason::RowDisagreesWithCell),
-                refusal(3, six, RefusalReason::CallUnattributed),
-            ],
+            refusals: refusals.clone(),
             unattributed: vec![UnattributedCall {
                 cell: 3,
                 tool: "c9__speak".into(),
             }],
             tokens: 7,
         },
-        acts: Vec::new(),
+        nodes: vec![NodeReport {
+            label: "Ironmarket Guild".into(),
+            distance: Some(1),
+            acts: Vec::new(),
+            refusals,
+            spent: 7,
+        }],
         labels: BTreeMap::from([
             (one, "Ada".to_owned()),
             (two, "Brann".to_owned()),
@@ -755,12 +787,13 @@ fn the_operator_reads_refusals_and_how_a_run_ended() {
         report.to_string(),
         concat!(
             "tick 4 open: 3 cells, 0 acts, 6 refused\n",
-            "  refused: cell 1 Ada world_rejected\n",
-            "  refused: cell 2 Brann opportunity_gone\n",
-            "  refused: cell 0 Cato interrupted\n",
-            "  refused: cell 5 Dura scope_moved\n",
-            "  refused: cell 3 Eve row_disagrees_with_cell\n",
-            "  refused: cell 3 Fay call_unattributed\n",
+            "  node Ironmarket Guild (distance 1): 7 tokens\n",
+            "    refused: cell 1 Ada world_rejected\n",
+            "    refused: cell 2 Brann opportunity_gone\n",
+            "    refused: cell 0 Cato interrupted\n",
+            "    refused: cell 5 Dura scope_moved\n",
+            "    refused: cell 3 Eve row_disagrees_with_cell\n",
+            "    refused: cell 3 Fay call_unattributed\n",
             "  note: cell 3 call names no handle: tool \"c9__speak\"\n",
             "  tokens: 7 this tick, 40 spent, 60 remaining\n",
         )
@@ -807,7 +840,7 @@ async fn an_act_names_its_verb_render_path_and_bound_roles() {
         .await;
     assert_eq!(outcome.record.status, RunStatus::Completed);
     let catalog = read_aetheria_catalog(FIXTURE).unwrap();
-    let acts = &reports[0].acts;
+    let acts: Vec<&OperatorEvent> = reports[0].acts().collect();
     let attack = acts.iter().find(|act| act.verb == "attack").unwrap();
     assert_eq!(attack.speaker_label, "Adrasteia");
     assert_eq!(
@@ -834,12 +867,12 @@ async fn an_act_names_its_verb_render_path_and_bound_roles() {
         "{text}"
     );
     let attack_line = format!(
-        "\n  Adrasteia attack [{}] target=Brannoch says \"Adrasteia strikes.\"\n",
+        "\n    Adrasteia attack [{}] target=Brannoch says \"Adrasteia strikes.\"\n",
         name("attack")
     );
     assert!(text.contains(&attack_line), "{text}");
     let speak_line = format!(
-        "\n  Brannoch speak [{}] says \"Brannoch answers.\"\n",
+        "\n    Brannoch speak [{}] says \"Brannoch answers.\"\n",
         name("speak")
     );
     assert!(text.contains(&speak_line), "{text}");
@@ -906,7 +939,7 @@ async fn a_cell_is_run_on_what_the_world_holds_for_its_members_now() {
         let Cell::Singleton { member: held, .. } = cell else {
             panic!("two subjects under two cells are singletons")
         };
-        let frozen = FrozenCell::of(cell);
+        let frozen = frozen_of(cell);
         let (Some(Cell::Singleton { member, .. }), gone) = refreshed(&frozen, TickIndex(0), &moved) else {
             panic!("a subject that still has an opportunity keeps its cell")
         };
@@ -917,7 +950,7 @@ async fn a_cell_is_run_on_what_the_world_holds_for_its_members_now() {
         assert_eq!(member.opportunity.scope.subject_id, member.subject);
         assert!(gone.is_empty());
     }
-    let frozen_group = FrozenCell::of(grouped);
+    let frozen_group = frozen_of(grouped);
     let (Some(Cell::Group { members: now, .. }), gone) =
         refreshed(&frozen_group, TickIndex(0), &moved)
     else {
@@ -943,7 +976,7 @@ async fn a_cell_is_run_on_what_the_world_holds_for_its_members_now() {
     let gone = singles
         .cells
         .iter()
-        .filter(|cell| refreshed(&FrozenCell::of(cell), TickIndex(0), one).0.is_none())
+        .filter(|cell| refreshed(&frozen_of(cell), TickIndex(0), one).0.is_none())
         .count();
     assert_eq!(gone, 1);
     let (nothing, all_gone) = refreshed(&frozen_group, TickIndex(0), &[]);
@@ -1079,10 +1112,10 @@ async fn a_run_started_on_the_wrong_port_world_or_config_is_refused_and_its_clai
 
     // A cover budget with no cells cannot be claimed: no record exists.
     let mut bad = config(1);
-    bad.cover.cells = 0;
+    bad.knobs.cover.cells = 0;
     assert!(matches!(
         verse.runs.claim(&world, 1_000, &bad),
-        Err(VerseRunError::Budget(CoverBudgetError::NoCells))
+        Err(VerseRunError::Knobs(GestaltKnobsError::Cover(CoverBudgetError::NoCells)))
     ));
     assert!(verse.runs.runs(world.world_id).unwrap().is_empty());
 
@@ -1113,11 +1146,11 @@ async fn a_run_started_on_the_wrong_port_world_or_config_is_refused_and_its_clai
         }),
         ("cells", config_of(1, SPAN, 3)),
         ("constituent cap", VerseRunConfig {
-            cover: CoverBudget { constituent_cap: 9, ..two_cells() },
+            knobs: flat_knobs(CoverBudget { constituent_cap: 9, ..two_cells() }),
             ..config(1)
         }),
         ("urgency slots", VerseRunConfig {
-            cover: CoverBudget { urgency_slots: 1, ..two_cells() },
+            knobs: flat_knobs(CoverBudget { urgency_slots: 1, ..two_cells() }),
             ..config(1)
         }),
     ];
@@ -1196,11 +1229,7 @@ fn record(world: WorldId, sequence: u64) -> VerseRunRecord {
         token_cap: 10,
         ticks_requested: 1,
         tick_span_minutes: SPAN,
-        cover_budget: RecordedCoverBudget {
-            cells: 2,
-            constituent_cap: 8,
-            urgency_slots: 0,
-        },
+        knobs: RecordedKnobs::of(&flat_knobs(two_cells())),
         start_revision: 0,
         checkpoints: Vec::new(),
         status: RunStatus::Running,
@@ -1370,7 +1399,6 @@ async fn an_unreadable_operator_log_ends_the_run_with_no_clock_advance() {
         &verse.runs,
         1,
         &config,
-        config.cover.validated().unwrap(),
         0,
         || async { Err(MailboxError::Unavailable) },
     )
@@ -1382,7 +1410,7 @@ async fn an_unreadable_operator_log_ends_the_run_with_no_clock_advance() {
     let report = report.expect("the tick's checkpoint is kept");
     assert!(!report.checkpoint.closed);
     assert!(!report.checkpoint.committed.is_empty(), "the cells ran");
-    assert!(report.acts.is_empty());
+    assert!(report.acts().next().is_none());
     assert_eq!(verse.mailbox.clock_advances().await.unwrap(), 0);
     assert_eq!(verse.now().await, world.now.0);
     let tick = verse.runs.tick(world.world_id, 0).unwrap().unwrap();
@@ -1404,7 +1432,7 @@ fn the_run_store_refuses_rows_that_are_not_canonical_run_records() {
     let named = rmp_serde::to_vec_named(&good).unwrap();
     let cases = [
         // Another schema version is not migrated.
-        envelope(row_key(world, 1), "ghostlight.verse_run.v2", named.clone()),
+        envelope(row_key(world, 1), "ghostlight.verse_run.v3", named.clone()),
         // A row under a key that is not its own.
         envelope(row_key(world, 9), RUN_RECORD_SCHEMA, named.clone()),
         // A payload that is not the record.
@@ -1469,11 +1497,11 @@ fn config_of(ticks: u32, span: u32, cells: u16) -> VerseRunConfig {
     VerseRunConfig {
         ticks,
         tick_span: TickMinutes::new(span).unwrap(),
-        cover: CoverBudget {
+        knobs: flat_knobs(CoverBudget {
             cells,
             constituent_cap: 8,
             urgency_slots: 0,
-        },
+        }),
     }
 }
 
@@ -1556,7 +1584,7 @@ async fn a_resume_under_another_cover_budget_keeps_the_frozen_cells() {
     let (_dir, verse, resumed) = resumed_after_a_pending_cell(config_of(1, 60, 1)).await;
     let world = verse.mailbox.snapshot().await.unwrap().world_id;
     let tick = verse.runs.tick(world, 1).unwrap().unwrap();
-    assert_eq!(tick.cover_budget.cells, 2);
+    assert_eq!(tick.knobs.cells, 2);
     assert_eq!(tick.cells.len(), 2);
     assert!(tick.cells.iter().all(|cell| !cell.group));
     assert_eq!(resumed.record.checkpoints[0].cells, 2);
@@ -1683,11 +1711,7 @@ fn tick_doc(world: WorldId, ordinal: u64) -> VerseTick {
         opened_now: 0,
         opened_revision: 3,
         span_minutes: SPAN,
-        cover_budget: RecordedCoverBudget {
-            cells: 2,
-            constituent_cap: 8,
-            urgency_slots: 0,
-        },
+        knobs: RecordedKnobs::of(&flat_knobs(two_cells())),
         oversubscribed: false,
         cells: Vec::new(),
         opened_by_run: 1,
@@ -1766,7 +1790,7 @@ fn the_tick_store_opens_once_closes_once_and_refuses_non_canonical_rows() {
     let named = rmp_serde::to_vec_named(&good).unwrap();
     let cases = [
         envelope(tick_key(world, 9), TICK_ROW, TICK_RECORD_SCHEMA, named.clone()),
-        envelope(tick_key(world, 0), TICK_ROW, "ghostlight.verse_tick.v2", named.clone()),
+        envelope(tick_key(world, 0), TICK_ROW, "ghostlight.verse_tick.v3", named.clone()),
         envelope(tick_key(world, 0), TICK_ROW, TICK_RECORD_SCHEMA, vec![0xc0]),
         envelope(
             tick_key(world, 0),
@@ -1943,11 +1967,11 @@ fn one_cell(ticks: u32) -> VerseRunConfig {
     VerseRunConfig {
         ticks,
         tick_span: TickMinutes::new(SPAN).unwrap(),
-        cover: CoverBudget {
+        knobs: flat_knobs(CoverBudget {
             cells: 1,
             constituent_cap: 8,
             urgency_slots: 0,
-        },
+        }),
     }
 }
 
@@ -2111,11 +2135,7 @@ async fn open_tick_with(verse: &Harness, cells: Vec<FrozenCell>) {
             opened_now: snapshot.now.0,
             opened_revision: snapshot.revision,
             span_minutes: SPAN,
-            cover_budget: RecordedCoverBudget {
-                cells: 2,
-                constituent_cap: 8,
-                urgency_slots: 0,
-            },
+            knobs: RecordedKnobs::of(&flat_knobs(two_cells())),
             oversubscribed: false,
             cells,
             opened_by_run: 1,
@@ -2155,11 +2175,15 @@ async fn a_tick_refuses_the_frozen_members_that_hold_no_opportunity_by_cell_and_
                 id: group,
                 group: true,
                 members,
+                node: test_node(),
+                distance: 0,
             },
             FrozenCell {
                 id: single,
                 group: false,
                 members: vec![g3],
+                node: test_node(),
+                distance: 0,
             },
         ],
     )
@@ -2224,6 +2248,8 @@ async fn a_row_lacking_a_frozen_member(lacking_first: bool, behind_a_gone_cell: 
                 id: single,
                 group: false,
                 members: vec![gone],
+                node: test_node(),
+                distance: 0,
             }];
             all.extend(cells);
             all
@@ -2238,6 +2264,8 @@ async fn a_row_lacking_a_frozen_member(lacking_first: bool, behind_a_gone_cell: 
             id: group,
             group: true,
             members: vec![a, SubjectId::issue()],
+            node: test_node(),
+            distance: 0,
         }]),
     )
     .await;
@@ -2254,6 +2282,8 @@ async fn a_row_lacking_a_frozen_member(lacking_first: bool, behind_a_gone_cell: 
         id: group,
         group: true,
         members: if lacking_first { vec![b, a] } else { vec![a, b] },
+        node: test_node(),
+        distance: 0,
     }]);
     verse.runs.put_tick(&tick).unwrap();
     let cell = u32::from(behind_a_gone_cell);
@@ -2292,6 +2322,8 @@ async fn a_row_member_outside_the_frozen_cell_is_never_listed() {
             id: group,
             group: true,
             members: vec![a, b],
+            node: test_node(),
+            distance: 0,
         }],
     )
     .await;
@@ -2308,6 +2340,8 @@ async fn a_row_member_outside_the_frozen_cell_is_never_listed() {
         id: group,
         group: true,
         members: vec![a],
+        node: test_node(),
+        distance: 0,
     }];
     verse.runs.put_tick(&tick).unwrap();
     let second = verse
@@ -2337,7 +2371,7 @@ fn fold(
         &mut refusals,
         &mut Vec::new(),
     );
-    (status, committed, refusals)
+    (status.map(status_of), committed, refusals)
 }
 
 fn grouped_refusing(
@@ -2527,11 +2561,15 @@ async fn a_grouped_cell_behind_another_is_accounted_at_its_own_position() {
                 id: single,
                 group: false,
                 members: vec![gone],
+                node: test_node(),
+                distance: 0,
             },
             FrozenCell {
                 id: group,
                 group: true,
                 members: real.clone(),
+                node: test_node(),
+                distance: 0,
             },
         ],
     )
@@ -2780,4 +2818,210 @@ async fn a_call_naming_no_handle_is_printed_and_its_quiet_member_is_refused_not_
     );
     assert!(!printed.contains("SENTINEL-ARGUMENT"));
     assert_every_member_accounted_for(&verse, &outcome).await;
+}
+
+// ---- The tick freezes a planned wave ----
+
+/// Knobs that open every institution of the fixture world: each faction is its
+/// own node, one band at the tick span.
+fn deep_config(ticks: u32) -> VerseRunConfig {
+    VerseRunConfig {
+        knobs: GestaltKnobs {
+            depth: u8::MAX,
+            ..flat_knobs(two_cells())
+        },
+        ..config(ticks)
+    }
+}
+
+/// Opens tick 0 of a fresh world under `config` and returns what the planner
+/// was given alongside the open tick document.
+async fn opened_tick(verse: &Harness, config: &VerseRunConfig) -> VerseTick {
+    let snapshot = verse.mailbox.snapshot().await.unwrap();
+    open_or_find(
+        &verse.runs,
+        0,
+        1,
+        config,
+        &snapshot,
+        &verse.mailbox.opportunities().await.unwrap(),
+        &verse.mailbox.agency_graph().await.unwrap(),
+        &verse.mailbox.hierarchy().await.unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_flat_world_plans_what_the_old_cover_did() {
+    let (_dir, verse) = Harness::fresh().await;
+    let snapshot = verse.mailbox.snapshot().await.unwrap();
+    let old = derive_cover(
+        snapshot.world_id,
+        TickIndex(0),
+        &verse.mailbox.opportunities().await.unwrap(),
+        &verse.mailbox.agency_graph().await.unwrap(),
+        two_cells(),
+    );
+    let tick = opened_tick(&verse, &config(1)).await;
+
+    let frozen: Vec<(CellId, bool, Vec<SubjectId>)> = tick
+        .cells
+        .iter()
+        .map(|cell| (cell.id, cell.group, cell.members.clone()))
+        .collect();
+    let derived: Vec<(CellId, bool, Vec<SubjectId>)> = old
+        .cells
+        .iter()
+        .map(frozen_of)
+        .map(|cell| (cell.id, cell.group, cell.members))
+        .collect();
+    assert_eq!(frozen, derived);
+    assert_eq!(tick.oversubscribed, old.oversubscribed);
+    // One node speaks for every faction, at the rest band's distance.
+    assert!(tick.cells.iter().all(|cell| cell.node == tick.cells[0].node));
+    assert!(tick.cells.iter().all(|cell| cell.distance == 0));
+    assert_eq!(tick.knobs, RecordedKnobs::of(&flat_knobs(two_cells())));
+}
+
+#[tokio::test]
+async fn opening_every_institution_gives_each_faction_its_own_node() {
+    let (_dir, verse) = Harness::fresh().await;
+    let tick = opened_tick(&verse, &deep_config(1)).await;
+    let nodes: std::collections::BTreeSet<NodeId> = tick.cells.iter().map(|cell| cell.node).collect();
+    assert_eq!(nodes.len(), 2, "{:?}", tick.cells);
+    assert_eq!(tick.cells.len(), 2);
+    assert_eq!(tick.knobs.depth, u8::MAX);
+}
+
+#[tokio::test]
+async fn a_resumed_wave_reruns_the_same_cells_and_ids() {
+    let (_dir, verse) = Harness::fresh().await;
+    let ordinal = verse.mailbox.clock_advances().await.unwrap();
+    let world = verse.mailbox.snapshot().await.unwrap().world_id;
+
+    let ended = verse
+        .run_quietly_under(fault_at(1), deep_config(1))
+        .await;
+    assert_eq!(
+        ended.record.status,
+        RunStatus::Failed {
+            reason: "inference_retryable".into()
+        }
+    );
+    let frozen = verse.runs.tick(world, ordinal).unwrap().unwrap();
+    assert!(frozen.closed.is_none());
+    let [first] = ended.record.checkpoints.as_slice() else {
+        panic!("the killed run left its open tick's checkpoint")
+    };
+    assert!(!first.closed);
+    assert_eq!(first.committed.len(), 1, "one cell finished before the fault");
+    assert_eq!(verse.acts().await, 1);
+
+    // The resuming run asks for other knobs; the open tick keeps its own.
+    let resumed = verse
+        .run_quietly_under(ScriptedPort::speaking(), config(1))
+        .await;
+    assert_eq!(resumed.record.status, RunStatus::Completed);
+    let after = verse.runs.tick(world, ordinal).unwrap().unwrap();
+    assert_eq!(after.cells, frozen.cells);
+    assert_eq!(after.knobs, frozen.knobs);
+    let [closing] = resumed.record.checkpoints.as_slice() else {
+        panic!("the resuming run closed one tick")
+    };
+    assert!(closing.closed);
+    assert_eq!(closing.committed.len(), 2);
+    assert_eq!(
+        closing.committed[0], first.committed[0],
+        "the kernel answered the re-submission with the original receipt"
+    );
+    assert_eq!(verse.acts().await, 2, "no act was committed twice");
+}
+
+#[tokio::test]
+async fn a_tick_report_groups_acts_and_refusals_by_node() {
+    let (_dir, verse) = Harness::fresh().await;
+    let config = deep_config(1);
+    let mut tick = opened_tick(&verse, &config).await;
+    // A frozen member of the second node that holds no opportunity.
+    let second = tick.cells[1].clone();
+    let gone = SubjectId::issue();
+    tick.cells.push(FrozenCell {
+        id: second.id,
+        group: false,
+        members: vec![gone],
+        node: second.node,
+        distance: second.distance,
+    });
+    verse.runs.put_tick(&tick).unwrap();
+
+    let mut reports = Vec::new();
+    let outcome = verse
+        .run_under(ScriptedPort::speaking(), u64::MAX, config, |report| {
+            reports.push(report.clone());
+            ControlFlow::Continue(())
+        })
+        .await;
+    assert_eq!(outcome.record.status, RunStatus::Completed);
+    let [report] = reports.as_slice() else {
+        panic!("one tick reported")
+    };
+    let labels: Vec<&str> = report.nodes.iter().map(|node| node.label.as_str()).collect();
+    assert_eq!(labels.len(), 2);
+    assert!(labels.contains(&"Adrasteia") && labels.contains(&"Brannoch"), "{labels:?}");
+    for node in &report.nodes {
+        assert_eq!(node.distance, Some(0));
+        assert!(node.spent > 0);
+        assert_eq!(node.acts.len(), 1);
+        assert_eq!(node.acts[0].speaker_label, node.label, "an act sits under its own node");
+    }
+    assert_eq!(
+        report.nodes.iter().map(|node| node.spent).sum::<u64>(),
+        report.checkpoint.tokens
+    );
+    // The refusal is in the second node's report alone.
+    let refused: Vec<(&str, usize)> = report
+        .nodes
+        .iter()
+        .map(|node| (node.label.as_str(), node.refusals.len()))
+        .collect();
+    assert_eq!(refused.iter().filter(|(_, count)| *count == 1).count(), 1, "{refused:?}");
+    assert_eq!(refused.iter().filter(|(_, count)| *count == 0).count(), 1, "{refused:?}");
+    assert_eq!(
+        report.nodes.iter().flat_map(|node| node.refusals.iter()).copied().collect::<Vec<_>>(),
+        report.checkpoint.refusals
+    );
+    assert_eq!(report.checkpoint.refusals[0].subject, gone);
+    let text = report.to_string();
+    assert!(text.contains("  node Adrasteia (distance 0): "), "{text}");
+    assert!(text.contains("    Brannoch speak "), "{text}");
+}
+
+#[tokio::test]
+async fn a_v1_tick_or_run_row_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = WorldId::nil_for_test();
+    for (index, (row, schema)) in [
+        ("verse_tick.v1", "ghostlight.verse_tick.v1"),
+        ("verse_run.v1", "ghostlight.verse_run.v1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = dir.path().join(format!("retired-{index}.cc"));
+        {
+            let mut raw = OwnedRedbMessagePackBackingStore::new(&file).unwrap();
+            raw.push(&CultCacheEnvelope {
+                key: tick_key(world, 0),
+                r#type: row.into(),
+                payload: vec![0xc0],
+                stored_at: Utc::now().to_rfc3339(),
+                schema_id: Some(schema.into()),
+            })
+            .unwrap();
+        }
+        assert!(
+            matches!(VerseRunStore::open(&file), Err(VerseRunError::RetiredSchema)),
+            "{schema} was not refused by name"
+        );
+    }
 }
