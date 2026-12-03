@@ -498,3 +498,147 @@ fn the_derived_opinion_and_its_causes_reach_the_tables_view() {
     assert!(line.contains("a grievance (-30)"), "{line}");
     assert!(line.contains("prejudice toward the outlander (-40)"), "{line}");
 }
+
+/// An act the room saw: the same invocation as `exercise`, with the actor's own
+/// words for what everyone present watched.
+fn exercise_displaying(
+    kernel: &mut WorldKernel,
+    actor: SubjectId,
+    affordance: AffordanceId,
+    bindings: Vec<RoleBinding>,
+    display: &str,
+) -> Result<SubmitReceipt, KernelError> {
+    let snapshot = kernel.snapshot().unwrap();
+    let opportunity = opportunity_for(&snapshot, actor);
+    let caller = CallerId::Controller(opportunity.controller_id);
+    kernel.submit(
+        command(
+            &snapshot,
+            CommandId::new(),
+            caller.clone(),
+            CommandBody::ExerciseDecision {
+                opportunity,
+                invocation: DecisionInvocation {
+                    affordance,
+                    bindings,
+                    proposed: vec![ProposedEffect {
+                        slot: 0,
+                        magnitude: Magnitude::None,
+                    }],
+                    speech: None,
+                    display: Some(Statement::new(display).unwrap()),
+                },
+            },
+        ),
+        &AuthenticatedCaller::fixture(caller),
+    )
+}
+
+use crate::clock::FictionalMinutes;
+use crate::patch::{CommitmentKind, PressureMagnitude};
+
+const BLOW: &str = "The farmer strikes the reeve.";
+
+/// The view's Open grievances block, alone.
+fn open_grievances(kernel: &WorldKernel) -> String {
+    let view = crate::table_view(&kernel.snapshot().unwrap());
+    view.split("Open grievances")
+        .nth(1)
+        .expect("the view always carries the block")
+        .split("\n  Persona material")
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+fn segment<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
+    let start = text.find(from).unwrap_or_else(|| panic!("`{from}` missing in {text}")) + from.len();
+    let end = start + text[start..].find(to).unwrap_or(text.len() - start);
+    &text[start..end]
+}
+
+fn strike(kernel: &mut WorldKernel, clockwork: &Clockwork, delta: i16) {
+    grant_insult(kernel, clockwork.farmer, delta, None);
+    let insult = insult_id(kernel);
+    exercise_displaying(
+        kernel,
+        clockwork.farmer,
+        insult,
+        vec![binding("target", Target::Subject(clockwork.reeve))],
+        BLOW,
+    )
+    .expect("the blow commits");
+}
+
+#[test]
+fn a_deed_the_room_saw_is_an_open_grievance_until_something_answers_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut kernel, clockwork, _) = clock_kernel(directory.path(), "Open grievances");
+    assert!(open_grievances(&kernel).trim().ends_with("none"));
+
+    strike(&mut kernel, &clockwork, -30);
+    let block = open_grievances(&kernel);
+    assert_eq!(block.matches("wronged").count(), 1, "one doer, no other: {block}");
+    assert!(block.contains("The Yard Farmer"), "{block}");
+    assert!(segment(&block, "wronged", ";").contains("The Yard Reeve"), "{block}");
+    let seen = segment(&block, "acts seen by:", "forums covering");
+    assert!(seen.contains("The Yard Reeve") && seen.contains(BLOW), "{seen}");
+    assert!(!seen.contains("The Yard Farmer"), "the doer is not their own witness: {seen}");
+    assert!(segment(&block, "forums covering them:", ";").contains("none"), "{block}");
+    assert!(segment(&block, "pressed by:", ";").contains("no one"), "{block}");
+    assert!(segment(&block, "reckonings sworn against them:", ";").contains("none"), "{block}");
+    assert!(block.contains("nothing has answered it yet"), "{block}");
+
+    // Someone leans on the doer: answered, and the pressure is named with its weight.
+    play_patch(
+        &mut kernel,
+        WorldPatch {
+            declarations: Vec::new(),
+            operations: vec![ComponentOp::AdvancePressure {
+                source: PressureSourceRef::Subject(Ref::Existing(clockwork.reeve)),
+                target: Ref::Existing(clockwork.farmer),
+                by: PressureMagnitude(30),
+            }],
+            evidence: Vec::new(),
+        },
+    )
+    .unwrap();
+    let block = open_grievances(&kernel);
+    let pressed = segment(&block, "pressed by:", ";");
+    assert!(pressed.contains("The Yard Reeve") && pressed.contains("(30)"), "{pressed}");
+    assert!(block.contains("answered so far") && !block.contains("nothing has answered"), "{block}");
+}
+
+#[test]
+fn a_sworn_reckoning_answers_a_grievance_and_a_favour_opens_none() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut kernel, clockwork, _) = clock_kernel(directory.path(), "Reckoning");
+    strike(&mut kernel, &clockwork, -30);
+    play_patch(
+        &mut kernel,
+        WorldPatch {
+            declarations: Vec::new(),
+            operations: vec![ComponentOp::CreateCommitment {
+                subject: Ref::Existing(clockwork.reeve),
+                counterparty: Some(Ref::Existing(clockwork.farmer)),
+                kind: CommitmentKind::Obligation,
+                due: FictionalMinutes(600),
+                period: None,
+                checks: Vec::new(),
+                statement: Statement::new("Make the farmer answer for the blow.").unwrap(),
+            }],
+            evidence: Vec::new(),
+        },
+    )
+    .unwrap();
+    let block = open_grievances(&kernel);
+    let sworn = segment(&block, "reckonings sworn against them:", "answered");
+    assert!(sworn.contains("The Yard Reeve") && sworn.contains("Make the farmer answer"), "{sworn}");
+    assert!(segment(&block, "pressed by:", ";").contains("no one"), "{block}");
+    assert!(block.contains("answered so far"), "{block}");
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut kindly, clockwork, _) = clock_kernel(directory.path(), "Favour");
+    strike(&mut kindly, &clockwork, 20);
+    assert!(open_grievances(&kindly).trim().ends_with("none"), "a favour is no grievance");
+}

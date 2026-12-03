@@ -1074,6 +1074,7 @@ pub(crate) mod tests {
         let world = host.world.snapshot().await.unwrap();
         assert_eq!(world.phase, WorldPhase::Active);
         assert!(world.scale_deficit.is_empty(), "an unseeded Begin states no targets");
+        assert!(world.affordances.iter().any(|entry| entry.entry.kind.0 == "attack"), "the verbs are declared at Begin");
         assert_eq!(rig.status(&begun.timeline).await, None);
         let catalog = rig.catalog.lock().await;
         assert_eq!(catalog.owned_timeline("alice", &begun.timeline).unwrap().1.snapshot_id, None);

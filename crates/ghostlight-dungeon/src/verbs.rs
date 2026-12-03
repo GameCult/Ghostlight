@@ -228,13 +228,13 @@ mod tests {
         let start = snapshot(&scene).await;
         let commons = start.places.iter().find(|place| place.label == "The Commons").unwrap().id;
         let speak = start.affordances.iter().find(|entry| entry.entry.kind.0 == "speak").unwrap().id;
-        let person = |handle: &str, label: &str, position: Value| {
+        let subject = |handle: &str, label: &str, kind: &str, position: Value| {
             (
                 "declare_subject",
                 json!({
                     "handle": handle,
                     "label": label,
-                    "kind": "person",
+                    "kind": kind,
                     "controller": {"type": "narrative_persona"},
                     "affordances": [existing(speak)],
                     "position": position,
@@ -247,10 +247,11 @@ mod tests {
                 "declare_route",
                 json!({"handle": "road", "label": "The Road", "from": existing(commons), "to": {"ref": "draft", "value": "gate"}, "access": {"access": "public"}, "cost": 1}),
             ),
-            person("dorra", "Dorra Ironkettle", existing(commons)),
-            person("brann", "Brannoch Deepvein", existing(commons)),
-            person("grix", "Grix Sparkfinger", existing(commons)),
-            person("hilda", "Hilda Gatewright", json!({"ref": "draft", "value": "gate"})),
+            subject("dorra", "Dorra Ironkettle", "person", existing(commons)),
+            subject("brann", "Brannoch Deepvein", "person", existing(commons)),
+            subject("grix", "Grix Sparkfinger", "person", existing(commons)),
+            subject("hilda", "Hilda Gatewright", "person", json!({"ref": "draft", "value": "gate"})),
+            subject("watch", "The Deepgate Watch", "institution", json!({"ref": "draft", "value": "gate"})),
         ]);
         submit(&scene, CommandBody::AdmitPatch { answers: None, patch }).await;
         let drafted = snapshot(&scene).await;
@@ -320,7 +321,14 @@ mod tests {
         assert!(!seen.contains("Hilda"), "the gate is out of earshot and out of sight: {seen}");
         assert!(grievances.contains("Korr"), "{grievances}");
         assert!(grievances.contains("nothing has answered it yet"), "{grievances}");
-        assert!(view.contains("Dorra Ironkettle ["), "{view}");
+        let subjects = between(&view, "Subjects:", "
+  Affordances");
+        let watch = between(subjects, "The Deepgate Watch [", "holdings");
+        assert!(watch.contains("institution") && !watch.contains("attack"), "an institution is granted no sword: {watch}");
+        let player = between(subjects, "Korr [", "holdings");
+        for verb in VERBS {
+            assert!(player.contains(verb), "the player holds {verb}: {player}");
+        }
     }
 
     #[tokio::test]
