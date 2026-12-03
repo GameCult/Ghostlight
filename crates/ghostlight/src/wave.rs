@@ -673,6 +673,37 @@ mod tests {
     }
 
     #[test]
+    fn the_last_band_is_the_rest_for_every_farther_distance() {
+        let r = realm();
+        let focus = at_tap_room(&r);
+        let knobs = knobs(&[1, 5000], 1, 16);
+        let mut hierarchy = derive_hierarchy(&r.f.state);
+        let root = hierarchy.root();
+        // The root is three nodes from the council: past the last band.
+        for (gap, due) in [(5000u64, true), (4999, false)] {
+            hierarchy.last_attended.insert(r.wanderers, FictionalMinutes(10_000 - gap));
+            hierarchy.last_attended.insert(r.crown, FictionalMinutes(10_000 - gap));
+            let wave = plan(&r.f, &hierarchy, &focus, &knobs, 10_000);
+            let turn = wave.turns.iter().find(|turn| turn.node == root);
+            assert_eq!(turn.is_some(), due, "gap {gap}");
+            assert!(turn.is_none_or(|turn| turn.distance == 3));
+        }
+    }
+
+    #[test]
+    fn no_focus_opens_only_as_deep_as_the_depth() {
+        let r = realm();
+        let hierarchy = derive_hierarchy(&r.f.state);
+        let crown = node(&r.f, NodeAnchor::Institution(r.crown));
+        let wave = plan(&r.f, &hierarchy, &Focus::default(), &knobs(&[1], 1, 16), 10);
+        let open: Vec<_> = wave.turns.iter().filter(|turn| turn.open).map(|t| t.node).collect();
+        assert_eq!(open, vec![hierarchy.root()]);
+        // The crown is closed under the open root, so the root speaks for it.
+        assert!(!wave.turns.iter().any(|turn| turn.node == crown));
+        assert!(voices_of(&wave, hierarchy.root()).contains(&r.crown));
+    }
+
+    #[test]
     fn knobs_without_bands_or_turns_are_refused() {
         let mut bad = knobs(&[1], 1, 1);
         bad.bands.clear();

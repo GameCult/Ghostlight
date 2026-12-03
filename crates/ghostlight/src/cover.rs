@@ -622,6 +622,21 @@ mod tests {
         )
     }
 
+    #[test]
+    fn restriction_keeps_only_the_edges_between_the_members() {
+        let mut graph = AgencyGraph {
+            subjects: vec![subject(1), subject(2), subject(3), subject(4)],
+            edges: BTreeSet::new(),
+        };
+        graph.link(subject(1), subject(2));
+        graph.link(subject(2), subject(3));
+        graph.link(subject(3), subject(4));
+        let members = BTreeSet::from([subject(1), subject(2), subject(4)]);
+        let kept = graph.restricted(&members);
+        assert_eq!(kept.subjects, vec![subject(1), subject(2), subject(4)]);
+        assert_eq!(kept.edges, BTreeSet::from([(subject(1), subject(2))]));
+    }
+
     /// Verification 21, at the design profile: 2,400 subjects, 240 cells, a cap
     /// of 24, 36 urgency slots. Every subject exactly once, the budget held, and
     /// the head of the attention order attended in detail.
