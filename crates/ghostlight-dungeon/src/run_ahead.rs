@@ -3,9 +3,11 @@
 //! A world's scale deficit is answered after play starts, not before: one sweep
 //! once Begin activates a seeded world, and one after each closed turn. Each
 //! sweep starts at most `Scale::sweep_sessions` elaboration sessions and holds
-//! at most `Scale::sweep_permits` permits, so a trigger cannot spend without
-//! bound. The elaborator reads the evidence of the snapshot its timeline is
-//! bound to, the same evidence the seed read; an unseeded world reads none.
+//! at most `Scale::sweep_permits` permits, and spends in its own post-turn
+//! window: the elaborator calls a provider only through the window's recording
+//! port, which refuses a call that could pass the lane's allowance. The elaborator reads the evidence of the snapshot its
+//! timeline is bound to, the same evidence the seed read; an unseeded world
+//! reads none.
 
 use crate::{
     begin::{Scale, Vaults},
@@ -23,7 +25,21 @@ pub(crate) async fn run_ahead(host: &TimelineHost, evidence: Arc<dyn EvidenceSou
     let Ok(_running) = host.sweeping.try_lock() else {
         return;
     };
-    let runner = host.controllers.elaborator(evidence);
+    let world = match host.world.snapshot().await {
+        Ok(world) => world,
+        Err(error) => {
+            tracing::warn!(%error, "run-ahead could not read the world");
+            return;
+        }
+    };
+    let window = match host.window(&world, scale.window) {
+        Ok(window) => Arc::new(window),
+        Err(error) => {
+            tracing::warn!(%error, "run-ahead could not open its window");
+            return;
+        }
+    };
+    let runner = host.controllers.elaborator(window, evidence);
     let permits = Arc::new(Semaphore::new(scale.sweep_permits));
     if let Err(error) = runner.sweep(permits, scale.sweep_sessions).await {
         tracing::warn!(%error, "run-ahead elaboration stopped");

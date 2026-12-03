@@ -8,7 +8,7 @@ use std::{
 };
 
 /// The stores one timeline owns, each proved direct before it is opened.
-pub(crate) const TIMELINE_STORES: [&str; 3] = ["world.cc", "controller-work.cc", "play-turn-v1.cc"];
+pub(crate) const TIMELINE_STORES: [&str; 4] = ["world.cc", "controller-work.cc", "play-turn-v1.cc", "calls.cc"];
 
 fn default_runtime_root() -> PathBuf {
     #[cfg(windows)]

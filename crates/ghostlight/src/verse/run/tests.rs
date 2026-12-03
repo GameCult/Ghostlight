@@ -7,13 +7,13 @@ use crate::controllers::{
 };
 use crate::cover::derive_cover;
 use crate::controllers::{CellRun, ConstituentRefusalReason, ControllerError};
-use crate::cover::CellId;
+use crate::cover::{CellId, TickIndex};
 use crate::wave::{CellEnd, absorb, classify, pending_code, refreshed};
 use crate::{Cell, CoverBudget, CoverBudgetError, EntityId, SubmitReceipt};
 use crate::tests::stock_weights;
 use crate::verse::{
-    CallRecordStore, CreateVerseWorldIntent, RecordingInferencePort, ReplayInferencePort,
-    RunStart,
+    CallRecordStore, CreateVerseWorldIntent, LaneTokens, RecordingInferencePort,
+    ReplayInferencePort, RunStart, WaveSpend,
 };
 use crate::{
     BoundRole, CommandBody, ControllerMode, FictionalMinutes, KernelError,
@@ -267,6 +267,7 @@ impl Harness {
                 self.calls.clone(),
                 call_run_id(sequence),
                 cap,
+                LaneTokens { wave: cap, elaboration: 0 },
                 &RunStart::of(&world),
             )
             .unwrap(),
@@ -765,6 +766,8 @@ fn the_operator_reads_refusals_and_how_a_run_ended() {
             }],
             tokens: 7,
         },
+        deferred: Vec::new(),
+        spend: WaveSpend::default(),
         nodes: vec![NodeReport {
             label: "Ironmarket Guild".into(),
             distance: Some(1),
@@ -1068,6 +1071,7 @@ fn port_and_runner(
             verse.calls.clone(),
             call_run_id(sequence),
             cap,
+            LaneTokens { wave: cap, elaboration: 0 },
             &RunStart::of(world),
         )
         .unwrap(),
@@ -1342,6 +1346,7 @@ async fn a_start_refused_after_the_claim_leaves_the_next_run_free_to_choose_its_
         verse.calls.clone(),
         call_run_id(claim.sequence()),
         1_000,
+        LaneTokens { wave: 1_000, elaboration: 0 },
         &RunStart::of(&world),
     )
     .unwrap();
@@ -1714,6 +1719,7 @@ fn tick_doc(world: WorldId, ordinal: u64) -> VerseTick {
         knobs: RecordedKnobs::of(&flat_knobs(two_cells())),
         oversubscribed: false,
         cells: Vec::new(),
+        deferred: Vec::new(),
         opened_by_run: 1,
         closed: None,
     }
@@ -1790,7 +1796,7 @@ fn the_tick_store_opens_once_closes_once_and_refuses_non_canonical_rows() {
     let named = rmp_serde::to_vec_named(&good).unwrap();
     let cases = [
         envelope(tick_key(world, 9), TICK_ROW, TICK_RECORD_SCHEMA, named.clone()),
-        envelope(tick_key(world, 0), TICK_ROW, "ghostlight.verse_tick.v3", named.clone()),
+        envelope(tick_key(world, 0), TICK_ROW, "ghostlight.verse_tick.v4", named.clone()),
         envelope(tick_key(world, 0), TICK_ROW, TICK_RECORD_SCHEMA, vec![0xc0]),
         envelope(
             tick_key(world, 0),
@@ -2138,6 +2144,7 @@ async fn open_tick_with(verse: &Harness, cells: Vec<FrozenCell>) {
             knobs: RecordedKnobs::of(&flat_knobs(two_cells())),
             oversubscribed: false,
             cells,
+            deferred: Vec::new(),
             opened_by_run: 1,
             closed: None,
         })
@@ -2978,6 +2985,30 @@ async fn a_tick_report_groups_acts_and_refusals_by_node() {
         report.nodes.iter().map(|node| node.spent).sum::<u64>(),
         report.checkpoint.tokens
     );
+    // The spend report is the join of the run's records to the frozen cells:
+    // every call lands in the wave lane and in exactly one node, and the
+    // nodes' sum is what the port charged.
+    let records = verse.calls.records(&call_run_id(1)).unwrap();
+    assert!(!records.is_empty());
+    assert_eq!(report.spend.lanes.wave, report.checkpoint.tokens);
+    assert_eq!(report.spend.lanes.elaboration, 0);
+    assert_eq!(
+        report.spend.nodes.iter().map(|node| u64::from(node.calls)).sum::<u64>(),
+        records.len() as u64
+    );
+    for node in &report.nodes {
+        let joined = report
+            .spend
+            .nodes
+            .iter()
+            .find(|spent| spent.distance == node.distance.unwrap() && spent.charged == node.spent)
+            .expect("a node's spent is its joined records");
+        assert!(joined.calls > 0);
+    }
+    // Another wave ordinal names other command ids: none of these calls is its.
+    let world = verse.mailbox.snapshot().await.unwrap().world_id;
+    let elsewhere = WaveSpend::of(&records, world, TickIndex(tick.ordinal + 1), &tick.cells).unwrap();
+    assert_eq!(elsewhere.lanes, LaneTokens::default());
     // The refusal is in the second node's report alone.
     let refused: Vec<(&str, usize)> = report
         .nodes

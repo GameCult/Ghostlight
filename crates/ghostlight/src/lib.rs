@@ -166,8 +166,9 @@ pub use vault::{
     VaultEra, VaultEvidenceSource, VaultProfile, VaultSnapshot, production_eras, production_profile, production_vault_names,
 };
 pub use verse::{
-    CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, CreateVerseWorldIntent, ProviderCallRecord,
-    RUN_RECORD_SCHEMA, NodeReport, RecordedKnobs, RecordingInferencePort, RunClaim,
+    CALL_RECORD_SCHEMA, CallRecordError, CallRecordStore, CreateVerseWorldIntent, Lane, LaneTokens,
+    NodeSpend, ProviderCallRecord, WaveSpend,
+    RUN_RECORD_SCHEMA, DeferredNode, NodeReport, RecordedKnobs, RecordingInferencePort, RunClaim,
     ReplayInferencePort, RunField, RunId, RunOutcome, RunStart, RunStatus, TickCheckpoint,
     TickReport, VerseGenesisError, VerseRunConfig, VerseRunError, VerseRunRecord, VerseRunStore,
     call_run_id, run_manual,

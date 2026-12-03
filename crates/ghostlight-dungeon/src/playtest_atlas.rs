@@ -22,7 +22,7 @@ use axum::http::Method;
 use chrono::Utc;
 use ghostlight::{
     EvidenceError, EvidenceQuery, EvidenceReceipt, EvidenceSource, InferenceFault, InferenceOutput, InferencePort,
-    InferenceRequest, Lens, PreparedInference, SubjectKind, WorldSnapshot, table_view,
+    InferenceRequest, LaneTokens, Lens, PreparedInference, SubjectKind, WorldSnapshot, table_view,
 };
 use serde_json::json;
 use std::{
@@ -106,6 +106,7 @@ impl AtlasOptions {
             seed_sessions: self.seed_sessions,
             sweep_sessions: self.sweep_sessions,
             sweep_permits: self.concurrency.max(1),
+            window: LaneTokens { wave: u64::MAX, elaboration: u64::MAX },
         }
     }
 }
@@ -825,7 +826,8 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
     let _sweeping = host.sweeping.lock().await;
     let evidence = evidence_of(&state.catalog, state.vaults.as_ref(), &host, &timeline).await.context("the world's evidence could not be reopened")?;
     let recorder = Arc::new(Recorder { inner: evidence, sweep: AtomicUsize::new(0), log: StdMutex::new(Vec::new()) });
-    let runner = host.controllers.elaborator(recorder.clone());
+    let shared = state.timelines.shared().inference.clone();
+    let runner = host.controllers.elaborator(shared, recorder.clone());
 
     let mut watch = Watch { host: &host, activity: &activity, seen: BTreeMap::new(), last_poll: Instant::now() };
     watch.poll(0).await.context("the seeded world could not be read")?;

@@ -14,7 +14,7 @@ use chrono::{Duration, Utc};
 use ghostlight::{
     CommandBody, CommandId, ControllerModels, ControllerOpenError, ControllerRunner, DEFAULT_HOSTED_MODEL_PREFIX,
     DEFAULT_LOCAL_MODEL_PREFIX, CallRecordStore, CoverBudget, CreateVerseWorldIntent,
-    GestaltKnobs, HostedBinding, Lens, LensWeights, LocalBinding, PrincipalCommandIntent, RecordingInferencePort,
+    GestaltKnobs, HostedBinding, LaneTokens, Lens, LensWeights, LocalBinding, PrincipalCommandIntent, RecordingInferencePort,
     RunStart, RunStatus, TickMinutes, VerifiedPrincipalEvidence, VerseRunConfig, VerseRunStore,
     WorldMailbox, call_run_id, id_text, open_controller_work, open_inference,
     read_aetheria_catalog, run_manual,
@@ -267,6 +267,12 @@ async fn run(flags: Flags) -> Result<ExitCode> {
         calls,
         call_run_id(sequence),
         cap,
+        // The run's token cap is the wave lane's allowance; the verse runs no
+        // elaborator, so that lane has none.
+        LaneTokens {
+            wave: cap,
+            elaboration: 0,
+        },
         &RunStart::of(&world),
     )
     .context("the run's call records cannot be opened")
