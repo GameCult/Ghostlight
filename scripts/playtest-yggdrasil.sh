@@ -9,7 +9,7 @@
 # --atlas runs the elaboration-only world atlas (playtest::atlas::live_atlas) instead of
 # the play-through; each --set becomes an environment variable of the unit. The atlas knobs
 # are GHOSTLIGHT_ATLAS_{VAULT,ERA,PERSONS,INSTITUTIONS,POPULATIONS,SWEEPS,SWEEP_SESSIONS,
-# SEED_SESSIONS,COST_CAP,CONCURRENCY}; set GHOSTLIGHT_CONTROLLER_MAX_CONCURRENT (the pool Begin
+# SEED_SESSIONS,TOKEN_CAP,CONCURRENCY}; set GHOSTLIGHT_CONTROLLER_MAX_CONCURRENT (the pool Begin
 # seeds under) to the same concurrency, or the run refuses to start.
 #
 # Defaults: every world in crates/ghostlight-dungeon/playtest/plan.json, 12 turns

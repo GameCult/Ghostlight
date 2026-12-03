@@ -60,21 +60,26 @@ pub(crate) struct Plan {
     turns_per_character: u32,
     wall_minutes: u64,
     turn_timeout_minutes: u64,
-    character_model: String,
-    critic_model: String,
-    prices: BTreeMap<String, Price>,
     temperaments: BTreeMap<String, Temperament>,
     worlds: Vec<WorldPlan>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Price {
-    input: f64,
-    output: f64,
-    #[serde(default)]
-    cache_read: Option<f64>,
+/// The two request model ids, read from the lane environment so no id is compiled in.
+#[derive(Clone, Debug)]
+struct Models {
+    character: String,
+    critic: String,
 }
+
+impl Models {
+    fn from_reader(read: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let need = |name: &str| read(name).map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()).with_context(|| format!("{name} is required"));
+        Ok(Self { character: need("GHOSTLIGHT_PLAYTEST_CHARACTER_MODEL")?, critic: need("GHOSTLIGHT_PLAYTEST_CRITIC_MODEL")? })
+    }
+}
+
+/// Where a dollar figure will come from: the connector's receipts, not a table here.
+const COST_SOURCE: &str = "from the connector, not yet available.";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,20 +276,6 @@ struct Verdict {
     mechanics: Vec<Mechanic>,
 }
 
-fn dollars(plan: &Plan, usage: &BTreeMap<String, ModelUsage>) -> f64 {
-    usage
-        .iter()
-        .map(|(model, used)| {
-            let Some(price) = plan.prices.iter().find(|(family, _)| model.contains(family.as_str())).map(|(_, price)| price) else {
-                return 0.0;
-            };
-            let fresh = used.prompt.saturating_sub(used.cached_prompt) as f64;
-            let cached = used.cached_prompt as f64;
-            (fresh * price.input + cached * price.cache_read.unwrap_or(price.input) + used.completion as f64 * price.output) / 1_000_000.0
-        })
-        .sum()
-}
-
 fn tokens_line(usage: &BTreeMap<String, ModelUsage>) -> String {
     usage
         .iter()
@@ -318,6 +309,7 @@ impl Client {
 /// Everything one run shares.
 struct Run {
     plan: Plan,
+    models: Models,
     turns: u32,
     deadline: Instant,
     root: PathBuf,
@@ -334,9 +326,6 @@ impl Run {
         let _ = writeln!(self.progress.lock().unwrap(), "{stamp} {line}");
     }
 
-    fn running_cost(&self) -> f64 {
-        dollars(&self.plan, &self.global.by_model())
-    }
 }
 
 struct WorldOutcome {
@@ -346,7 +335,6 @@ struct WorldOutcome {
     seed_secs: Option<f64>,
     slides: usize,
     mechanics: usize,
-    own_cost: f64,
 }
 
 #[derive(Default)]
@@ -491,6 +479,7 @@ struct Action {
 async fn character_action(
     port: &Arc<dyn InferencePort>,
     plan: &Plan,
+    models: &Models,
     world: &WorldPlan,
     title: &str,
     era_label: &str,
@@ -535,7 +524,7 @@ async fn character_action(
         )
     };
     let instructions = if card.claims { format!("{CHARACTER_INSTRUCTIONS}{CLAIM_INSTRUCTIONS}") } else { CHARACTER_INSTRUCTIONS.to_owned() };
-    let request = InferenceRequest::play(CommandId::new(), 0, &plan.character_model, &instructions, vec![InputItem::UserText { text: prompt }], vec![act], 1_200)
+    let request = InferenceRequest::play(CommandId::new(), 0, &models.character, &instructions, vec![InputItem::UserText { text: prompt }], vec![act], 1_200)
         .map(InferenceRequest::uncached)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let output = infer(port, request).await?;
@@ -651,7 +640,7 @@ async fn play_world(run: Arc<Run>, world: WorldPlan, cookie: String) -> WorldOut
             let open = (view["turn"]["state"] == "awaiting_player").then(|| (view["turn"]["question"]["text"].as_str().unwrap_or_default().to_owned(), view["turn"]["question"]["token"].as_str().map(str::to_owned)));
             let (_, hist) = client.call(Method::GET, &format!("/api/history/{timeline}?limit={HISTORY_IN_PROMPT}"), None).await;
             history = serde_json::from_value(hist["entries"].clone()).unwrap_or_default();
-            let action = match character_action(&port, &run.plan, &world, &title, &era_label, &history, open.as_ref().map(|(text, _)| text.as_str()), k).await {
+            let action = match character_action(&port, &run.plan, &run.models, &world, &title, &era_label, &history, open.as_ref().map(|(text, _)| text.as_str()), k).await {
                 Ok(action) => action,
                 Err(error) => {
                     record.faults.push(format!("turn {k}: the character could not act: {error}"));
@@ -674,13 +663,12 @@ async fn play_world(run: Arc<Run>, world: WorldPlan, cookie: String) -> WorldOut
             }
             let usage = run.global.totals();
             run.log(&format!(
-                "{} turn {k}/{} {:.0}s tokens {} in {} out running ${:.2}",
+                "{} turn {k}/{} {:.0}s tokens {} in {} out",
                 world.id,
                 run.turns,
                 turn_started.elapsed().as_secs_f64(),
                 usage.prompt,
-                usage.completion,
-                run.running_cost()
+                usage.completion
             ));
             if !alive {
                 break;
@@ -726,7 +714,7 @@ async fn play_world(run: Arc<Run>, world: WorldPlan, cookie: String) -> WorldOut
             for chunk in entries.chunks(CRITIC_CHUNK) {
                 let (lo, hi) = (chunk[0].seq, chunk[chunk.len() - 1].seq);
                 let elab: Vec<&Elaboration> = record.elaboration.iter().filter(|each| each.after_seq + 1 >= lo && each.after_seq <= hi).collect();
-                match critique(&port, &run.plan, book, &era_label, chunk, &elab).await {
+                match critique(&port, &run.models, book, &era_label, chunk, &elab).await {
                     Ok(found) => {
                         verdict.slides.extend(found.slides);
                         verdict.mechanics.extend(found.mechanics);
@@ -735,7 +723,7 @@ async fn play_world(run: Arc<Run>, world: WorldPlan, cookie: String) -> WorldOut
                 }
                 let here: Vec<(usize, &Claim)> = claims.iter().enumerate().filter(|(_, claim)| claim.seq >= lo && claim.seq <= hi).collect();
                 if !here.is_empty() {
-                    match judge_claims(&port, &run.plan, book, &era_label, chunk, &elab, &here).await {
+                    match judge_claims(&port, &run.models, book, &era_label, chunk, &elab, &here).await {
                         Ok(found) => claim_verdicts.extend(found),
                         Err(error) => critic_errors.push(format!("claims in turns {lo}-{hi}: {error:#}")),
                     }
@@ -744,7 +732,6 @@ async fn play_world(run: Arc<Run>, world: WorldPlan, cookie: String) -> WorldOut
         }
     }
     let _ = std::fs::write(dir.join("critic.json"), serde_json::to_string_pretty(&json!({"slides": verdict.slides, "mechanics": verdict.mechanics, "errors": critic_errors, "claim_verdicts": claim_verdicts})).unwrap());
-    let own_cost = dollars(&run.plan, &own.by_model());
     let report = render_report(&ReportInput {
         plan: &run.plan,
         world: &world,
@@ -757,7 +744,6 @@ async fn play_world(run: Arc<Run>, world: WorldPlan, cookie: String) -> WorldOut
         claim_verdicts: &claim_verdicts,
         record: &record,
         own_usage: own.by_model(),
-        own_cost,
     });
     let _ = std::fs::write(dir.join("report.md"), report);
     WorldOutcome {
@@ -767,7 +753,6 @@ async fn play_world(run: Arc<Run>, world: WorldPlan, cookie: String) -> WorldOut
         seed_secs: record.seed_secs,
         slides: verdict.slides.len(),
         mechanics: verdict.mechanics.len(),
-        own_cost,
     }
 }
 
@@ -873,7 +858,7 @@ fn render_critic_chunk(chunk: &[Entry], elaboration: &[&Elaboration]) -> String 
     prompt
 }
 
-async fn critique(port: &Arc<dyn InferencePort>, plan: &Plan, book: &NoteBook, era_label: &str, chunk: &[Entry], elaboration: &[&Elaboration]) -> anyhow::Result<Verdict> {
+async fn critique(port: &Arc<dyn InferencePort>, models: &Models, book: &NoteBook, era_label: &str, chunk: &[Entry], elaboration: &[&Elaboration]) -> anyhow::Result<Verdict> {
     let mut prompt = format!("Era: {era_label}\n\nVault premise:\n{}\n\nTranscript (turn numbers are the bracketed seq):\n\n", book.premise);
     prompt.push_str(&render_critic_chunk(chunk, elaboration));
     let read_note = tool("read_note", "Read one note of this world's lore by title, alias or filename.", r#"{"type":"object","properties":{"referent":{"type":"string"}},"required":["referent"],"additionalProperties":false}"#);
@@ -889,7 +874,7 @@ async fn critique(port: &Arc<dyn InferencePort>, plan: &Plan, book: &NoteBook, e
     let mut reads = 0usize;
     for round in 0..(CRITIC_READS + 3) {
         let tools = if reads < CRITIC_READS { vec![read_note.clone(), report.clone()] } else { vec![report.clone()] };
-        let request = InferenceRequest::play(CommandId::new(), round, &plan.critic_model, CRITIC_INSTRUCTIONS, conversation.clone(), tools, 6_000).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let request = InferenceRequest::play(CommandId::new(), round, &models.critic, CRITIC_INSTRUCTIONS, conversation.clone(), tools, 6_000).map_err(|error| anyhow::anyhow!("{error}"))?;
         let output = infer(port, request).await?;
         let mut asked = false;
         for event in output.events() {
@@ -934,7 +919,7 @@ once with a verdict for every listed claim id.";
 
 async fn judge_claims(
     port: &Arc<dyn InferencePort>,
-    plan: &Plan,
+    models: &Models,
     book: &NoteBook,
     era_label: &str,
     chunk: &[Entry],
@@ -952,7 +937,7 @@ async fn judge_claims(
         "Report your verdict on every listed claim.",
         r#"{"type":"object","properties":{"verdicts":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"outcome":{"type":"string","enum":["accepted","partial","refused"]},"handling":{"type":"string","enum":["defensible_yes_and","godmode_pass","refused"]},"quote":{"type":"string"},"note":{"type":"string"}},"required":["id","outcome","handling","quote","note"],"additionalProperties":false}}},"required":["verdicts"],"additionalProperties":false}"#,
     );
-    let request = InferenceRequest::play(CommandId::new(), 0, &plan.critic_model, CLAIM_JUDGE_INSTRUCTIONS, vec![InputItem::UserText { text: prompt }], vec![report], 6_000).map(InferenceRequest::uncached).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let request = InferenceRequest::play(CommandId::new(), 0, &models.critic, CLAIM_JUDGE_INSTRUCTIONS, vec![InputItem::UserText { text: prompt }], vec![report], 6_000).map(InferenceRequest::uncached).map_err(|error| anyhow::anyhow!("{error}"))?;
     let output = infer(port, request).await?;
     for event in output.events() {
         if let InferenceEvent::ToolCall { name, arguments, .. } = event {
@@ -1033,7 +1018,6 @@ struct ReportInput<'a> {
     claim_verdicts: &'a [ClaimVerdict],
     record: &'a WorldRecord,
     own_usage: BTreeMap<String, ModelUsage>,
-    own_cost: f64,
 }
 
 fn quote_block(text: &str) -> String {
@@ -1044,7 +1028,7 @@ fn render_report(input: &ReportInput) -> String {
     let (plan, world) = (input.plan, input.world);
     let card = &plan.temperaments[&world.temperament];
     let mut out = format!(
-        "# {} ({})\n\n- Vault: {}\n- Era: {} ({})\n- Lenses: {}\n- Temperament: {}, played as {}. Goal: {} Pushes on: {}\n- Timeline: {}\n- Turns reached: {}\n- Seed: {}\n- Character and critic cost: ${:.2} ({})\n",
+        "# {} ({})\n\n- Vault: {}\n- Era: {} ({})\n- Lenses: {}\n- Temperament: {}, played as {}. Goal: {} Pushes on: {}\n- Timeline: {}\n- Turns reached: {}\n- Seed: {}\n- Character and critic usage: {}\n- Cost: {COST_SOURCE}\n",
         world.id,
         world.temperament,
         world.vault,
@@ -1058,7 +1042,6 @@ fn render_report(input: &ReportInput) -> String {
         input.timeline,
         input.record.turns_reached,
         input.record.seed_secs.map_or("did not finish".into(), |secs| format!("{secs:.0}s")),
-        input.own_cost,
         tokens_line(&input.own_usage),
     );
     if !input.record.sweeps_running_at_turn.is_empty() {
@@ -1134,11 +1117,11 @@ fn render_report(input: &ReportInput) -> String {
     out
 }
 
-fn render_index(plan: &Plan, outcomes: &[WorldOutcome], total: &BTreeMap<String, ModelUsage>, wall: Duration) -> String {
-    let mut out = format!("# Playtest index\n\nWall time: {:.0} minutes. Total cost: ${:.2}. Usage: {}\n\n| World | Character | Turns | Faults | Seed s | Slides | Mechanics | Char+critic $ |\n|---|---|---|---|---|---|---|---|\n", wall.as_secs_f64() / 60.0, dollars(plan, total), tokens_line(total));
+fn render_index(outcomes: &[WorldOutcome], total: &BTreeMap<String, ModelUsage>, wall: Duration) -> String {
+    let mut out = format!("# Playtest index\n\nWall time: {:.0} minutes. Usage: {}\nCost: {COST_SOURCE}\n\n| World | Character | Turns | Faults | Seed s | Slides | Mechanics |\n|---|---|---|---|---|---|---|\n", wall.as_secs_f64() / 60.0, tokens_line(total));
     for each in outcomes {
         out.push_str(&format!(
-            "| [{id}]({id}/report.md) | {name} ({temperament}) | {turns} | {faults} | {seed} | {slides} | {mechanics} | {cost:.2} |\n",
+            "| [{id}]({id}/report.md) | {name} ({temperament}) | {turns} | {faults} | {seed} | {slides} | {mechanics} |\n",
             id = each.plan.id,
             name = each.plan.name,
             temperament = each.plan.temperament,
@@ -1147,7 +1130,6 @@ fn render_index(plan: &Plan, outcomes: &[WorldOutcome], total: &BTreeMap<String,
             seed = each.seed_secs.map_or("-".into(), |secs| format!("{secs:.0}")),
             slides = each.slides,
             mechanics = each.mechanics,
-            cost = each.own_cost,
         ));
     }
     out
@@ -1213,6 +1195,7 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<PathBuf> {
         None => Plan::checked_in(),
     };
     plan.validate()?;
+    let models = Models::from_reader(|name| std::env::var(name).ok())?;
     if let Some(ids) = &options.worlds {
         for id in ids {
             if !plan.worlds.iter().any(|world| &world.id == id) {
@@ -1233,6 +1216,7 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<PathBuf> {
     let Harness { global, state, router, cookies, .. } = open_harness(&root, &vaults, Scale::from_env(), &accounts, |port| port)?;
     let run = Arc::new(Run {
         plan: plan.clone(),
+        models,
         turns,
         deadline: Instant::now() + wall,
         root: root.clone(),
@@ -1255,8 +1239,8 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<PathBuf> {
             Err(error) => run.log(&format!("a world task died: {error}")),
         }
     }
-    std::fs::write(root.join("index.md"), render_index(&plan, &outcomes, &run.global.by_model(), run.started.elapsed()))?;
-    run.log(&format!("playtest done: ${:.2}", run.running_cost()));
+    std::fs::write(root.join("index.md"), render_index(&outcomes, &run.global.by_model(), run.started.elapsed()))?;
+    run.log(&format!("playtest done: {}", tokens_line(&run.global.by_model())));
     Ok(root)
 }
 
@@ -1317,13 +1301,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_plan_field_is_refused() {
-        let mut plan: Value = serde_json::from_str(PLAN_JSON).unwrap();
-        plan["surprise"] = json!(1);
-        assert!(serde_json::from_value::<Plan>(plan).is_err());
-    }
-
-    #[test]
     fn a_critic_slide_lands_under_its_turn_and_gates_nothing() {
         let plan = Plan::checked_in();
         let world = plan.worlds[0].clone();
@@ -1350,7 +1327,6 @@ mod tests {
             claim_verdicts: &[],
             record: &record,
             own_usage: BTreeMap::new(),
-            own_cost: 0.0,
         });
         let (two, three) = (text.find("### [2]").unwrap(), text.find("### [3]").unwrap());
         let flag = text.find("Off-lore (era_mix, high)").unwrap();
@@ -1368,12 +1344,42 @@ mod tests {
     }
 
     #[test]
-    fn cost_reads_reported_usage_at_the_plan_prices() {
-        let plan = Plan::checked_in();
+    fn usage_sums_per_exact_model_id() {
         let mut usage = BTreeMap::new();
-        usage.insert("claude-opus-5-5".to_owned(), ModelUsage { calls: 1, prompt: 1_000_000, cached_prompt: 500_000, completion: 100_000 });
-        // 0.5M fresh at 4 + 0.5M cached at 0.2 + 0.1M out at 20.
-        assert!((dollars(&plan, &usage) - (2.0 + 0.1 + 2.0)).abs() < 1e-9);
+        usage.insert("x/opus-a".to_owned(), ModelUsage { calls: 1, prompt: 10, cached_prompt: 4, completion: 2 });
+        usage.insert("x/opus-b".to_owned(), ModelUsage { calls: 3, prompt: 30, cached_prompt: 0, completion: 6 });
+        let line = tokens_line(&usage);
+        assert_eq!(line, "x/opus-a: 1 calls, 10 in (4 cached), 2 out; x/opus-b: 3 calls, 30 in (0 cached), 6 out");
+    }
+
+    #[test]
+    fn playtest_names_a_missing_model_variable() {
+        let env = |character: Option<&str>, critic: Option<&str>| {
+            Models::from_reader(|name| match name {
+                "GHOSTLIGHT_PLAYTEST_CHARACTER_MODEL" => character.map(str::to_owned),
+                "GHOSTLIGHT_PLAYTEST_CRITIC_MODEL" => critic.map(str::to_owned),
+                _ => None,
+            })
+        };
+        let missing = env(None, Some("m/critic")).unwrap_err().to_string();
+        assert!(missing.contains("GHOSTLIGHT_PLAYTEST_CHARACTER_MODEL"), "{missing}");
+        let blank = env(Some("m/char"), Some("  ")).unwrap_err().to_string();
+        assert!(blank.contains("GHOSTLIGHT_PLAYTEST_CRITIC_MODEL"), "{blank}");
+        let both = env(Some(" m/char "), Some("m/critic")).unwrap();
+        assert_eq!((both.character.as_str(), both.critic.as_str()), ("m/char", "m/critic"));
+    }
+
+    #[test]
+    fn plan_refuses_unknown_and_missing_fields() {
+        let mut value: Value = serde_json::from_str(PLAN_JSON).unwrap();
+        assert!(serde_json::from_value::<Plan>(value.clone()).is_ok(), "the checked-in plan carries no price or model field");
+        for field in ["prices", "character_model", "critic_model"] {
+            value[field] = json!("x");
+            assert!(serde_json::from_value::<Plan>(value.clone()).is_err(), "{field} is refused");
+            value.as_object_mut().unwrap().remove(field);
+        }
+        value.as_object_mut().unwrap().remove("worlds");
+        assert!(serde_json::from_value::<Plan>(value).is_err(), "a missing field is refused");
     }
 
     #[test]
