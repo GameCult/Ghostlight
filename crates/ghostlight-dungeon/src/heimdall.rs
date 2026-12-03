@@ -261,25 +261,10 @@ pub struct HeimdallClient {
     jwks: Arc<StdMutex<JwksCache>>,
 }
 
-/// Idunn's projection of a managed Heimdall dependency, when Heimdall is a
-/// v2-managed target (it is not, as of this cut: every v2 deploy of it has
-/// failed and it still runs as the legacy `heimdall.service`, so
-/// `runtime.rs` always passes `None` here). Not an Idunn dependency in
-/// `deployment/idunn/recipe.toml` right now, but the type stays owned here
-/// so `require_expected_heimdall_boundary` below can resume checking a
-/// discovered boundary against it the moment Heimdall returns as a managed
-/// dependency, without re-deriving this shape from scratch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HeimdallDependencyBinding {
-    pub(crate) provider_id: String,
-    pub(crate) endpoint: SocketAddr,
-}
-
 #[derive(Clone)]
 enum HeimdallBoundaryLocator {
     Odin {
         endpoint: SocketAddr,
-        expected: Option<HeimdallDependencyBinding>,
     },
     #[cfg(test)]
     Fixed(ResolvedHeimdallBoundary),
@@ -562,11 +547,7 @@ impl VerifiedSessionRefresh {
 }
 
 impl HeimdallClient {
-    pub fn from_env(
-        runtime_id: &str,
-        odin_endpoint: SocketAddr,
-        expected: Option<HeimdallDependencyBinding>,
-    ) -> anyhow::Result<Self> {
+    pub fn from_env(runtime_id: &str, odin_endpoint: SocketAddr) -> anyhow::Result<Self> {
         if runtime_id.is_empty() || runtime_id.trim() != runtime_id {
             bail!("Ghostlight runtime identity is not canonical");
         }
@@ -594,7 +575,6 @@ impl HeimdallClient {
             providers,
             boundary_locator: HeimdallBoundaryLocator::Odin {
                 endpoint: odin_endpoint,
-                expected,
             },
             runtime_id: runtime_id.into(),
             shared_secret,
@@ -1023,13 +1003,7 @@ impl HeimdallBoundaryLocator {
         operation: &str,
     ) -> anyhow::Result<ResolvedHeimdallBoundary> {
         let boundary = match self {
-            Self::Odin { endpoint, expected } => {
-                let boundary = discover_heimdall_boundary(*endpoint, runtime_id)?;
-                if let Some(expected) = expected {
-                    require_expected_heimdall_boundary(&boundary, expected)?;
-                }
-                boundary
-            }
+            Self::Odin { endpoint } => discover_heimdall_boundary(*endpoint, runtime_id)?,
             #[cfg(test)]
             Self::Fixed(boundary) => boundary.clone(),
         };
@@ -1042,16 +1016,6 @@ impl HeimdallBoundaryLocator {
         }
         Ok(boundary)
     }
-}
-
-fn require_expected_heimdall_boundary(
-    boundary: &ResolvedHeimdallBoundary,
-    expected: &HeimdallDependencyBinding,
-) -> anyhow::Result<()> {
-    if boundary.daemon_id != expected.provider_id || boundary.endpoint != expected.endpoint {
-        bail!("discovered Heimdall boundary differs from Expected");
-    }
-    Ok(())
 }
 
 fn discover_heimdall_boundary(
@@ -1610,17 +1574,6 @@ mod tests {
         assert_eq!(resolved.endpoint, "127.0.0.1:4101".parse().unwrap());
         assert_eq!(resolved.daemon_id, "yggdrasil-heimdall");
         assert_eq!(resolved.operations, vec!["heimdall.auth.begin"]);
-        let expected = HeimdallDependencyBinding {
-            provider_id: "yggdrasil-heimdall".into(),
-            endpoint: "127.0.0.1:4101".parse().unwrap(),
-        };
-        require_expected_heimdall_boundary(&resolved, &expected)
-            .expect("exact Expected Heimdall should match discovery");
-        let substitute = HeimdallDependencyBinding {
-            provider_id: "another-heimdall".into(),
-            endpoint: expected.endpoint,
-        };
-        assert!(require_expected_heimdall_boundary(&resolved, &substitute).is_err());
     }
 
     #[test]

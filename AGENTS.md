@@ -5,15 +5,17 @@
 Ghostlight is a Rust world kernel and the play daemon built on it. Models
 propose; the kernel admits or refuses. The same kernel is meant to run the
 simulation behind Aetheria's public story, a persistent cast and storylets, as
-well as Ghostlight Dungeon, the single-player DM-led client (parked at
-tag `parked/ghostlight-eve-surface`). `README.md` says
-what exists today and what does not.
+well as Ghostlight Dungeon (`crates/ghostlight-dungeon` and
+`deployment/idunn/recipe.toml`, live on `main` for the Dungeon playtest; the
+earlier Eve surface is at tag `parked/ghostlight-eve-surface`). `README.md`
+says what exists today and what does not.
 
 ## Where State Lives
 
 - Campaign state (targets, rulings, cut specs, reports, verdicts, findings,
   follow-ups) lives in the Eureka mind, not in this repo. The current campaign
-  is `ghostlight-verse`; query it through the `eureka-state` tools.
+  is `ghostlight-verse`; query it through the `huginn` CLI
+  (`EUREKA_INSTANCE=weksa`, `HUGINN_ENDPOINT=rudp://10.77.0.1:17877`).
 - `notes/ghostlight-verse-target.md` and `notes/ghostlight-verse-map.md` are the
   campaign's prose target and map. Read the map for probed body facts.
 - This repo has no state directory, no state CLI, and no evidence ledger. Do not
@@ -56,20 +58,23 @@ what exists today and what does not.
 - Kernel: `crates/ghostlight/src/`. Its vocabulary and current mechanism:
   `docs/architecture/ghostlight-world-ontology.md`. The consumer contract:
   `docs/architecture/ghostlight-world-consumer-api.md`.
-- Parked Dungeon (daemon, play table, Eve surface, browser host, Idunn recipe):
-  tag `parked/ghostlight-eve-surface`; not on main.
+- Dungeon daemon and Idunn recipe: `crates/ghostlight-dungeon/` and
+  `deployment/idunn/recipe.toml` (the earlier Eve surface is at tag
+  `parked/ghostlight-eve-surface`).
 - Persona membrane: `crates/ghostlight-persona-projection/src/lib.rs`.
-- Architecture rationale (the parked Dungeon's): `docs/architecture/ghostlight-dungeon-mvp.md`.
+- Architecture rationale (earlier Dungeon / parked Eve surface design record):
+  `docs/architecture/ghostlight-dungeon-mvp.md`.
   `notes/ghostlight-implementation-plan.md` is the historical plan of the 2026-09
   rebuild, not the current plan.
 
 ## Build, Verify, Deploy
 
-Nothing deploys from this repo: the Idunn target `ghostlight` is braked and stopped (deployment and
-lifecycle brakes engaged, unit stopped; retirement waits on
-`ghostlight-verse:follow_up:idunn-v2-target-retirement`) and no recipe exists on main. Kernel and verse tests run on Linux on Yggdrasil (the
-`ygg-verify` stopgap), not on the workstation; a Windows compile is not evidence
-about Linux, so say which host you used. Do not run `idunn up ghostlight`.
+`crates/ghostlight-dungeon` deploys to Yggdrasil from `deployment/idunn/recipe.toml`
+for the Dungeon playtest (brake release admitted in
+`ghostlight-verse:ruling:ghostlight-brake-release-granted`). Kernel, verse, and
+Dungeon tests run on Linux on Yggdrasil (the `ygg-verify` stopgap), not on the
+workstation; a Windows compile is not evidence about Linux, so say which host you
+used.
 
 For infrastructure, SSH, Idunn, Odin, or Heimdall work, consult
 `F:\Projects\gamecult-ops` before acting.

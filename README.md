@@ -2,7 +2,8 @@
 
 **Ghostlight is a world kernel: typed world state that a language model can
 propose changes to and can never write.** The valuable part is
-`crates/ghostlight`. The Dungeon game, one client of it, is parked (below).
+`crates/ghostlight`. The live Dungeon playtest daemon (`crates/ghostlight-dungeon`,
+below) is one client of it; the earlier Eve surface is parked.
 
 **The thesis.** World state is typed documents. Every change to it, and every
 narrative dependency on it, is an operation in a closed, predefined algebra.
@@ -13,9 +14,9 @@ committed. A model-as-game-master holds the world in a context window and
 drifts; here the world is a digest-chained journal that survives restarts and
 cannot be talked into contradicting itself.
 
-**Use it as a structured state backend.** Do not judge it by the parked Dungeon's
-prose. The kernel is a library; prose comes from whichever model you plug into
-its ports.
+**Use it as a structured state backend.** Do not judge it by the Dungeon playtest's
+or the earlier parked Eve surface's prose. The kernel is a library; prose comes
+from whichever model you plug into its ports.
 
 - `crates/ghostlight`: the sealed library. A consumer gets create/open
   (`WorldMailbox::open`, `create`), immutable snapshots (`snapshot`), command
@@ -71,22 +72,24 @@ advances it a number of ticks under a token cap, reporting per tick what each
 faction did and what it cost. Nothing loads AetheriaLore prose, models
 storylets, or produces episodes yet. Targets: `notes/ghostlight-verse-target.md`.
 
-## Ghostlight Dungeon (parked)
+## Ghostlight Dungeon
 
-The single-player, DM-led client and its daemon, Eve play surface and browser
-host are parked at tag `parked/ghostlight-eve-surface`. Nothing is deployed and
-nothing on main serves HTTP. The Dungeon returns when Thing 2 gives it a UI
-(follow-up `dungeon-ui-on-thing2`); the rebuild starts from the tag.
+`crates/ghostlight-dungeon` and `deployment/idunn/recipe.toml` are live on `main`
+for the Dungeon playtest: one Rust binary serving the compiled browser page,
+the Deru HTTPS API, and the Idunn/Odin CultNet runtime-presence endpoints. The
+earlier Eve surface remains at tag `parked/ghostlight-eve-surface` as history.
 
 ## Repo map
 
 | Path | What it is |
 |---|---|
 | `crates/ghostlight/` | The sealed kernel library. |
+| `crates/ghostlight-dungeon/` | The live Dungeon playtest daemon (HTTP/browser surface, Heimdall sign-in, Idunn/Odin presence). |
 | `crates/ghostlight-persona-projection/` | Membrane between structured state and a prose-only Persona. |
 | `crates/ghostlight-verse/` | The `ghostlight-verse` operator command line (`genesis`, `run`). |
+| `deployment/idunn/` | Idunn deployment recipe (`recipe.toml`) for the Dungeon playtest on Yggdrasil. |
 | `AGENTS.md` | Invariants and where things are. |
-| `docs/architecture/ghostlight-dungeon-mvp.md` | The parked Dungeon's authority architecture (design record). |
+| `docs/architecture/ghostlight-dungeon-mvp.md` | Earlier Dungeon / parked Eve surface authority architecture (design record). |
 | `notes/` | The verse campaign's target and map, the handoff pointer, local smoke notes. |
 
 `docs/public-architecture/`, `docs/articles/` and `docs/product/` are design
@@ -96,13 +99,14 @@ running machine. Pages ending in `-cut.md` or `-postmortem.md` are dated history
 
 ## Build and test
 
-Nothing deploys from this repo. Linux verification runs on Yggdrasil, not on a
-workstation:
+Dungeon deploys to Yggdrasil through Idunn from `deployment/idunn/recipe.toml`.
+Linux verification runs on Yggdrasil, not on a workstation:
 
 ```sh
 cargo build --locked --workspace
 cargo test --locked -p ghostlight-persona-projection
 cargo test --locked -p ghostlight
+cargo test --locked -p ghostlight-dungeon
 cargo test --locked -p ghostlight-verse
 ```
 

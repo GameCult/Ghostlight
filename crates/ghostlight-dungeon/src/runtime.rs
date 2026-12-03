@@ -240,7 +240,7 @@ pub(crate) async fn run(state_root_binding: Option<PathBuf>) -> anyhow::Result<(
     // Heimdall is discovered through Odin at use and is not an Idunn
     // dependency; loopback-only, non-secret-bearing, app-bound envelopes are
     // enforced regardless.
-    let heimdall = Arc::new(HeimdallClient::from_env(&runtime_id, odin_endpoint, None)?);
+    let heimdall = Arc::new(HeimdallClient::from_env(&runtime_id, odin_endpoint)?);
     require_no_runtime_custody_failure(&mut fatal_events)?;
     let mut state = AppState {
         catalog: Arc::new(Mutex::new(catalog)),
@@ -435,8 +435,7 @@ async fn runtime_readiness(state: &AppState) -> anyhow::Result<Value> {
     let mut health = canonical_readiness(state).await?;
     let opened = state.timelines.opened().await;
     let mut controller_status = "ok";
-    let mut play_status = "ok".to_owned();
-    for (id, host) in &opened {
+    for (_id, host) in &opened {
         match tokio::time::timeout(Duration::from_millis(100), host.controllers.custody_probe())
             .await
         {
@@ -446,17 +445,12 @@ async fn runtime_readiness(state: &AppState) -> anyhow::Result<Value> {
             }
             Err(_) => controller_status = "busy",
         }
-        // A retired unreadable play row is reported, not hidden.
-        if let Some(sidecar) = host.play.retired_row_sidecar() {
-            play_status = format!("a play-turn row of {id} was retired to {}", sidecar.display());
-        }
     }
     if state.timelines.shared().permits.available_permits() == 0 && controller_status == "ok" {
         controller_status = "active";
     }
     health["openTimelines"] = json!(opened.len());
     health["controllerStatus"] = Value::String(controller_status.into());
-    health["playStatus"] = Value::String(play_status);
     Ok(health)
 }
 
