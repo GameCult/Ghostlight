@@ -15075,6 +15075,46 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         task.await.unwrap();
     }
 
+    /// Focus is the outer key of the claim order: the entry the kernel refused
+    /// at the place the player is looking at is retried ahead of untried demand
+    /// elsewhere, where without a focus the untried entry goes first.
+    #[tokio::test]
+    async fn a_refused_entry_in_focus_goes_ahead_of_untried_demand_out_of_focus() {
+        let (_directory, mailbox, task, _commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let good = shed_on_the_named_road(vec![
+            ("The Unwalked Road", roads[0]),
+            ("The Far Road", roads[1]),
+        ]);
+        let port = Arc::new(SweepPort::new(move |call, request| {
+            if call == 0 || wire_of(request).contains(REFUSAL_TURN) {
+                refused_round(call)
+            } else {
+                good(call, request)
+            }
+        }));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let first = runner.sweep(pool(2), 1, &Focus::default()).await.unwrap();
+        assert_eq!((first.started, first.rejected), (1, 1));
+        let order = crate::elaboration::claim_order(&mailbox.snapshot().await.unwrap(), &Focus::default());
+        let tried = if boundary_at(roads[0])(&order[0]) { roads[0] } else { roads[1] };
+        let focus = Focus { places: vec![tried], nodes: Vec::new() };
+        let second = runner.sweep(pool(2), 1, &focus).await.unwrap();
+        assert_eq!(
+            (second.started, second.rejected, second.committed),
+            (1, 1, 0),
+            "the tried entry at the focus was retried, not the untried one elsewhere: {second:?}"
+        );
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
     /// A patch the resolver admits but that leaves its boundary standing is
     /// refused with no site. The session is repaired like any refusal, and the
     /// repair turn says what the answer needs; it does not fail the session.

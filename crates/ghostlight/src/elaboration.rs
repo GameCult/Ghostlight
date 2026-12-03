@@ -793,7 +793,7 @@ impl ElaborationRunner {
             &in_flight,
             focus,
         )?;
-        let entries = self.fair_claims(entries, &in_flight).await?;
+        let entries = self.fair_claims(entries, &in_flight, &snapshot, focus).await?;
         report.claimed = entries.len();
         let snapshot = Arc::new(snapshot);
         // Raised by a session before it releases its permit, so the sweep sees
@@ -861,20 +861,28 @@ impl ElaborationRunner {
         quarantine.map_or(Ok(report), Err)
     }
 
-    /// The claim set in the order a bounded sweep should spend on it. An entry
-    /// no session has touched goes before one a session already tried, so an
-    /// entry the kernel refused is not retried ahead of untried demand; the
-    /// tried ones follow least recently stored first, so they rotate. An entry
-    /// whose stored session ended without a patch is a fixed point that runs no
-    /// inference, and it takes no slot.
+    /// The claim set in the order a bounded sweep should spend on it. Focus is
+    /// the outer key: demand at a focus place goes before the rest, so a tried
+    /// entry the player is looking at is not parked behind untried demand
+    /// elsewhere. Inside each band an entry no session has touched goes before
+    /// one a session already tried, so an entry the kernel refused is not
+    /// retried ahead of untried demand; the tried ones follow least recently
+    /// stored first, so they rotate. An entry whose stored session ended
+    /// without a patch is a fixed point that runs no inference, and it takes no
+    /// slot.
     async fn fair_claims(
         &self,
         entries: Vec<(CommandId, ElaboratorSession)>,
         in_flight: &[(CommandId, ElaboratorSession)],
+        snapshot: &WorldSnapshot,
+        focus: &Focus,
     ) -> Result<Vec<(CommandId, ElaboratorSession)>, ControllerError> {
-        let mut untried = Vec::new();
-        let mut tried: Vec<((CommandId, ElaboratorSession), usize)> = Vec::new();
+        // Band 0 is the focus; each band holds its untried and its tried.
+        type Tried = Vec<((CommandId, ElaboratorSession), usize)>;
+        let mut bands: [(Vec<(CommandId, ElaboratorSession)>, Tried); 2] = Default::default();
         for entry in entries {
+            let band = usize::from(!entry_in_focus(snapshot, focus, &entry.1));
+            let (untried, tried) = &mut bands[band];
             if let Some(position) = in_flight.iter().position(|(id, _)| *id == entry.0) {
                 tried.push((entry, position));
                 continue;
@@ -890,9 +898,13 @@ impl ElaborationRunner {
                 _ => tried.push((entry, usize::MAX)),
             }
         }
-        tried.sort_by_key(|(_, position)| *position);
-        untried.extend(tried.into_iter().map(|(entry, _)| entry));
-        Ok(untried)
+        let mut ordered = Vec::new();
+        for (mut untried, mut tried) in bands {
+            tried.sort_by_key(|(_, position)| *position);
+            untried.extend(tried.into_iter().map(|(entry, _)| entry));
+            ordered.append(&mut untried);
+        }
+        Ok(ordered)
     }
 
     /// The first entry of one jurisdiction's claim set, stepped: what a sweep
@@ -998,9 +1010,8 @@ fn demand_entries(
             }
         }
     }
-    let (focused, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(_, session)| {
-        answer_place(snapshot, &session.answer).is_some_and(|place| in_focus(snapshot, focus, place))
-    });
+    let (focused, rest): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|(_, session)| entry_in_focus(snapshot, focus, session));
     Ok(focused.into_iter().chain(rest).collect())
 }
 
@@ -1031,6 +1042,11 @@ fn answer_place(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Option<Entity
             | CausalBoundary::IndividuationRequired { population: subject, .. },
         ) => subject_place(*subject),
     }
+}
+
+/// Whether the demand an entry answers sits at a focus place.
+fn entry_in_focus(snapshot: &WorldSnapshot, focus: &Focus, session: &ElaboratorSession) -> bool {
+    answer_place(snapshot, &session.answer).is_some_and(|place| in_focus(snapshot, focus, place))
 }
 
 /// A place is in focus when it is a focus place, inside one, or one open route
