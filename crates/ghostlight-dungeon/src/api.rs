@@ -812,7 +812,6 @@ async fn auth_logout(headers: HeaderMap, State(state): State<AppState>) -> Respo
 mod tests {
     use super::*;
     use crate::{
-        app_session::AppSessionOwner,
         begin::tests::{Rig, author, deferred_rig, eventually, one_vault, principal, rig},
         heimdall::{
             AccountSummary, AuthBeginReceipt, AuthCompletionReceipt, AuthNavigation, AuthProvider,
@@ -953,41 +952,16 @@ mod tests {
     }
 
     async fn app_over(rig: Rig, accounts: &[&str]) -> App {
-        let key = rig.directory.path().join("session.key");
-        std::fs::write(&key, [17_u8; 32]).unwrap();
-        let mut sessions =
-            AppSessionOwner::open(rig.directory.path().join("service/app-sessions-v2.cc"), &key)
-                .unwrap();
-        let cookies = accounts
-            .iter()
-            .enumerate()
-            .map(|(index, account)| {
-                sessions
-                    .create_session(VerifiedSessionAdmission::fixture(
-                        *account,
-                        format!("heimdall-session-{index}"),
-                        1,
-                        Utc::now() + chrono::Duration::hours(1),
-                        Utc::now() + chrono::Duration::days(1),
-                        "fixture-refresh",
-                    ))
-                    .unwrap()
-            })
-            .collect();
         let heimdall = Arc::new(FakeHeimdall::default());
-        let (fatal, fatal_events) = tokio::sync::mpsc::unbounded_channel();
-        let state = AppState {
-            catalog: rig.catalog.clone(),
-            timelines: rig.timelines.clone(),
-            vaults: one_vault(),
-            scale: rig.scale.clone(),
-            sessions: Arc::new(Mutex::new(sessions)),
-            heimdall: heimdall.clone(),
-            auth: Arc::default(),
-            runtime_id: "ghostlight-test".into(),
-            runtime_health: None,
-            fatal,
-        };
+        let (state, cookies, fatal_events) = crate::test_support::assemble(
+            rig.directory.path(),
+            rig.catalog.clone(),
+            rig.timelines.clone(),
+            rig.scale.clone(),
+            one_vault(),
+            heimdall.clone(),
+            accounts,
+        );
         App {
             router: service_router(state.clone()),
             state,

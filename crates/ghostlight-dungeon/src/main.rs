@@ -7,11 +7,15 @@ mod heimdall;
 mod idunn_health;
 mod invite;
 mod page;
+#[cfg(test)]
+mod playtest;
 mod play;
 mod run_ahead;
 mod runtime;
 mod session_refresh;
 mod state_layout;
+#[cfg(test)]
+mod test_support;
 mod timelines;
 mod turn_log;
 mod vaults;
