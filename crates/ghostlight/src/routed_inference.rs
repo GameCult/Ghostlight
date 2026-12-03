@@ -6,7 +6,6 @@
 
 use super::controllers::{
     InferenceFault, InferenceOutput, InferencePort, InferenceRequest, PreparedInference,
-    ToolResultOracle,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -65,12 +64,6 @@ impl InferencePort for RoutedInferencePort {
             None => Err(InferenceFault::integrity_violation(
                 "no configured inference backend claims the requested model",
             )),
-        }
-    }
-
-    fn lend_tool_results(&self, prepared: &PreparedInference, oracle: Box<dyn ToolResultOracle>) {
-        if let Some(port) = self.route(&prepared.invocation.request.model) {
-            port.lend_tool_results(prepared, oracle);
         }
     }
 }

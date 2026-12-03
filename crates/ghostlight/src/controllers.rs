@@ -426,36 +426,11 @@ pub(super) fn tool_name_is_valid(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-/// One lane's own answer to "what does this tool call return", lent to the
-/// inference port for exactly one query. A port that runs the tool loop needs a
-/// real result before the model will take another turn, and the only correct
-/// result is the one the lane's evaluator will recompute when it re-derives the
-/// finished round from `completed`. So this is not a second implementation: it
-/// is the same fold, over the calls made so far, into fresh state. A port that
-/// computed its own answer would put a string in front of the model that no
-/// durable evidence records and no check can catch.
-pub trait ToolResultOracle: Send {
-    /// The lane's remaining round budget, lowered to a transport's turn cap so
-    /// one query cannot exceed what the evaluator would have allowed.
-    fn remaining_rounds(&self) -> u32;
-
-    /// The next call in this query. Errors are the lane's own hard contract
-    /// errors; the port aborts the query rather than inventing a string.
-    fn answer(&mut self, name: &str, arguments: &str) -> Result<String, ControllerError>;
-}
-
 #[async_trait]
 pub trait InferencePort: Send + Sync {
     fn prepare(&self, request: InferenceRequest) -> Result<PreparedInference, InferenceFault>;
 
     async fn infer(&self, request: PreparedInference) -> Result<InferenceOutput, InferenceFault>;
-
-    /// Lends a lane's tool-result owner to the port for one query, keyed by the
-    /// prepared request's own id. The default ignores it: the connector returns
-    /// tool calls inert and the evaluator computes every result at
-    /// re-derivation, so only a port that runs the tool loop needs one.
-    fn lend_tool_results(&self, _prepared: &PreparedInference, _oracle: Box<dyn ToolResultOracle>) {
-    }
 }
 
 /// Wraps any `InferencePort` and appends every prepared request and its output
@@ -551,10 +526,6 @@ impl InferencePort for TracingInferencePort {
             let _ = file.write_all(text.as_bytes());
         }
         result
-    }
-
-    fn lend_tool_results(&self, prepared: &PreparedInference, oracle: Box<dyn ToolResultOracle>) {
-        self.inner.lend_tool_results(prepared, oracle);
     }
 }
 
@@ -3510,10 +3481,6 @@ impl ControllerRunner {
             };
             self.ensure_scope_unchanged(&opportunity).await?;
             let model = invocation.invocation.request.model.clone();
-            self.inference.lend_tool_results(
-                &invocation,
-                Box::new(OperationalOracle::new(&granted, &completed)),
-            );
             let output = match self.infer(invocation).await {
                 Ok(output) => output,
                 Err(error) => match inference_pending_reason(&error) {
@@ -3852,10 +3819,6 @@ impl ControllerRunner {
                 ));
             };
             let model = invocation.invocation.request.model.clone();
-            self.inference.lend_tool_results(
-                &invocation,
-                Box::new(GroupedOracle::new(&constituents, &completed)),
-            );
             let output = match self.infer(invocation).await {
                 Ok(output) => output,
                 Err(error) => match inference_pending_reason(&error) {
@@ -4307,10 +4270,6 @@ impl ControllerRunner {
                 ));
             };
             let model = invocation.invocation.request.model.clone();
-            self.inference.lend_tool_results(
-                &invocation,
-                Box::new(InterpreterOracle::new(&turn, &completed)),
-            );
             let output = match self.infer(invocation).await {
                 Ok(output) => output,
                 Err(error) => match inference_pending_reason(&error) {
@@ -6273,46 +6232,6 @@ pub(super) fn interpreter_tool_result(
     }
 }
 
-/// Replays every completed round's calls into fresh state, then answers this
-/// query's calls in order. Construction is the replay: after it, `answer` is
-/// exactly the evaluator's next step.
-pub(super) struct InterpreterOracle {
-    source: PersonaTurn,
-    fold: InterpreterFold,
-    remaining: u32,
-}
-
-impl InterpreterOracle {
-    pub(super) fn new(source: &PersonaTurn, completed: &[InferenceOutput]) -> Self {
-        let mut fold = InterpreterFold::new(source.clone());
-        for output in completed {
-            for event in &output.events {
-                if let InferenceEvent::ToolCall {
-                    name, arguments, ..
-                } = event
-                {
-                    let _ = interpreter_tool_result(&mut fold, name, arguments);
-                }
-            }
-        }
-        Self {
-            source: source.clone(),
-            fold,
-            remaining: TOOL_STEP_BUDGET.saturating_sub(completed.len()) as u32,
-        }
-    }
-}
-
-impl ToolResultOracle for InterpreterOracle {
-    fn remaining_rounds(&self) -> u32 {
-        self.remaining
-    }
-
-    fn answer(&mut self, name: &str, arguments: &str) -> Result<String, ControllerError> {
-        Ok(interpreter_tool_result(&mut self.fold, name, arguments))
-    }
-}
-
 fn evaluate_interpreter_loop(
     source: &PersonaTurn,
     prompt: &str,
@@ -6599,45 +6518,6 @@ pub(super) fn grouped_tool_result(
     })
 }
 
-/// The grouped lane's replay-then-answer oracle. Same shape as the
-/// interpreter's, over `CELL_TOOL_STEP_BUDGET`.
-pub(super) struct GroupedOracle {
-    constituents: Vec<ConstituentWork>,
-    fold: GroupedFold,
-    remaining: u32,
-}
-
-impl GroupedOracle {
-    pub(super) fn new(constituents: &[ConstituentWork], completed: &[InferenceOutput]) -> Self {
-        let mut fold = GroupedFold::new();
-        for output in completed {
-            for event in &output.events {
-                if let InferenceEvent::ToolCall {
-                    name, arguments, ..
-                } = event
-                {
-                    let _ = grouped_tool_result(constituents, &mut fold, name, arguments);
-                }
-            }
-        }
-        Self {
-            constituents: constituents.to_vec(),
-            fold,
-            remaining: CELL_TOOL_STEP_BUDGET.saturating_sub(completed.len()) as u32,
-        }
-    }
-}
-
-impl ToolResultOracle for GroupedOracle {
-    fn remaining_rounds(&self) -> u32 {
-        self.remaining
-    }
-
-    fn answer(&mut self, name: &str, arguments: &str) -> Result<String, ControllerError> {
-        grouped_tool_result(&self.constituents, &mut self.fold, name, arguments)
-    }
-}
-
 fn evaluate_grouped_loop(
     prompt: &str,
     constituents: &[ConstituentWork],
@@ -6887,48 +6767,6 @@ pub(super) fn operational_tool_result(
             "unavailable tool recorded as a need".into()
         }
     })
-}
-
-/// The operational lane's replay-then-answer oracle. `begin_round` runs at
-/// every replayed round boundary and once more after the replay, so the live
-/// query's first call sees `terminal_choice: None` exactly as round *n* does.
-pub(super) struct OperationalOracle {
-    granted: Vec<AffordanceSnapshot>,
-    fold: OperationalFold,
-    remaining: u32,
-}
-
-impl OperationalOracle {
-    pub(super) fn new(granted: &[AffordanceSnapshot], completed: &[InferenceOutput]) -> Self {
-        let mut fold = OperationalFold::new();
-        for output in completed {
-            fold.begin_round();
-            for event in &output.events {
-                if let InferenceEvent::ToolCall {
-                    name, arguments, ..
-                } = event
-                {
-                    let _ = operational_tool_result(granted, &mut fold, name, arguments);
-                }
-            }
-        }
-        fold.begin_round();
-        Self {
-            granted: granted.to_vec(),
-            fold,
-            remaining: TOOL_STEP_BUDGET.saturating_sub(completed.len()) as u32,
-        }
-    }
-}
-
-impl ToolResultOracle for OperationalOracle {
-    fn remaining_rounds(&self) -> u32 {
-        self.remaining
-    }
-
-    fn answer(&mut self, name: &str, arguments: &str) -> Result<String, ControllerError> {
-        operational_tool_result(&self.granted, &mut self.fold, name, arguments)
-    }
 }
 
 fn evaluate_operational_loop(
@@ -11367,40 +11205,6 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         )
     }
 
-    /// A tool-call event as the SDK port would report one.
-    fn oracle_call(call_id: &str, name: &str, arguments: &str) -> InferenceEvent {
-        InferenceEvent::ToolCall {
-            call_id: call_id.into(),
-            name: name.into(),
-            arguments: arguments.into(),
-        }
-    }
-
-    fn oracle_round(calls: &[(&str, &str, &str)], receipt: &str) -> InferenceOutput {
-        InferenceOutput {
-            events: calls
-                .iter()
-                .map(|(id, name, arguments)| oracle_call(id, name, arguments))
-                .collect(),
-            receipt_digest: format!("sha256:{receipt}"),
-            usage: None,
-        }
-    }
-
-    fn tool_results(conversation: &[InputItem]) -> Vec<String> {
-        conversation
-            .iter()
-            .filter_map(|item| match item {
-                InputItem::ToolResult { output, .. } => Some(output.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// A quote the kernel would refuse as speech is a translation gap at
-    /// capture, never an infrastructure fault at invocation: on the second SDK
-    /// road run a mis-spanned utterance failed the canonical-text rule inside
-
     /// The display tool is `speak`'s twin, and both take a turn's address as
     /// spans: an utterance split by narration is cited span by span and joins
     /// in prose order; several visible acts join into one display; a span
@@ -11514,147 +11318,6 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let captured = &report.proposals()[0];
         assert_eq!(captured.source().verbatim(), "The rain has teeth tonight.");
         assert_eq!(captured.source().start_byte(), source.find("The rain").unwrap());
-    }
-
-    /// Spec test 1, interpreter lane. The string the oracle hands the model is
-    /// the string the evaluator recomputes for the same call, in order.
-    #[test]
-    fn the_interpreter_oracle_answers_what_its_evaluator_recomputes() {
-        let opportunity = fixture_opportunity(ControllerMode::NarrativePersona);
-        let source = "I say, \"The rain has teeth tonight.\"";
-        let turn = fixture_persona_turn(&opportunity, source);
-        let speech = "The rain has teeth tonight.";
-        let span = json!({ "source_quote": speech }).to_string();
-        let calls: Vec<(&str, &str, &str)> = vec![
-            ("call-0", INTERPRETER_SPEAK_TOOL, span.as_str()),
-            // The same words a second time: an overlap, so the fold's
-            // ambiguity path is exercised.
-            ("call-1", INTERPRETER_SPEAK_TOOL, span.as_str()),
-            ("call-2", INTERPRETER_RECORD_GAP_TOOL, "not json at all"),
-            ("call-3", "speek", "{}"),
-        ];
-        let mut oracle = InterpreterOracle::new(&turn, &[]);
-        let answers: Vec<String> = calls
-            .iter()
-            .map(|(_, name, arguments)| oracle.answer(name, arguments).unwrap())
-            .collect();
-        let output = oracle_round(&calls, "interpreter-oracle");
-        let InterpreterLoopEvaluation::Continue { conversation } =
-            evaluate_interpreter_loop(&turn, "Translate the prose.", &[output]).unwrap()
-        else {
-            panic!("a non-terminal interpreter round finalized")
-        };
-        assert_eq!(answers, tool_results(&conversation));
-    }
-
-    /// Spec test 1, operational lane, plus spec test 2's replay: an oracle
-    /// seeded from a completed round continues the same fold, and its
-    /// `terminal_choice` resets at the round boundary while `needs` does not.
-    #[test]
-    fn the_operational_oracle_answers_what_its_evaluator_recomputes() {
-        let opportunity = fixture_opportunity(ControllerMode::OperationalAgent);
-        let granted = vec![speak_snapshot(opportunity.affordance_ids[0])];
-        let speak = granted[0].entry.kind.0.clone();
-        let first: Vec<(&str, &str, &str)> = vec![
-            ("call-0", RECORD_NEED_TOOL, r#"{"detail":"no route"}"#),
-            ("call-1", RECORD_NEED_TOOL, "not json at all"),
-            // A granted tool whose arguments do not decode: a need, not a
-            // terminal choice, so the round stays open.
-            ("call-2", speak.as_str(), "not json at all"),
-            ("call-3", "speek", "{}"),
-        ];
-        let mut oracle = OperationalOracle::new(&granted, &[]);
-        let answers: Vec<String> = first
-            .iter()
-            .map(|(_, name, arguments)| oracle.answer(name, arguments).unwrap())
-            .collect();
-        let round_zero = oracle_round(&first, "operational-oracle");
-        let OperationalLoopEvaluation::Continue { conversation } =
-            evaluate_operational_loop("Hold the bridge.", &granted, &[round_zero.clone()]).unwrap()
-        else {
-            panic!("a non-terminal operational round finalized")
-        };
-        assert_eq!(answers, tool_results(&conversation));
-
-        // Round one, from an oracle constructed over round zero.
-        let second: Vec<(&str, &str, &str)> = vec![
-            ("call-4", RECORD_NEED_TOOL, r#"{"detail":"still no route"}"#),
-            ("call-5", "speek", "{}"),
-        ];
-        let mut resumed = OperationalOracle::new(&granted, &[round_zero.clone()]);
-        let resumed_answers: Vec<String> = second
-            .iter()
-            .map(|(_, name, arguments)| resumed.answer(name, arguments).unwrap())
-            .collect();
-        let round_one = oracle_round(&second, "operational-oracle-one");
-        let OperationalLoopEvaluation::Continue { conversation } =
-            evaluate_operational_loop("Hold the bridge.", &granted, &[round_zero, round_one])
-                .unwrap()
-        else {
-            panic!("a non-terminal operational round finalized")
-        };
-        assert_eq!(
-            resumed_answers,
-            tool_results(&conversation)[first.len()..].to_vec()
-        );
-
-        // The one string a terminal choice owns, and the one the lane has no
-        // string for at all.
-        let mut terminal = OperationalOracle::new(&granted, &[]);
-        let speech = json!({ "text": "Hold the bridge." }).to_string();
-        assert_eq!(
-            terminal.answer(&speak, &speech).unwrap(),
-            "invocation captured"
-        );
-        assert_eq!(
-            terminal.answer(&speak, &speech).unwrap(),
-            "one terminal choice is already captured"
-        );
-        assert!(matches!(
-            terminal.answer(FINISH_WITHOUT_PROPOSAL_TOOL, "{}"),
-            Err(ControllerError::ProviderContract { .. })
-        ));
-    }
-
-    /// Spec test 1, grouped lane. Two handles, and a tool that names none.
-    #[test]
-    fn the_grouped_oracle_answers_what_its_evaluator_recomputes() {
-        let opportunity = fixture_opportunity(ControllerMode::OperationalAgent);
-        let constituents = vec![
-            ConstituentWork {
-                subject: opportunity.scope.subject_id,
-                opportunity: opportunity.clone(),
-                granted: vec![speak_snapshot(opportunity.affordance_ids[0])],
-                command_id: CommandId::new(),
-            },
-            ConstituentWork {
-                subject: opportunity.scope.subject_id,
-                opportunity: opportunity.clone(),
-                granted: vec![speak_snapshot(opportunity.affordance_ids[0])],
-                command_id: CommandId::new(),
-            },
-        ];
-        let speak = constituents[0].granted[0].entry.kind.0.clone();
-        let handle_one = format!("c0__{speak}");
-        let calls: Vec<(&str, &str, &str)> = vec![
-            ("call-0", "c99__carry", "{}"),
-            ("call-1", "c0__record_need", r#"{"detail":"no route"}"#),
-            ("call-2", "c1__record_need", "not json at all"),
-            ("call-3", handle_one.as_str(), "not json at all"),
-            ("call-4", "c1__notgranted", "{}"),
-        ];
-        let mut oracle = GroupedOracle::new(&constituents, &[]);
-        let answers: Vec<String> = calls
-            .iter()
-            .map(|(_, name, arguments)| oracle.answer(name, arguments).unwrap())
-            .collect();
-        let output = oracle_round(&calls, "grouped-oracle");
-        let GroupedLoopEvaluation::Continue { conversation } =
-            evaluate_grouped_loop("Decide together.", &constituents, &[output]).unwrap()
-        else {
-            panic!("a non-terminal grouped round finalized")
-        };
-        assert_eq!(answers, tool_results(&conversation));
     }
 
     /// Spec test 4, and the reachable half of spec test 3: two ports that
@@ -11809,251 +11472,12 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         );
     }
 
-    /// A tool argument long enough that nothing on either path can be carrying
-    /// it in a fixed buffer, and shaped so it cannot decode for any lane.
-    fn oversized_arguments() -> String {
-        format!("{{\"detail\":\"{}\"", "\u{e9}bris ".repeat(4_096))
-    }
-
-    /// Soul, interpreter lane. Every adversarial call the transport can carry —
-    /// a decode failure, a duplicate state-changing call, an unknown tool name,
-    /// and an argument far past any plausible buffer — is answered by the oracle
-    /// with exactly the string the evaluator recomputes for the same transcript,
-    /// call for call and in order.
-    #[test]
-    fn soul_the_interpreter_oracle_equals_its_evaluator_under_adversarial_calls() {
-        let opportunity = fixture_opportunity(ControllerMode::NarrativePersona);
-        let source = "I say, \"The rain has teeth tonight.\"";
-        let turn = fixture_persona_turn(&opportunity, source);
-        let speech = "The rain has teeth tonight.";
-        let span = json!({ "source_quote": speech }).to_string();
-        // A quote the prose does not contain: the capture is refused as a gap,
-        // which is a real answer and not a decode failure.
-        let past_end = json!({ "source_quote": "The rain has no teeth." }).to_string();
-        let oversized = oversized_arguments();
-        let calls: Vec<(&str, &str, &str)> = vec![
-            ("call-0", INTERPRETER_SPEAK_TOOL, span.as_str()),
-            // The duplicate: the same span is already captured, so this one
-            // is an overlap gap under a different string.
-            ("call-1", INTERPRETER_SPEAK_TOOL, span.as_str()),
-            ("call-2", INTERPRETER_SPEAK_TOOL, past_end.as_str()),
-            ("call-3", INTERPRETER_RECORD_GAP_TOOL, "not json at all"),
-            ("call-4", INTERPRETER_RECORD_GAP_TOOL, oversized.as_str()),
-            ("call-5", "speek", "{}"),
-            ("call-6", INTERPRETER_SPEAK_TOOL, "{\"source_quote\":7}"),
-        ];
-        let mut oracle = InterpreterOracle::new(&turn, &[]);
-        assert_eq!(oracle.remaining_rounds() as usize, TOOL_STEP_BUDGET);
-        let answers: Vec<String> = calls
-            .iter()
-            .map(|(_, name, arguments)| oracle.answer(name, arguments).unwrap())
-            .collect();
-        let output = oracle_round(&calls, "soul-interpreter");
-        let InterpreterLoopEvaluation::Continue { conversation } =
-            evaluate_interpreter_loop(&turn, "Translate the prose.", &[output.clone()]).unwrap()
-        else {
-            panic!("a non-terminal interpreter round finalized")
-        };
-        assert_eq!(answers, tool_results(&conversation));
-
-        // Terminality and the remaining budget agree: the evaluator still has
-        // rounds left, and the oracle seeded from the same evidence reports
-        // exactly the rounds the evaluator would still allow.
-        let seeded = InterpreterOracle::new(&turn, &[output.clone()]);
-        assert_eq!(seeded.remaining_rounds() as usize, TOOL_STEP_BUDGET - 1);
-
-        // The one call the evaluator treats as terminal is terminal for the
-        // oracle's budget too: a round carrying it finalizes.
-        let finishing = vec![("call-7", FINISH_INTERPRETATION_TOOL, "{}")];
-        let InterpreterLoopEvaluation::Complete { .. } = evaluate_interpreter_loop(
-            &turn,
-            "Translate the prose.",
-            &[output, oracle_round(&finishing, "soul-interpreter-end")],
-        )
-        .unwrap() else {
-            panic!("a finished interpretation stayed open")
-        };
-    }
-
-    /// Soul, operational lane. The lane's one round-local reset is the only
-    /// thing the oracle could get wrong, so it is checked in both directions:
-    /// a duplicate terminal inside one round is a gap, the same call opening a
-    /// fresh round is a capture, and the transcript the oracle refuses is the
-    /// transcript the evaluator refuses.
-    #[test]
-    fn soul_the_operational_oracle_equals_its_evaluator_under_adversarial_calls() {
-        let opportunity = fixture_opportunity(ControllerMode::OperationalAgent);
-        let granted = vec![speak_snapshot(opportunity.affordance_ids[0])];
-        let speak = granted[0].entry.kind.0.clone();
-        let oversized = oversized_arguments();
-        let calls: Vec<(&str, &str, &str)> = vec![
-            ("call-0", RECORD_NEED_TOOL, r#"{"detail":"no route"}"#),
-            ("call-1", RECORD_NEED_TOOL, "not json at all"),
-            ("call-2", RECORD_NEED_TOOL, oversized.as_str()),
-            // A granted tool whose arguments do not decode is a need, so the
-            // round is still open after it.
-            ("call-3", speak.as_str(), "not json at all"),
-            ("call-4", "speek", "{}"),
-        ];
-        let mut oracle = OperationalOracle::new(&granted, &[]);
-        assert_eq!(oracle.remaining_rounds() as usize, TOOL_STEP_BUDGET);
-        let answers: Vec<String> = calls
-            .iter()
-            .map(|(_, name, arguments)| oracle.answer(name, arguments).unwrap())
-            .collect();
-        let round_zero = oracle_round(&calls, "soul-operational");
-        let OperationalLoopEvaluation::Continue { conversation } =
-            evaluate_operational_loop("Hold the bridge.", &granted, &[round_zero.clone()]).unwrap()
-        else {
-            panic!("a non-terminal operational round finalized")
-        };
-        assert_eq!(answers, tool_results(&conversation));
-
-        // The duplicate terminal, and the same call in a new round. One fold,
-        // two round boundaries, two different strings.
-        let speech = json!({ "text": "Hold the bridge." }).to_string();
-        let mut inside = OperationalOracle::new(&granted, &[]);
-        assert_eq!(
-            inside.answer(&speak, &speech).unwrap(),
-            "invocation captured"
-        );
-        assert_eq!(
-            inside.answer(&speak, &speech).unwrap(),
-            "one terminal choice is already captured"
-        );
-        let terminal_round =
-            oracle_round(&[("call-5", speak.as_str(), speech.as_str())], "soul-op-t");
-        let mut across =
-            OperationalOracle::new(&granted, &[round_zero.clone(), terminal_round.clone()]);
-        assert_eq!(
-            across.answer(&speak, &speech).unwrap(),
-            "invocation captured",
-            "the round boundary did not clear the terminal choice"
-        );
-        assert_eq!(across.remaining_rounds() as usize, TOOL_STEP_BUDGET - 2);
-
-        // A call after a terminal that contradicts it: the oracle refuses, and
-        // so does the evaluator re-deriving the same transcript. The port's
-        // abort therefore fires on exactly the transcripts re-derivation would
-        // have hard-errored on.
-        let mut contradicted = OperationalOracle::new(&granted, &[]);
-        contradicted.answer(&speak, &speech).unwrap();
-        assert!(matches!(
-            contradicted.answer(FINISH_WITHOUT_PROPOSAL_TOOL, "{}"),
-            Err(ControllerError::ProviderContract { .. })
-        ));
-        let contradicting_round = oracle_round(
-            &[
-                ("call-6", speak.as_str(), speech.as_str()),
-                ("call-7", FINISH_WITHOUT_PROPOSAL_TOOL, "{}"),
-            ],
-            "soul-op-contradiction",
-        );
-        assert!(matches!(
-            evaluate_operational_loop("Hold the bridge.", &granted, &[contradicting_round]),
-            Err(ControllerError::ProviderContract { .. })
-        ));
-    }
-
-    /// Soul, grouped lane. Two handles, so a terminal for one leaves the round
-    /// open and the whole adversarial sequence — including a call after that
-    /// handle's terminal — stays observable through the evaluator's own
-    /// conversation.
-    #[test]
-    fn soul_the_grouped_oracle_equals_its_evaluator_under_adversarial_calls() {
-        let opportunity = fixture_opportunity(ControllerMode::OperationalAgent);
-        let constituents = vec![
-            ConstituentWork {
-                subject: opportunity.scope.subject_id,
-                opportunity: opportunity.clone(),
-                granted: vec![speak_snapshot(opportunity.affordance_ids[0])],
-                command_id: CommandId::new(),
-            },
-            ConstituentWork {
-                subject: opportunity.scope.subject_id,
-                opportunity: opportunity.clone(),
-                granted: vec![speak_snapshot(opportunity.affordance_ids[0])],
-                command_id: CommandId::new(),
-            },
-        ];
-        let speak = constituents[0].granted[0].entry.kind.0.clone();
-        let handle_zero = format!("c0__{speak}");
-        let speech = json!({ "text": "Hold the bridge." }).to_string();
-        let oversized = oversized_arguments();
-        let calls: Vec<(&str, &str, &str)> = vec![
-            ("call-0", "c99__carry", "{}"),
-            ("call-1", "c0__record_need", r#"{"detail":"no route"}"#),
-            ("call-2", "c1__record_need", "not json at all"),
-            ("call-3", "c1__record_need", oversized.as_str()),
-            // Handle zero takes its terminal, then keeps calling.
-            ("call-4", handle_zero.as_str(), speech.as_str()),
-            ("call-5", handle_zero.as_str(), speech.as_str()),
-            ("call-6", "c0__finish_without_proposal", "{}"),
-            ("call-7", "c1__notgranted", "{}"),
-        ];
-        let mut oracle = GroupedOracle::new(&constituents, &[]);
-        assert_eq!(oracle.remaining_rounds() as usize, CELL_TOOL_STEP_BUDGET);
-        // The one call with no answer at all, taken on a throwaway oracle so
-        // the ordered comparison below is not disturbed.
-        let mut refusing = GroupedOracle::new(&constituents, &[]);
-        for (_, name, arguments) in &calls[..6] {
-            refusing.answer(name, arguments).unwrap();
-        }
-        assert!(matches!(
-            refusing.answer("c0__finish_without_proposal", "{}"),
-            Err(ControllerError::ProviderContract { .. })
-        ));
-        let open: Vec<(&str, &str, &str)> = calls
-            .iter()
-            .filter(|(id, _, _)| *id != "call-6")
-            .copied()
-            .collect();
-        let answers: Vec<String> = open
-            .iter()
-            .map(|(_, name, arguments)| oracle.answer(name, arguments).unwrap())
-            .collect();
-        let round_zero = oracle_round(&open, "soul-grouped");
-        let GroupedLoopEvaluation::Continue { conversation } =
-            evaluate_grouped_loop("Decide together.", &constituents, &[round_zero.clone()])
-                .unwrap()
-        else {
-            panic!("a grouped round with one handle still open finalized")
-        };
-        assert_eq!(answers, tool_results(&conversation));
-
-        // And the evaluator refuses the transcript the oracle refuses.
-        let contradicting = oracle_round(
-            &[
-                ("call-8", handle_zero.as_str(), speech.as_str()),
-                ("call-9", "c0__finish_without_proposal", "{}"),
-            ],
-            "soul-grouped-contradiction",
-        );
-        assert!(matches!(
-            evaluate_grouped_loop("Decide together.", &constituents, &[contradicting]),
-            Err(ControllerError::ProviderContract { .. })
-        ));
-
-        // Seeding: the fold carries across rounds and the budget shrinks with
-        // it, so `maxTurns` can never exceed what the evaluator would allow.
-        let seeded = GroupedOracle::new(&constituents, &[round_zero.clone(), round_zero]);
-        assert_eq!(
-            seeded.remaining_rounds() as usize,
-            CELL_TOOL_STEP_BUDGET - 2
-        );
-    }
-
-    /// Soul: the arguments the SDK path can hand an evaluator are the stripped
-    /// ones the SDK's own validation produced, and the connector path refuses
-    /// what that validation quietly admits. Both strings are recorded here so
-    /// the divergence is a fact rather than a guess (see the sidecar's
-    /// `soul-zod-liability.test.ts` for the other half of the chain).
+    /// Operational tool calls with unknown properties are recorded as needs.
     #[test]
     fn soul_a_property_outside_the_schema_is_a_need_on_the_connector_path() {
         let opportunity = fixture_opportunity(ControllerMode::OperationalAgent);
         let granted = vec![speak_snapshot(opportunity.affordance_ids[0])];
         let mut fold = OperationalFold::new();
-        // What a model writes, and what the connector's decoder does with it.
         assert_eq!(
             operational_tool_result(
                 &granted,
@@ -12064,7 +11488,6 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             .unwrap(),
             "arguments recorded as a need",
         );
-        // What the SDK's validation hands the oracle for the same call.
         assert_eq!(
             operational_tool_result(
                 &granted,

@@ -16,7 +16,6 @@ type Script = Vec<Result<InferenceOutput, InferenceFault>>;
 struct ScriptedPort {
     replies: Mutex<VecDeque<Result<InferenceOutput, InferenceFault>>>,
     calls: AtomicUsize,
-    lent: AtomicUsize,
     gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -25,7 +24,6 @@ impl ScriptedPort {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             calls: AtomicUsize::new(0),
-            lent: AtomicUsize::new(0),
             gate: None,
         })
     }
@@ -34,7 +32,6 @@ impl ScriptedPort {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             calls: AtomicUsize::new(0),
-            lent: AtomicUsize::new(0),
             gate: Some(gate),
         })
     }
@@ -48,10 +45,6 @@ impl ScriptedPort {
 impl InferencePort for ScriptedPort {
     fn prepare(&self, request: InferenceRequest) -> Result<PreparedInference, InferenceFault> {
         PreparedInference::prepare("verse-test", 4_102_444_800_000, request)
-    }
-
-    fn lend_tool_results(&self, _: &PreparedInference, _: Box<dyn ToolResultOracle>) {
-        self.lent.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn infer(&self, _: PreparedInference) -> Result<InferenceOutput, InferenceFault> {
@@ -356,28 +349,6 @@ async fn calls_on_the_wire_hold_their_bound() {
     assert_eq!(inner.calls(), 1);
     gate.add_permits(1);
     first.await.unwrap().expect("the first call completes");
-}
-
-struct NoTools;
-
-impl ToolResultOracle for NoTools {
-    fn remaining_rounds(&self) -> u32 {
-        0
-    }
-
-    fn answer(&mut self, _: &str, _: &str) -> Result<String, crate::ControllerError> {
-        Ok(String::new())
-    }
-}
-
-#[test]
-fn tool_results_are_lent_to_the_port_underneath() {
-    let directory = tempfile::tempdir().unwrap();
-    let (store, _) = store_in(&directory);
-    let inner = ScriptedPort::new(Vec::new());
-    let port = recording(&inner, &store, "run-lend", u64::MAX);
-    port.lend_tool_results(&prepared_for("lend", 1_200), Box::new(NoTools));
-    assert_eq!(inner.lent.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

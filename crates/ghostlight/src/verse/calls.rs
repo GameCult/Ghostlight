@@ -23,7 +23,7 @@
 use crate::controllers::{
     ControllerError, InferenceEvent, InferenceFault, InferenceOutput, InferencePort,
     InferencePurpose, InferenceRequest, PreparedInference, REQUEST_EXPIRY, TokenUsage,
-    ToolResultOracle, request_id_prefix, unix_ms,
+    request_id_prefix, unix_ms,
 };
 use crate::{FrozenCell, NodeId, TickIndex, WorldId};
 use async_trait::async_trait;
@@ -840,10 +840,6 @@ impl InferencePort for RecordingInferencePort {
             })?;
         let result = self.inner.infer(request).await;
         self.settle(lane, bound, identity, result)
-    }
-
-    fn lend_tool_results(&self, prepared: &PreparedInference, oracle: Box<dyn ToolResultOracle>) {
-        self.inner.lend_tool_results(prepared, oracle);
     }
 }
 
