@@ -32,6 +32,7 @@ use super::{
     JurisdictionKey, KernelError, MailboxError, Mismatch, PatchAnswer, ScaleDeficitRow, SeedPort,
     SubjectId, SubjectKind, WorldId, WorldPatch, WorldPhase, WorldSnapshot,
 };
+use super::wave::Focus;
 use async_trait::async_trait;
 use model_connector::InputItem;
 use serde::{Deserialize, Serialize};
@@ -761,6 +762,10 @@ impl ElaborationRunner {
     /// sessions start, in claim order: the rest of the demand waits for the
     /// next sweep. The library holds no concurrency or spend number of its own.
     ///
+    /// `focus` orders the claim set: demand at a focus place is claimed first,
+    /// so a bounded sweep spends on what the player is looking at before the
+    /// rest. The focus's nodes name no place and are not read here.
+    ///
     /// The claim set is the only set of sessions alive only while one sweep
     /// runs at a time. The caller's loop awaits each sweep; nothing here guards
     /// against overlap.
@@ -774,6 +779,7 @@ impl ElaborationRunner {
         &self,
         permits: Arc<Semaphore>,
         max_sessions: usize,
+        focus: &Focus,
     ) -> Result<SweepReport, ControllerError> {
         let mut report = SweepReport::default();
         let snapshot = self.mailbox.snapshot().await.map_err(snapshot_error)?;
@@ -781,7 +787,12 @@ impl ElaborationRunner {
             return Ok(report);
         }
         let in_flight = self.work.elaboration_in_flight().await?;
-        let entries = demand_entries(&snapshot, &sweep_jurisdictions(&snapshot), &in_flight)?;
+        let entries = demand_entries(
+            &snapshot,
+            &sweep_jurisdictions(&snapshot),
+            &in_flight,
+            focus,
+        )?;
         let entries = self.fair_claims(entries, &in_flight).await?;
         report.claimed = entries.len();
         let snapshot = Arc::new(snapshot);
@@ -896,7 +907,7 @@ impl ElaborationRunner {
             return Ok(None);
         }
         let in_flight = self.work.elaboration_in_flight().await?;
-        let Some((command_id, session)) = demand_entries(&snapshot, &[jurisdiction], &in_flight)?
+        let Some((command_id, session)) = demand_entries(&snapshot, &[jurisdiction], &in_flight, &Focus::default())?
             .into_iter()
             .next()
         else {
@@ -955,6 +966,10 @@ fn sweep_jurisdictions(snapshot: &WorldSnapshot) -> Vec<JurisdictionKey> {
 /// and its command id are adopted and nothing is drawn. Only an unmatched
 /// entry derives an id and draws a lens.
 ///
+/// The jurisdiction order, then a stable partition: an entry whose place is in
+/// focus (see `in_focus`) first, the rest after, each class in the order above.
+/// An empty focus leaves the order untouched.
+///
 /// A boundary under nested roots is covered by each of them, so an answer
 /// already claimed is not claimed again, and no command id is claimed twice.
 /// The stop condition is "no open boundary and no deficit", plus the one other
@@ -964,6 +979,7 @@ fn demand_entries(
     snapshot: &WorldSnapshot,
     jurisdictions: &[JurisdictionKey],
     in_flight: &[(CommandId, ElaboratorSession)],
+    focus: &Focus,
 ) -> Result<Vec<(CommandId, ElaboratorSession)>, ControllerError> {
     let ancestry = snapshot.last_commit_digest.clone().unwrap_or_default();
     let mut claimed_ids = BTreeSet::new();
@@ -982,7 +998,58 @@ fn demand_entries(
             }
         }
     }
-    Ok(entries)
+    let (focused, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(_, session)| {
+        answer_place(snapshot, &session.answer).is_some_and(|place| in_focus(snapshot, focus, place))
+    });
+    Ok(focused.into_iter().chain(rest).collect())
+}
+
+/// What a sweep over `snapshot` would claim, in claim order, before fair
+/// claims reorders by what sessions already tried. Tests read the order here.
+#[cfg(test)]
+pub(super) fn claim_order(snapshot: &WorldSnapshot, focus: &Focus) -> Vec<PatchAnswer> {
+    demand_entries(snapshot, &sweep_jurisdictions(snapshot), &[], focus)
+        .expect("the claim set derives")
+        .into_iter()
+        .map(|(_, session)| session.answer)
+        .collect()
+}
+
+/// The place an answer's demand sits at: a boundary's own place (a
+/// destination's, or the position of the subject it names), a deficit's
+/// jurisdiction root. Demand with no place, the uncovered residual, sits
+/// nowhere and is never in focus.
+fn answer_place(snapshot: &WorldSnapshot, answer: &PatchAnswer) -> Option<EntityId> {
+    let subject_place = |subject: SubjectId| {
+        snapshot
+            .subjects
+            .iter()
+            .find(|row| row.id == subject)
+            .and_then(|row| row.position)
+    };
+    match answer {
+        PatchAnswer::Deficit(JurisdictionKey::PlaceSubtree(root)) => Some(*root),
+        PatchAnswer::Deficit(JurisdictionKey::Uncovered) => None,
+        PatchAnswer::Boundary(CausalBoundary::UnelaboratedDestination { place, .. }) => Some(*place),
+        PatchAnswer::Boundary(
+            CausalBoundary::MissingStructure { subject, .. }
+            | CausalBoundary::PolityInCausalRange { subject, .. }
+            | CausalBoundary::IndividuationRequired { population: subject, .. },
+        ) => subject_place(*subject),
+    }
+}
+
+/// A place is in focus when it is a focus place, inside one, or one open route
+/// from one, the route read either way: the player's exits and the way back.
+pub(super) fn in_focus(snapshot: &WorldSnapshot, focus: &Focus, place: EntityId) -> bool {
+    focus.places.iter().any(|&root| {
+        snapshot_covers_place(snapshot, root, place)
+            || snapshot.routes.iter().any(|route| {
+                route.open
+                    && ((route.from == root && route.to == place)
+                        || (route.to == root && route.from == place))
+            })
+    })
 }
 
 /// The in-flight row that answers this entry, if any. The listing is least

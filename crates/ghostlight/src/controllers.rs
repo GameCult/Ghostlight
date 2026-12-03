@@ -8327,7 +8327,7 @@ mod tests {
     use super::*;
     use crate::elaboration::{ElaboratorSession, EvidenceError, EvidenceQuery, EvidenceReceipt};
     use crate::tests::{operations, opportunity_for};
-    use crate::{CausalBoundary, Lens, LensWeights};
+    use crate::{CausalBoundary, Focus, Lens, LensWeights};
     use crate::patch::{RECORD_GAP_PATCH_TOOL, kernel_speak_entry, kernel_speak_grant};
     use crate::{
         CommitmentKind, CoverBudget, CreateJurisdictionIntent, CreateWorldIntent,
@@ -14780,7 +14780,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits, usize::MAX).await }
+            async move { runner.sweep(permits, usize::MAX, &Focus::default()).await }
         });
 
         port.entered.acquire_many(2).await.unwrap().forget();
@@ -14833,10 +14833,169 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             ("The Far Road", roads[1]),
         ])));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(2), 1).await.unwrap();
+        runner.sweep(pool(2), 1, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 1, "a bound of one started more than one session");
-        runner.sweep(pool(2), 1).await.unwrap();
+        runner.sweep(pool(2), 1, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 2, "the second sweep answers the entry the first left");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// The boundary a dead end at `road` raises, and the commons' deficit, as
+    /// the claim order names them.
+    fn boundary_at(road: EntityId) -> impl Fn(&PatchAnswer) -> bool {
+        move |answer| {
+            matches!(answer, PatchAnswer::Boundary(CausalBoundary::UnelaboratedDestination { place, .. }) if *place == road)
+        }
+    }
+
+    fn is_deficit(answer: &PatchAnswer) -> bool {
+        matches!(answer, PatchAnswer::Deficit(_))
+    }
+
+    /// The claim order with the places of `focus` in focus: in-focus answers
+    /// first, each class in the kernel's order. Boundaries sit at their dead
+    /// ends, the deficit at the commons its root names.
+    #[tokio::test]
+    async fn the_claim_order_puts_what_the_focus_holds_first_and_keeps_order_within_a_class() {
+        let (_directory, mailbox, task, commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            3,
+        )
+        .await;
+        let snapshot = mailbox.snapshot().await.unwrap();
+        let unfocused = crate::elaboration::claim_order(&snapshot, &Focus::default());
+        assert_eq!(unfocused.len(), 3, "two boundaries and the commons' deficit");
+        let (first, second) = (roads[0], roads[1]);
+        let at = |road| unfocused.iter().find(|answer| boundary_at(road)(answer)).unwrap().clone();
+        let deficit = unfocused.iter().find(|answer| is_deficit(answer)).unwrap().clone();
+        assert_eq!(
+            unfocused,
+            vec![at(first), at(second), deficit.clone()],
+            "an empty focus keeps the kernel's order: boundaries in derivation order, then the deficit"
+        );
+
+        // The dead end the player's exit leads to is claimed first.
+        let focus = Focus { places: vec![second], nodes: Vec::new() };
+        assert_eq!(
+            crate::elaboration::claim_order(&snapshot, &focus),
+            vec![at(second), at(first), deficit.clone()]
+        );
+        // The commons is one open route from the first road: its deficit
+        // joins that road's boundary in focus, and the other road waits.
+        let focus = Focus { places: vec![first], nodes: Vec::new() };
+        assert_eq!(
+            crate::elaboration::claim_order(&snapshot, &focus),
+            vec![at(first), deficit.clone(), at(second)]
+        );
+        // A place with a focus place around it is in focus with all it holds.
+        let focus = Focus { places: vec![commons], nodes: Vec::new() };
+        assert_eq!(crate::elaboration::claim_order(&snapshot, &focus), unfocused);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// What "in focus" reads: a place inside a focus place, or one open route
+    /// from it in either direction, and nothing else. The world is edited so
+    /// that each reading stands alone.
+    #[tokio::test]
+    async fn a_place_is_in_focus_by_containment_or_by_one_open_route_and_no_other_way() {
+        let (_directory, mailbox, task, commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            3,
+        )
+        .await;
+        let world = mailbox.snapshot().await.unwrap();
+        let (first, second) = (roads[0], roads[1]);
+        let held = |snapshot: &WorldSnapshot, focus: EntityId, place: EntityId| {
+            crate::elaboration::in_focus(snapshot, &Focus { places: vec![focus], nodes: Vec::new() }, place)
+        };
+
+        // Containment alone: no routes, and the second road stands outside.
+        let mut contained = world.clone();
+        contained.routes.clear();
+        contained.places.iter_mut().find(|place| place.id == second).unwrap().container = None;
+        assert!(held(&contained, commons, first), "a place inside a focus place is in focus");
+        assert!(held(&contained, commons, commons), "a focus place is in focus");
+        assert!(!held(&contained, commons, second));
+        assert!(!held(&contained, first, commons), "what contains a focus place is not in focus");
+
+        // An open route alone, read forward: nothing is inside anything, and
+        // the commons' route to the second road is closed.
+        let mut routed = world.clone();
+        for place in &mut routed.places {
+            place.container = None;
+        }
+        for route in &mut routed.routes {
+            route.open = route.to != second;
+        }
+        assert!(held(&routed, commons, first), "the road one open route away");
+        assert!(!held(&routed, commons, second), "a closed route leads nowhere");
+        // The same route read backward: from the road, the commons is one open
+        // route away.
+        assert!(held(&routed, first, commons));
+        assert!(!held(&routed, second, commons));
+        assert!(!held(&routed, first, second), "two routes away is out");
+
+        // Closed routes carry no focus either way.
+        for route in &mut routed.routes {
+            route.open = false;
+        }
+        assert!(!held(&routed, commons, first));
+        assert!(!held(&routed, first, commons));
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// With one session allowed, the sweep spends it on the dead end the focus
+    /// names, not the first the kernel lists.
+    #[tokio::test]
+    async fn a_bounded_sweep_spends_its_one_session_where_the_focus_is() {
+        let (_directory, mailbox, task, _commons, roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let port = Arc::new(SweepPort::new(shed_on_the_named_road(vec![
+            ("The Unwalked Road", roads[0]),
+            ("The Far Road", roads[1]),
+        ])));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let focus = Focus { places: vec![roads[1]], nodes: Vec::new() };
+        runner.sweep(pool(2), 1, &focus).await.unwrap();
+        assert_eq!(port.calls(), 1);
+        let snapshot = mailbox.snapshot().await.unwrap();
+        assert!(place_labelled(&snapshot, "The Shed on The Far Road").is_some(), "the focused dead end was answered");
+        assert!(place_labelled(&snapshot, "The Shed on The Unwalked Road").is_none(), "the other waits for the next sweep");
+        drop(runner);
+        drop(mailbox);
+        task.await.unwrap();
+    }
+
+    /// Once the window's allowance refuses a call, the sweep starts no further
+    /// session: the refusal is the fault the owning flow stops on, not one
+    /// more session's failure.
+    #[tokio::test]
+    async fn a_sweep_stops_starting_sessions_once_the_allowance_refuses() {
+        let (_directory, mailbox, task, _commons, _roads) = dead_end_world(
+            crate::tests::stock_weights(),
+            &["The Unwalked Road", "The Far Road"],
+            Roots::Commons,
+            0,
+        )
+        .await;
+        let port = Arc::new(SweepPort::new(|_, _| Err(InferenceFault::budget_exhausted())));
+        let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
+        let outcome = runner.sweep(pool(1), usize::MAX, &Focus::default()).await;
+        assert!(outcome.is_err(), "the refusal ends the sweep");
+        assert_eq!(port.calls(), 1, "a second session started after the allowance refused");
         drop(runner);
         drop(mailbox);
         task.await.unwrap();
@@ -14866,9 +15025,9 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let first = runner.sweep(pool(2), 1).await.unwrap();
+        let first = runner.sweep(pool(2), 1, &Focus::default()).await.unwrap();
         assert_eq!((first.started, first.rejected), (1, 1));
-        let second = runner.sweep(pool(2), 1).await.unwrap();
+        let second = runner.sweep(pool(2), 1, &Focus::default()).await.unwrap();
         assert_eq!((second.started, second.committed), (1, 1), "{second:?}");
         let snapshot = mailbox.snapshot().await.unwrap();
         assert_eq!(snapshot.boundaries.len(), 1, "one entry answered, one still refused");
@@ -14903,9 +15062,9 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let first = runner.sweep(pool(1), 1).await.unwrap();
+        let first = runner.sweep(pool(1), 1, &Focus::default()).await.unwrap();
         assert_eq!((first.rejected, first.failed.len()), (1, 0), "{first:?}");
-        let second = runner.sweep(pool(1), 1).await.unwrap();
+        let second = runner.sweep(pool(1), 1, &Focus::default()).await.unwrap();
         assert_eq!(second.committed, 1, "{second:?}");
         let repair = wire_of(&port.seen.lock().unwrap()[1]);
         assert!(repair.contains(REFUSAL_TURN) && repair.contains("dead end"), "{repair}");
@@ -14935,7 +15094,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let (holder, held) = debtor.expect("the fixture's debtor holds a promise");
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         let prompt = prompt_of(&port.seen.lock().unwrap()[0]);
         let promise = prompt.lines().find(|line| line.starts_with("Promise:")).expect("a Promise line");
         assert!(promise.contains(&holder.label), "{promise}");
@@ -15019,10 +15178,10 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         for _ in 0..crate::elaboration::MAX_REFUSALS {
-            let report = runner.sweep(pool(1), 1).await.unwrap();
+            let report = runner.sweep(pool(1), 1, &Focus::default()).await.unwrap();
             assert_eq!(report.rejected, 1, "{report:?}");
         }
-        let last = runner.sweep(pool(1), 1).await.unwrap();
+        let last = runner.sweep(pool(1), 1, &Focus::default()).await.unwrap();
         assert_eq!(last.abandoned, 1, "{last:?}");
         // The stored end is a valid row; the same row with its ending refusal
         // moved or removed is not.
@@ -15047,7 +15206,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             refusals.remove(0);
         }));
         let calls = port.calls();
-        let after = runner.sweep(pool(1), 1).await.unwrap();
+        let after = runner.sweep(pool(1), 1, &Focus::default()).await.unwrap();
         assert_eq!((after.claimed, after.started), (0, 0), "{after:?}");
         assert_eq!(port.calls(), calls, "an abandoned session ran inference again");
         drop(runner);
@@ -15078,7 +15237,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits, usize::MAX).await }
+            async move { runner.sweep(permits, usize::MAX, &Focus::default()).await }
         });
 
         for _ in 0..2 {
@@ -15118,7 +15277,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
         let sweep = tokio::spawn({
             let permits = permits.clone();
-            async move { runner.sweep(permits, usize::MAX).await }
+            async move { runner.sweep(permits, usize::MAX, &Focus::default()).await }
         });
 
         store.listed.acquire().await.unwrap().forget();
@@ -15158,7 +15317,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let port = Arc::new(port);
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(permits, usize::MAX).await.unwrap();
+        runner.sweep(permits, usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 1);
         assert_eq!(*port.free_while_inferring.lock().unwrap(), vec![1]);
         assert_eq!(elaboration_commands(store.custody_probe().await.unwrap()), 1);
@@ -15194,7 +15353,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(2), usize::MAX).await.unwrap();
+        runner.sweep(pool(2), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 1, "the nested boundary was claimed more than once");
         assert_eq!(store.work.lock().unwrap().len(), 1);
         drop(runner);
@@ -15220,7 +15379,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         }));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(2), usize::MAX).await.unwrap();
+        runner.sweep(pool(2), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 1, "one deficit, one session");
         let first: Vec<CommandId> = store.work.lock().unwrap().keys().copied().collect();
         assert_eq!(first.len(), 1);
@@ -15228,7 +15387,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         assert!(snapshot.subjects.iter().any(|subject| subject.label == "Sere p1"));
         assert!(snapshot.boundaries.is_empty());
 
-        runner.sweep(pool(2), usize::MAX).await.unwrap();
+        runner.sweep(pool(2), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 2, "the second ancestry ran no new session");
         let stored = store.work.lock().unwrap();
         assert_eq!(stored.len(), 2, "the committed row was adopted");
@@ -15270,7 +15429,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let recording = fresh_store();
         let store = ListingProbe::over(recording.clone());
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(permits.clone(), usize::MAX).await.unwrap();
+        runner.sweep(permits.clone(), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(store.listings.load(Ordering::SeqCst), 0, "a Draft world's listing was read");
         assert_eq!(port.calls(), 0, "a Draft world reached the provider");
         assert!(recording.work.lock().unwrap().is_empty(), "a Draft world gained a row");
@@ -15392,7 +15551,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 1, "the uncovered boundary ran no session");
         let stored = store.work.lock().unwrap();
         assert_eq!(stored.len(), 1);
@@ -15425,7 +15584,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(2), usize::MAX).await.expect("a retryable fault ended the sweep");
+        runner.sweep(pool(2), usize::MAX, &Focus::default()).await.expect("a retryable fault ended the sweep");
         assert_eq!(port.calls(), 2);
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(place_labelled(&snapshot, "The Shed on The Far Road").is_some());
@@ -15459,7 +15618,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let store = fresh_store();
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 2, "the deficit and the uncovered boundary are two sessions");
         let stored = store.work.lock().unwrap();
         let sessions: Vec<ElaboratorSession> = stored.values().map(recorded_session).collect();
@@ -15505,7 +15664,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             }
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        runner.sweep(pool(1), usize::MAX).await.expect("a retryable fault ended the sweep");
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.expect("a retryable fault ended the sweep");
         assert_eq!(port.calls(), 2, "no session started after a retryable fault");
         let snapshot = mailbox.snapshot().await.unwrap();
         assert_eq!(snapshot.boundaries.len(), 1, "the second session did not commit");
@@ -15568,7 +15727,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let sweep = tokio::spawn(async move { runner.sweep(pool(2), usize::MAX).await });
+        let sweep = tokio::spawn(async move { runner.sweep(pool(2), usize::MAX, &Focus::default()).await });
         port.faulted.acquire().await.unwrap().forget();
         port.release.add_permits(1);
         let result = sweep.await.unwrap();
@@ -15604,7 +15763,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             ))
         }));
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let Err(error) = runner.sweep(pool(1), usize::MAX).await else {
+        let Err(error) = runner.sweep(pool(1), usize::MAX, &Focus::default()).await else {
             panic!("a quarantine-class fault did not end the sweep with an error");
         };
         assert!(error.requires_quarantine(), "{error:?}");
@@ -15686,7 +15845,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         let sweep = tokio::spawn({
             let runner = runner.clone();
             let permits = permits.clone();
-            async move { runner.sweep(permits, usize::MAX).await }
+            async move { runner.sweep(permits, usize::MAX, &Focus::default()).await }
         });
         port.panicking.acquire().await.unwrap().forget();
         port.release.add_permits(1);
@@ -15704,7 +15863,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         assert_eq!(port.calls.load(Ordering::SeqCst), 2);
         assert_eq!(permits.available_permits(), 2, "a permit outlived its session");
 
-        runner.sweep(permits.clone(), usize::MAX).await.expect("the sweep after a panic did not run");
+        runner.sweep(permits.clone(), usize::MAX, &Focus::default()).await.expect("the sweep after a panic did not run");
         assert_eq!(port.calls.load(Ordering::SeqCst), 3);
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(snapshot.boundaries.is_empty());
@@ -15733,7 +15892,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         }));
         let permits = pool(1);
         let runner = sweep_runner(&mailbox, port.clone(), fresh_store());
-        let Err(error) = runner.sweep(permits.clone(), usize::MAX).await else {
+        let Err(error) = runner.sweep(permits.clone(), usize::MAX, &Focus::default()).await else {
             panic!("a panicking session did not end the sweep with an error");
         };
         assert!(error.requires_quarantine(), "{error:?}");
@@ -15766,7 +15925,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         let (first_id, refused) = {
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 1);
@@ -15787,7 +15946,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             "the tick did not move the ancestry"
         );
 
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 2, "the refused round was repeated or skipped");
         {
             let journal = store.journal.lock().unwrap();
@@ -15843,7 +16002,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         let command_id = {
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 1);
@@ -15871,7 +16030,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         assert_eq!(after.revision, before.revision + 2);
         assert_eq!(after.boundaries, before.boundaries, "the commits moved the boundary");
 
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(port.calls(), 2);
         {
             let journal = store.journal.lock().unwrap();
@@ -15908,7 +16067,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
         );
         let refusing = Arc::new(SweepPort::new(|call, _| refused_round(call)));
         let runner = sweep_runner(&mailbox, refusing.clone(), store.clone());
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         drop(runner);
         let ControllerWork::Elaboration(ElaborationCheckpoint::ElaboratorInFlight {
             command_id,
@@ -15951,7 +16110,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
 
         let idle = Arc::new(SweepPort::new(|call, _| idle_round(call)));
         let runner = sweep_runner(&mailbox, idle.clone(), store.clone());
-        runner.sweep(pool(1), usize::MAX).await.unwrap();
+        runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
         assert_eq!(idle.calls(), 0, "the ready row ran a new inference");
         let snapshot = mailbox.snapshot().await.unwrap();
         assert!(snapshot.boundaries.is_empty(), "the ready row was not submitted");
@@ -16046,13 +16205,13 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             CultCacheControllerWorkStore::open(directory.path().join("controller-work.cc")).unwrap(),
         );
         let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-        let mut results = vec![runner.sweep(pool(1), usize::MAX).await];
+        let mut results = vec![runner.sweep(pool(1), usize::MAX, &Focus::default()).await];
         for tick in 1..=5 {
             mailbox
                 .submit_clock(CommandId::new(), TickMinutes::new(60).unwrap())
                 .await
                 .unwrap();
-            results.push(runner.sweep(pool(1), usize::MAX).await);
+            results.push(runner.sweep(pool(1), usize::MAX, &Focus::default()).await);
             assert_eq!(port.calls(), tick + 1, "tick {tick}: one inference per sweep");
             // Past `MAX_REFUSALS` the session ends and its deficit id, which
             // moves with the ancestry, starts a new one; rows may grow then,
@@ -16123,7 +16282,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             let other_id = *store.journal.lock().unwrap().work.keys().next().unwrap();
             let other_bytes = row_payload(&store, other_id).unwrap();
 
-            runner.sweep(pool(1), usize::MAX).await.unwrap();
+            runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
             assert_eq!(port.calls(), 2, "the entry built no fresh session");
             let journal = store.journal.lock().unwrap();
             assert_eq!(journal.work.len(), 2, "the other jurisdiction's row was adopted");
@@ -16156,7 +16315,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 Arc::new(SweepPort::new(|call, _| refused_round(call))),
                 scratch.clone(),
             );
-            foreign_runner.sweep(pool(1), usize::MAX).await.unwrap();
+            foreign_runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
             drop(foreign_runner);
             drop(foreign_mailbox);
             foreign_task.await.unwrap();
@@ -16214,7 +16373,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             let foreign_bytes = row_payload(&store, command_id).unwrap();
             let port = Arc::new(SweepPort::new(|call, _| idle_round(call)));
             let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-            runner.sweep(pool(1), usize::MAX).await.unwrap();
+            runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
             assert_eq!(port.calls(), 1, "the entry built no fresh session");
             assert_eq!(store.journal.lock().unwrap().work.len(), 2, "the foreign row was adopted");
             assert_eq!(
@@ -16237,7 +16396,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                     .unwrap(),
             );
             let runner = sweep_runner(&mailbox, port.clone(), store.clone());
-            runner.sweep(pool(1), usize::MAX).await.unwrap();
+            runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
             let finished = {
                 let journal = store.journal.lock().unwrap();
                 let (id, work) = journal.work.iter().next().unwrap();
@@ -16252,7 +16411,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
                 .submit_clock(CommandId::new(), TickMinutes::new(60).unwrap())
                 .await
                 .unwrap();
-            runner.sweep(pool(1), usize::MAX).await.unwrap();
+            runner.sweep(pool(1), usize::MAX, &Focus::default()).await.unwrap();
             assert_eq!(port.calls(), 2, "the finished row was adopted in place of a fresh session");
             assert_eq!(store.journal.lock().unwrap().work.len(), 2);
             assert_eq!(row_payload(&store, finished).unwrap(), finished_bytes);
@@ -18062,7 +18221,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 8).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 8, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
         assert_eq!(
             root_deficit(&fixture.mailbox.snapshot().await.unwrap(), fixture.sere),
             0
@@ -18099,7 +18258,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::NoProgress);
+        assert_eq!(runner.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::NoProgress);
         assert_eq!(
             scripted.seen.lock().unwrap().len(),
             1,
@@ -18566,7 +18725,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             models().elaborator,
             None,
         );
-        assert_eq!(runner.sweep(pool(1), 3).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 3, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
         let seeded = mailbox.snapshot().await.unwrap();
         assert!(
             seeded.scale_deficit.iter().all(|row| row.deficit == 0),
@@ -19177,7 +19336,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             store.clone(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(resumed.sweep(pool(1), 4).await.unwrap(), SeedOutcome::NoPatch);
+        assert_eq!(resumed.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::NoPatch);
         assert_eq!(
             scripted.seen.lock().unwrap().len(),
             SEED_ROUND_BUDGET,
@@ -19257,7 +19416,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             store.clone(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
         let ids: BTreeSet<CommandId> = store.work.lock().unwrap().keys().copied().collect();
         assert_eq!(ids.len(), 2, "two landed sessions shared one derived id");
 
@@ -19420,7 +19579,7 @@ assert!(projector_text.contains("I ask about the hinge."), "the player's own tur
             fresh_store(),
             Arc::new(NullEvidenceSource),
         );
-        assert_eq!(runner.sweep(pool(1), 4).await.unwrap(), SeedOutcome::Clean);
+        assert_eq!(runner.sweep(pool(1), 4, &Focus::default()).await.unwrap(), SeedOutcome::Clean);
         drop(runner);
 
         let authenticated =

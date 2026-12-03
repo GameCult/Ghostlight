@@ -856,7 +856,7 @@ pub(super) async fn run(options: AtlasOptions) -> anyhow::Result<PathBuf> {
         recorder.sweep.store(sweep, Ordering::SeqCst);
         let began = Instant::now();
         let permits = Arc::new(Semaphore::new(options.concurrency));
-        let mut sweeping = Box::pin(runner.sweep(permits, options.sweep_sessions));
+        let mut sweeping = Box::pin(runner.sweep(permits, options.sweep_sessions, &ghostlight::Focus::default()));
         let outcome = loop {
             tokio::select! {
                 outcome = &mut sweeping => break outcome,

@@ -2,7 +2,7 @@
 //!
 //! A world's scale deficit is answered after play starts, not before: one sweep
 //! once Begin activates a seeded world, and one after each closed turn. Each
-//! sweep starts at most `Scale::sweep_sessions` elaboration sessions and holds
+//! sweep claims what the player is looking at first (`focus_of`), and starts at most `Scale::sweep_sessions` elaboration sessions and holds
 //! at most `Scale::sweep_permits` permits, and spends in its own post-turn
 //! window: the elaborator calls a provider only through the window's recording
 //! port, which refuses a call that could pass the lane's allowance. The elaborator reads the evidence of the snapshot its
@@ -14,7 +14,7 @@ use crate::{
     catalog::Catalog,
     timelines::TimelineHost,
 };
-use ghostlight::{EvidenceSource, NullEvidenceSource};
+use ghostlight::{ControllerMode, EvidenceSource, Focus, NullEvidenceSource, WorldSnapshot};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -41,9 +41,26 @@ pub(crate) async fn run_ahead(host: &TimelineHost, evidence: Arc<dyn EvidenceSou
     };
     let runner = host.controllers.elaborator(window, evidence);
     let permits = Arc::new(Semaphore::new(scale.sweep_permits));
-    if let Err(error) = runner.sweep(permits, scale.sweep_sessions).await {
+    if let Err(error) = runner.sweep(permits, scale.sweep_sessions, &focus_of(&world)).await {
         tracing::warn!(%error, "run-ahead elaboration stopped");
     }
+}
+
+/// Where the player is looking: the place the world's owner's own human subject
+/// stands in. A world with no placed player has no focus, and its sweep keeps
+/// the kernel's order. The timeline's standing focus joins this when the DM
+/// can set one (`dm-gestalt-knobs`).
+fn focus_of(world: &WorldSnapshot) -> Focus {
+    let places = world
+        .subjects
+        .iter()
+        .filter(|subject| {
+            subject.controller_mode == Some(ControllerMode::Human)
+                && subject.human_controller.as_ref() == Some(&world.owner)
+        })
+        .filter_map(|subject| world.place_of(subject.id))
+        .collect();
+    Focus { places, nodes: Vec::new() }
 }
 
 /// The evidence a timeline's elaborator reads: its bound snapshot's, for the
@@ -84,6 +101,34 @@ mod tests {
         },
     };
     use uuid::Uuid;
+
+    /// The sweep looks where the player stands: the place of the owner's own
+    /// human subject, and nowhere for a world whose owner controls no subject.
+    #[tokio::test]
+    async fn the_focus_of_a_world_is_its_owners_human_subjects_place() {
+        let rig = deferred_rig();
+        let begun = begin(&rig.catalog, &rig.timelines, &NoVaults, &rig.scale, &principal("alice"), request(Uuid::new_v4(), None))
+            .await
+            .unwrap();
+        let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        let world = host.world.snapshot().await.unwrap();
+        let player = world
+            .subjects
+            .iter()
+            .find(|subject| subject.human_controller.as_ref() == Some(&world.owner))
+            .expect("the owner's player");
+        let stands = world.place_of(player.id).expect("the player stands somewhere");
+        assert_eq!(focus_of(&world).places, vec![stands]);
+
+        let mut stranger = world.clone();
+        stranger.owner = ghostlight::PrincipalId::new("someone else");
+        assert!(focus_of(&stranger).places.is_empty(), "another principal's subject is not the owner's player");
+        let mut automaton = world;
+        for subject in &mut automaton.subjects {
+            subject.controller_mode = Some(ControllerMode::NarrativePersona);
+        }
+        assert!(focus_of(&automaton).places.is_empty(), "a persona is not looking");
+    }
 
     /// A timeline's elaborator reads what its world was bound to: nothing
     /// for an unseeded world, the snapshot for a seeded one, and no evidence
