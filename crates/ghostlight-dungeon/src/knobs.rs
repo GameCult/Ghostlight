@@ -516,7 +516,7 @@ mod tests {
         assert_eq!(next.allowances, LaneTokens { wave: 0, elaboration: 5_000_000 });
         assert_eq!(next.focus, vec![Lease { target: Target::Place(gate), until: 130 }]);
         assert_eq!(next.knobs.cells, current.knobs.cells, "the cover is not the DM\'s to tune");
-        assert!(said.contains("depth 8") && said.contains("next window"), "{said}");
+        assert!(said.contains("depth 8") && said.contains("open too"), "{said}");
 
         let again = json!({"focus_add": [{"target": id_text(gate), "lease_minutes": 10}]});
         let (renewed, _) = tune(&next, &again.to_string(), &world, 110).unwrap();

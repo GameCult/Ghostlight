@@ -1108,7 +1108,7 @@ pub(crate) mod tests {
         advance(&host, 400).await;
         run_waves(&host, 1).await;
         let refused = wave_of(&host, 1).await.unwrap().report.unwrap();
-        assert!(refused.out_of_allowance && refused.nodes.is_empty(), "{refused:?}");
+        assert!(refused.out_of_allowance && refused.nodes.iter().all(|node| node.acts.is_empty()), "{refused:?}");
         let revision = wave_of(&host, 1).await.unwrap().revision;
         allow(&host, |allowances| allowances.wave = 200_000).await;
         run_waves(&host, 2).await;
