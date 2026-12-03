@@ -983,6 +983,103 @@ fn render_dependency_target(snapshot: &WorldSnapshot, target: &DependencyTarget)
     }
 }
 
+/// The wrongs the world holds against a subject and what has answered them,
+/// read off state and stored nowhere: whom the doer wronged (a grievance in the
+/// victim's regard), who saw the doer's acts (`Seen` knowledge), which forums
+/// cover the doer, who presses the doer, and who has sworn a reckoning with the
+/// doer as counterparty. A grievance nothing answers is named as unanswered:
+/// the table's own judgement sends the watch, so what it needs is to see that
+/// no one has been sent.
+fn render_open_grievances(snapshot: &WorldSnapshot) -> String {
+    use crate::attitude::AttitudeCause;
+    use crate::patch::KnowledgeSource;
+    let name = |id: SubjectId| {
+        label_for_any_id(snapshot, &id_text(id)).map_or_else(
+            || format!("[{}]", id_text(id)),
+            |label| format!("{label} [{}]", id_text(id)),
+        )
+    };
+    let mut out = String::from("\n  Open grievances (derived: who was wronged, who saw it, what answers it):");
+    let mut any = false;
+    for doer in &snapshot.subjects {
+        let wronged: Vec<String> = snapshot
+            .subjects
+            .iter()
+            .flat_map(|holder| {
+                holder
+                    .opinions
+                    .iter()
+                    .filter(|held| held.toward == doer.id)
+                    .filter(|held| {
+                        held.causes
+                            .iter()
+                            .any(|cause| matches!(cause.cause, AttitudeCause::Grievance { .. }) && cause.delta < 0)
+                    })
+                    .map(|held| format!("{} ({:+})", name(holder.id), held.total))
+            })
+            .collect();
+        if wronged.is_empty() {
+            continue;
+        }
+        any = true;
+        let mut seen_by = Vec::new();
+        let mut acts = std::collections::BTreeSet::new();
+        for witness in snapshot.subjects.iter().filter(|witness| witness.id != doer.id) {
+            for row in &witness.knowledge {
+                if row.source == (KnowledgeSource::Seen { by: doer.id }) {
+                    seen_by.push(name(witness.id));
+                    acts.insert(format!("\"{}\"", row.statement.as_str()));
+                }
+            }
+        }
+        seen_by.sort();
+        seen_by.dedup();
+        let pressing: Vec<String> = doer
+            .pressures
+            .iter()
+            .filter_map(|pressure| match pressure.source {
+                PressureSource::Subject(id) => Some(format!("{} ({})", name(id), pressure.magnitude.0)),
+                _ => None,
+            })
+            .collect();
+        let reckonings: Vec<String> = snapshot
+            .subjects
+            .iter()
+            .flat_map(|holder| {
+                holder
+                    .commitments
+                    .iter()
+                    .filter(|commitment| commitment.counterparty == Some(doer.id))
+                    .map(move |commitment| format!("{}: \"{}\"", name(holder.id), commitment.statement.as_str()))
+            })
+            .collect();
+        let answered = !pressing.is_empty() || !reckonings.is_empty();
+        out.push_str(&format!(
+            " {} wronged {}; acts seen by: {}{}; forums covering them: {}; pressed by: {}; reckonings sworn against them: {}; {}",
+            name(doer.id),
+            joined_sorted(wronged),
+            if seen_by.is_empty() { "no one".to_owned() } else { joined_sorted(seen_by) },
+            if acts.is_empty() { String::new() } else { format!(" ({})", joined_sorted(acts.into_iter().collect())) },
+            if doer.redress.is_empty() {
+                "none".to_owned()
+            } else {
+                joined_sorted(doer.redress.iter().map(|forum| render_forum(snapshot, forum)).collect())
+            },
+            if pressing.is_empty() { "no one".to_owned() } else { joined_sorted(pressing) },
+            if reckonings.is_empty() { "none".to_owned() } else { joined_sorted(reckonings) },
+            if answered {
+                "answered so far."
+            } else {
+                "nothing has answered it yet: no office presses them and no kin or ally has sworn anything. The office, the kin and the witnesses answer through their own people: dispatch them, or rule it with advance_pressure and create_commitment."
+            },
+        ));
+    }
+    if !any {
+        out.push_str(" none");
+    }
+    out
+}
+
 /// A pressure source, in the same shape `advance_pressure`/`reduce_pressure`'s
 /// `PressureSourceRef` composite takes: a commitment names the promisor
 /// subject id and the commitment key; a dependency names its target; a
@@ -1593,6 +1690,8 @@ pub fn table_view(snapshot: &WorldSnapshot) -> String {
     if !any_regard {
         out.push_str(" none");
     }
+
+    out.push_str(&render_open_grievances(snapshot));
 
     out.push_str("\n  Persona material:");
     let mut any_material = false;

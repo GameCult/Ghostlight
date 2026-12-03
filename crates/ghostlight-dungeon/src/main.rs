@@ -19,6 +19,7 @@ mod test_support;
 mod timelines;
 mod turn_log;
 mod vaults;
+mod verbs;
 
 use anyhow::bail;
 use std::path::PathBuf;
