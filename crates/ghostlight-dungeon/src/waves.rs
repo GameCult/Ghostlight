@@ -4,9 +4,10 @@
 //!
 //! The planner and the wave runner are the library's (`plan_wave`,
 //! `run_frozen_cells`), the same ones the verse tick drives. What is the
-//! Dungeon's is who sets the knobs (constants here until the DM can), when a
-//! wave runs (after a closed turn, in the background window, under the sweep
-//! lock) and who owns time: never a wave. A wave plans over the clock as the DM
+//! Dungeon's is whose knobs they are (the DM's, persisted per timeline in
+//! `knobs`), when a wave runs (after a closed turn, in the background window,
+//! under the sweep lock) and who owns time: never a wave. The player's own room
+//! is the DM's `react`, so a wave gives its people no turn. A wave plans over the clock as the DM
 //! left it, so with no time passed nothing is due and no call is made.
 //!
 //! A wave is frozen under its closed turn's log `seq` before its first
@@ -15,43 +16,29 @@
 //! wave is planned, under the window ledger it opened in, so its cells
 //! re-submit the command ids they first held.
 
-use crate::{begin::Scale, run_ahead::focus_of, timelines::TimelineHost};
+use crate::{
+    knobs::Target,
+    run_ahead::{focus_of, player_places},
+    timelines::TimelineHost,
+};
 use anyhow::{Context, ensure};
 use chrono::Utc;
 use cultcache_rs::{CacheBackingStore, CultCacheEnvelope, OwnedRedbMessagePackBackingStore};
 use ghostlight::{
-    CoverBudget, Deferral, FictionalMinutes, FrozenCell, GestaltKnobs, InferencePort, NodeId,
-    RecordedKnobs, TickIndex, TickMinutes, WaveClock, WaveSpend, WaveStop, act_line, acts_since,
-    deferred_nodes, node_reports, plan_wave, run_frozen_cells,
+    Deferral, FictionalMinutes, FrozenCell, InferencePort, LaneTokens, NodeId, RecordedKnobs, TickIndex,
+    WaveClock, WaveSpend, WaveStop, act_line, acts_since, deferred_nodes, node_reports, plan_wave,
+    run_frozen_cells,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
-const TYPE: &str = "ghostlight.dungeon_wave.v1";
+const TYPE: &str = "ghostlight.dungeon_wave.v2";
 
 /// The acts one opening view lists, and the characters one act line keeps: the
 /// view is a digest, and the kernel holds the rest.
 const VIEW_ACTS: usize = 24;
 const VIEW_LINE_CHARS: usize = 280;
-
-/// The standing knobs of a Dungeon wave: bands of an hour, six hours, a day and
-/// a week by distance from the player's place, the focus opened two nodes up,
-/// four node turns a wave, and each node's cover at four cells of six. The
-/// allowances are `Scale::window`'s. The DM sets these from `dm-gestalt-knobs`.
-pub(crate) fn default_knobs() -> GestaltKnobs {
-    let band = |minutes| TickMinutes::new(minutes).expect("a band is inside the clock's span");
-    GestaltKnobs {
-        bands: vec![band(60), band(360), band(1440), band(10_080)],
-        depth: 2,
-        max_node_turns: 4,
-        cover: CoverBudget {
-            cells: 4,
-            constituent_cap: 6,
-            urgency_slots: 1,
-        },
-    }
-}
 
 /// What a node's turn moved, as the DM reads it: frozen when the wave closed,
 /// so the labels and lines are what the world said then.
@@ -80,7 +67,7 @@ pub(crate) struct WaveReport {
     pub(crate) out_of_allowance: bool,
 }
 
-/// One wave, document `ghostlight.dungeon_wave.v1`, keyed by the `seq` of the
+/// One wave, document `ghostlight.dungeon_wave.v2`, keyed by the `seq` of the
 /// closed turn it followed. Opened once with its cells and closed once with its
 /// report; never reopened or deleted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +78,13 @@ pub(crate) struct WaveRecord {
     pub(crate) revision: u64,
     pub(crate) opened_now: u64,
     pub(crate) knobs: RecordedKnobs,
+    /// The window allowances the wave opened under: the ledger it finishes in
+    /// is reopened with these, whatever the DM has tuned since.
+    pub(crate) allowances: LaneTokens,
+    /// The DM's focus entries holding when the wave planned, and the nodes the
+    /// DM asked to run in it.
+    pub(crate) focus: Vec<Target>,
+    pub(crate) forced: Vec<Target>,
     pub(crate) cells: Vec<FrozenCell>,
     /// What the plan left out, frozen with the cells.
     pub(crate) deferred: Vec<(NodeId, Deferral)>,
@@ -142,6 +136,16 @@ impl WaveStore {
     #[cfg(test)]
     pub(crate) fn wave(&self, turn_seq: u64) -> Option<WaveRecord> {
         self.waves.get(&turn_seq).cloned()
+    }
+
+    /// Every node turn the closed waves report, as its distance from the focus
+    /// and the tokens it was charged.
+    pub(crate) fn node_turns(&self) -> Vec<(u8, u64)> {
+        self.waves
+            .values()
+            .filter_map(|wave| wave.report.as_ref())
+            .flat_map(|report| report.nodes.iter().map(|node| (node.distance, node.tokens)))
+            .collect()
     }
 
     pub(crate) fn contains(&self, turn_seq: u64) -> bool {
@@ -253,28 +257,39 @@ pub(crate) fn offscreen_view(waves: &[WaveRecord]) -> String {
 /// entry: finishes any wave left open, then plans and runs the wave the clock
 /// makes due. Holds the sweep lock, so it never overlaps a run-ahead sweep, and
 /// waits for it rather than dropping the wave a sweep would have blocked.
-pub(crate) async fn run_waves(host: &TimelineHost, scale: &Scale, turn_seq: u64) {
+pub(crate) async fn run_waves(host: &TimelineHost, turn_seq: u64) {
     let _running = host.sweeping.lock().await;
-    if let Err(error) = move_world(host, scale, turn_seq).await {
+    if let Err(error) = move_world(host, turn_seq).await {
         tracing::warn!(%error, turn_seq, "a world wave could not run");
     }
 }
 
-async fn move_world(host: &TimelineHost, scale: &Scale, turn_seq: u64) -> anyhow::Result<()> {
+async fn move_world(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<()> {
     let open = host.waves.lock().await.open_waves();
     for record in open {
-        if !finish(host, scale, record).await? {
+        if !finish(host, record).await? {
             return Ok(());
         }
     }
     if host.waves.lock().await.contains(turn_seq) {
         return Ok(());
     }
-    let Some(record) = plan(host, turn_seq).await? else {
-        return Ok(());
-    };
-    host.waves.lock().await.open_wave(record.clone())?;
-    finish(host, scale, record).await?;
+    let planned = plan(host, turn_seq).await?;
+    if let Some(record) = &planned {
+        host.waves.lock().await.open_wave(record.clone())?;
+    }
+    // The asked-for nodes belong to the wave that planned them, run or not.
+    {
+        let mut knobs = host.knobs.lock().await;
+        let mut next = knobs.current();
+        if !next.forced.is_empty() {
+            next.forced.clear();
+            knobs.replace(next)?;
+        }
+    }
+    if let Some(record) = planned {
+        finish(host, record).await?;
+    }
     Ok(())
 }
 
@@ -284,16 +299,24 @@ async fn move_world(host: &TimelineHost, scale: &Scale, turn_seq: u64) -> anyhow
 /// has passed, and a wave never turns a world whose clock has not moved.
 async fn plan(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<Option<WaveRecord>> {
     let world = host.world.snapshot().await?;
-    let opportunities = host.world.opportunities().await?;
+    let mut opportunities = host.world.opportunities().await?;
     let graph = host.world.agency_graph().await?;
     let mut hierarchy = host.world.hierarchy().await?;
+    // The player's room is the DM's `react`: a wave turning its people too would
+    // give them a second voice in the same moment.
+    let room = player_places(&world);
+    opportunities.retain(|opportunity| {
+        !world.place_of(opportunity.scope.subject_id).is_some_and(|place| room.contains(&place))
+    });
     for opportunity in &opportunities {
         hierarchy
             .last_attended
             .entry(opportunity.scope.subject_id)
             .or_insert(FictionalMinutes(0));
     }
-    let knobs = default_knobs();
+    let dm = host.knobs.lock().await.current();
+    let knobs = dm.gestalt()?;
+    let forced: Vec<NodeId> = dm.forced.iter().filter_map(|target| target.node(&hierarchy)).collect();
     let wave = plan_wave(
         WaveClock {
             world: world.world_id,
@@ -303,7 +326,8 @@ async fn plan(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<Option<WaveR
         &hierarchy,
         &opportunities,
         &graph,
-        &focus_of(&world),
+        &focus_of(&world, &hierarchy, &dm),
+        &forced,
         &knobs,
     )?;
     let cells = wave.frozen();
@@ -315,6 +339,9 @@ async fn plan(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<Option<WaveR
         revision: world.revision,
         opened_now: world.now.0,
         knobs: RecordedKnobs::of(&knobs),
+        allowances: dm.allowances,
+        focus: dm.standing(world.now.0).map(|lease| lease.target).collect(),
+        forced: dm.forced.clone(),
         cells,
         deferred: wave.deferred,
         report: None,
@@ -325,9 +352,9 @@ async fn plan(host: &TimelineHost, turn_seq: u64) -> anyhow::Result<Option<WaveR
 /// Runs an open wave's frozen cells under the window ledger it opened in and
 /// closes it with its report. False when a cell did not finish and the wave
 /// stays open: its unreached members resume at the next trigger.
-async fn finish(host: &TimelineHost, scale: &Scale, record: WaveRecord) -> anyhow::Result<bool> {
+async fn finish(host: &TimelineHost, record: WaveRecord) -> anyhow::Result<bool> {
     let world = host.world.snapshot().await?;
-    let window = Arc::new(host.window(record.revision, &world, scale.window)?);
+    let window = Arc::new(host.window(record.revision, &world, record.allowances)?);
     let port: Arc<dyn InferencePort> = window.clone();
     let runner = host.controllers.through(port);
     let ordinal = TickIndex(record.turn_seq);
@@ -367,18 +394,19 @@ async fn finish(host: &TimelineHost, scale: &Scale, record: WaveRecord) -> anyho
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         catalog::timeline_id,
+        knobs::{self, DmKnobs},
         play::tests::{ScriptedPort, call_event, output, text_event},
         state_layout::{prepare_admitted_state_layout, prepare_timeline_directory},
         timelines::{Shared, Timelines},
     };
     use ghostlight::{
         CommandBody, CommandId, ControllerModels, CreateWorldIntent, InferenceFault, InferenceOutput,
-        InferencePurpose, Lens, LensWeights, PreparedInference, PrincipalCommandIntent,
-        VerifiedPrincipalEvidence, WorldMailbox,
+        InferenceEvent, InferencePurpose, Lens, LensWeights, PlayPort, PreparedInference, PrincipalCommandIntent,
+        TickMinutes, VerifiedPrincipalEvidence, WorldMailbox, decode_authoring_calls, id_text,
     };
     use std::path::PathBuf;
     use tokio::sync::{Notify, Semaphore, mpsc};
@@ -400,15 +428,25 @@ mod tests {
 
     /// One timeline whose world holds a player and a `Warden` an operational
     /// agent decides for, on a state root the test can reopen.
-    struct Fixture {
+    pub(crate) struct Fixture {
         _directory: tempfile::TempDir,
         root: PathBuf,
-        id: String,
-        scale: Scale,
+        pub(crate) id: String,
     }
 
     impl Fixture {
-        async fn new() -> Self {
+        /// The Warden stands in a gatehouse down the road from the player: out
+        /// of the player's room, so a wave may turn him.
+        pub(crate) async fn new() -> Self {
+            Self::build(true).await
+        }
+
+        /// The Warden stands in the player's own room.
+        async fn in_the_room() -> Self {
+            Self::build(false).await
+        }
+
+        async fn build(warden_away: bool) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(directory.path()).unwrap();
             prepare_admitted_state_layout(&root).unwrap();
@@ -450,19 +488,47 @@ mod tests {
                     .await
                     .unwrap();
             }
+            if warden_away {
+                let snapshot = world.snapshot().await.unwrap();
+                let warden = snapshot.subjects.iter().find(|subject| subject.label == "Warden").unwrap().id;
+                let commons = snapshot.place_of(warden).unwrap();
+                let commons = id_text(commons);
+                let warden = id_text(warden);
+                let declare_place = serde_json::json!({"handle": "gate", "label": "Gatehouse", "container": null}).to_string();
+                let declare_route = serde_json::json!({
+                    "handle": "road",
+                    "label": "The Road",
+                    "from": {"ref": "existing", "value": commons},
+                    "to": {"ref": "draft", "value": "gate"},
+                    "access": {"access": "public"},
+                    "cost": 1,
+                })
+                .to_string();
+                let relocate = serde_json::json!({
+                    "subject": {"ref": "existing", "value": warden},
+                    "via": {"ref": "draft", "value": "road"},
+                })
+                .to_string();
+                let decoded = decode_authoring_calls(&[
+                    ("declare_place", declare_place.as_str()),
+                    ("declare_route", declare_route.as_str()),
+                    ("relocate", relocate.as_str()),
+                ])
+                .unwrap();
+                PlayPort::new(world.clone()).submit_patch(CommandId::new(), decoded.patch).await.unwrap();
+            }
             drop(world);
             task.await.unwrap();
             Self {
                 _directory: directory,
                 root,
                 id,
-                scale: Scale::from_reader(|_| None),
             }
         }
 
         /// The timelines of one process life over `inference`, and the signal
         /// that a world owner stopped.
-        fn open(&self, inference: Arc<dyn InferencePort>) -> (Timelines, mpsc::UnboundedReceiver<String>) {
+        pub(crate) fn open(&self, inference: Arc<dyn InferencePort>) -> (Timelines, mpsc::UnboundedReceiver<String>) {
             let (fatal, stopped) = mpsc::unbounded_channel();
             let timelines = Timelines::new(
                 self.root.clone(),
@@ -482,11 +548,19 @@ mod tests {
         output(receipt, vec![call_event("act", "speak", serde_json::json!({"text": text}))])
     }
 
-    async fn advance(host: &TimelineHost, minutes: u32) {
+    pub(crate) async fn advance(host: &TimelineHost, minutes: u32) {
         host.world
             .submit_clock(CommandId::new(), TickMinutes::new(minutes).unwrap())
             .await
             .unwrap();
+    }
+
+    /// Sets what the timeline's lanes may spend in a window.
+    async fn allow(host: &TimelineHost, set: impl FnOnce(&mut LaneTokens)) {
+        let mut store = host.knobs.lock().await;
+        let mut doc = store.current();
+        set(&mut doc.allowances);
+        store.replace(doc).unwrap();
     }
 
     async fn wave_of(host: &TimelineHost, turn_seq: u64) -> Option<WaveRecord> {
@@ -506,7 +580,7 @@ mod tests {
         advance(&host, 400).await;
         let before = host.world.snapshot().await.unwrap();
 
-        run_waves(&host, &fixture.scale, 1).await;
+        run_waves(&host, 1).await;
 
         let wave = wave_of(&host, 1).await.expect("the wave was frozen under its turn");
         let report = wave.report.expect("and closed");
@@ -536,15 +610,15 @@ mod tests {
         let port = ScriptedPort::new(vec![speaks("w0", "The gate holds.")]);
         let (timelines, _stopped) = fixture.open(port.clone());
         let host = timelines.host(&fixture.id).await.unwrap();
-        run_waves(&host, &fixture.scale, 1).await;
-        run_waves(&host, &fixture.scale, 2).await;
+        run_waves(&host, 1).await;
+        run_waves(&host, 2).await;
         assert!(port.seen_requests().is_empty(), "no time passed, so nothing was due");
         advance(&host, 59).await;
-        run_waves(&host, &fixture.scale, 3).await;
+        run_waves(&host, 3).await;
         assert!(port.seen_requests().is_empty(), "one minute short of the band");
         assert!(wave_of(&host, 3).await.is_none(), "an empty wave is not frozen");
         advance(&host, 1).await;
-        run_waves(&host, &fixture.scale, 4).await;
+        run_waves(&host, 4).await;
         assert_eq!(port.seen_requests().len(), 1, "the band's period has passed");
     }
 
@@ -556,11 +630,11 @@ mod tests {
         let (timelines, _stopped) = fixture.open(port.clone());
         let host = timelines.host(&fixture.id).await.unwrap();
         advance(&host, 400).await;
-        run_waves(&host, &fixture.scale, 1).await;
-        run_waves(&host, &fixture.scale, 2).await;
+        run_waves(&host, 1).await;
+        run_waves(&host, 2).await;
         assert_eq!(port.seen_requests().len(), 1, "the Warden took its turn at 400 and is not due at 400");
         advance(&host, 60).await;
-        run_waves(&host, &fixture.scale, 3).await;
+        run_waves(&host, 3).await;
         assert_eq!(port.seen_requests().len(), 2);
     }
 
@@ -573,9 +647,9 @@ mod tests {
         let (timelines, _stopped) = fixture.open(port.clone());
         let host = timelines.host(&fixture.id).await.unwrap();
         advance(&host, 400).await;
-        run_waves(&host, &fixture.scale, 1).await;
+        run_waves(&host, 1).await;
         advance(&host, 400).await;
-        run_waves(&host, &fixture.scale, 1).await;
+        run_waves(&host, 1).await;
         assert_eq!(port.seen_requests().len(), 1);
         let mut waves = host.waves.lock().await;
         assert!(waves.contains(1) && !waves.contains(7));
@@ -595,14 +669,14 @@ mod tests {
         let (timelines, mut stopped) = fixture.open(down.clone());
         let host = timelines.host(&fixture.id).await.unwrap();
         advance(&host, 400).await;
-        run_waves(&host, &fixture.scale, 1).await;
+        run_waves(&host, 1).await;
         let open = wave_of(&host, 1).await.unwrap();
         assert!(open.report.is_none(), "a cell that did not finish leaves the wave open");
         assert_eq!(host.waves.lock().await.open_waves().len(), 1);
         // A wave left open holds the world's next one back: the open wave is
         // finished first, and a trigger that cannot finish it plans nothing.
         down.push_answer(Err(InferenceFault::retryable("the connector is still down")));
-        run_waves(&host, &fixture.scale, 2).await;
+        run_waves(&host, 2).await;
         assert!(wave_of(&host, 2).await.is_none(), "no second wave while one is open");
         assert_eq!(host.waves.lock().await.open_waves().len(), 1);
         drop(host);
@@ -612,7 +686,7 @@ mod tests {
         let up = ScriptedPort::new(vec![speaks("w0", "The gate holds.")]);
         let (timelines, _stopped) = fixture.open(up.clone());
         let host = timelines.host(&fixture.id).await.unwrap();
-        run_waves(&host, &fixture.scale, 2).await;
+        run_waves(&host, 2).await;
         let finished = wave_of(&host, 1).await.unwrap();
         assert!(finished.report.is_some(), "the open wave was finished");
         assert_eq!(finished.cells, open.cells, "as frozen");
@@ -628,13 +702,13 @@ mod tests {
     /// reported as waiting, never dropped, and the provider is not called.
     #[tokio::test]
     async fn an_exhausted_wave_allowance_defers_the_node_and_reports_it() {
-        let mut fixture = Fixture::new().await;
-        fixture.scale.window = ghostlight::LaneTokens { wave: 0, elaboration: u64::MAX };
+        let fixture = Fixture::new().await;
         let port = ScriptedPort::new(vec![speaks("w0", "Unheard.")]);
         let (timelines, _stopped) = fixture.open(port.clone());
         let host = timelines.host(&fixture.id).await.unwrap();
+        allow(&host, |allowances| allowances.wave = 0).await;
         advance(&host, 400).await;
-        run_waves(&host, &fixture.scale, 1).await;
+        run_waves(&host, 1).await;
         assert!(port.seen_requests().len() <= 1);
         let report = wave_of(&host, 1).await.unwrap().report.expect("a budget stop closes the wave");
         assert!(report.out_of_allowance);
@@ -660,7 +734,10 @@ mod tests {
             turn_seq,
             revision: 1,
             opened_now: 0,
-            knobs: RecordedKnobs::of(&default_knobs()),
+            knobs: DmKnobs::default().knobs,
+            allowances: DmKnobs::default().allowances,
+            focus: Vec::new(),
+            forced: Vec::new(),
             cells: Vec::new(),
             deferred: Vec::new(),
             report,
@@ -758,7 +835,7 @@ mod tests {
         let (timelines, _stopped) = fixture.open(port.clone());
         let host = timelines.host(&fixture.id).await.unwrap();
         advance(&host, 400).await;
-        run_waves(&host, &fixture.scale, 1).await;
+        run_waves(&host, 1).await;
         {
             let mut waves = host.waves.lock().await;
             waves.open_wave(record(2, None)).unwrap();
@@ -779,9 +856,170 @@ mod tests {
             first.find("Off-screen since").unwrap() < first.find("The player writes:").unwrap(),
             "the view opens before the player's words"
         );
+        assert!(first.contains("The world beyond the room, and the gears you may turn"), "{first}");
+        assert!(first.contains("60, 360, 1440, 10080") && first.contains("Depth 2"), "the knobs as they stand");
+        assert!(first.contains("wave 200000 tokens, elaboration 200000 tokens"));
+        assert!(first.contains("The player's focus runs world."), "the focus path by label");
+        assert!(first.contains("band 0: ") && first.contains("over 1 node turns"), "what the wave's node turn cost");
         host.play.run(&who, Uuid::new_v4().to_string(), "I wait again.".into()).await.unwrap();
         let second = serde_json::to_string(&port.seen_requests()[3]).unwrap();
         assert!(!second.contains("Off-screen since your last turn") && !second.contains("Crown"), "{second}");
+    }
+
+    /// A DM round that makes `calls` and ends the turn, and the narration after.
+    fn dm_turn_script(calls: Vec<(&str, serde_json::Value)>) -> Vec<InferenceOutput> {
+        let mut events: Vec<InferenceEvent> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(number, (name, arguments))| call_event(&format!("c{number}"), name, arguments))
+            .collect();
+        events.push(call_event("end", crate::play::END_TURN_TOOL, serde_json::json!({})));
+        vec![output("r0", events), output("proj-0", vec![text_event("You wait.")])]
+    }
+
+    /// Spec test `tune persists`: a depth the DM tuned survives a process
+    /// restart, and the next wave records the knobs it planned under.
+    #[tokio::test]
+    async fn a_tuned_depth_survives_a_restart_and_is_recorded_in_the_next_wave() {
+        let fixture = Fixture::new().await;
+        let port = ScriptedPort::new(dm_turn_script(vec![(
+            crate::play::TUNE_TOOL,
+            serde_json::json!({"depth": 3, "bands": [10, 60], "wave_allowance": 90000}),
+        )]));
+        let (timelines, mut stopped) = fixture.open(port.clone());
+        let host = timelines.host(&fixture.id).await.unwrap();
+        assert_eq!(host.knobs.lock().await.current(), DmKnobs::default(), "a Begin's knobs until the DM tunes");
+        host.play.run(&principal(), Uuid::new_v4().to_string(), "I wait.".into()).await.unwrap();
+        assert_eq!(host.knobs.lock().await.current().knobs.depth, 3);
+        drop(host);
+        drop(timelines);
+        stopped.recv().await.expect("the world owner stopped with the process");
+
+        let up = ScriptedPort::new(vec![speaks("w0", "The gate holds.")]);
+        let (timelines, _stopped) = fixture.open(up.clone());
+        let host = timelines.host(&fixture.id).await.unwrap();
+        let kept = host.knobs.lock().await.current();
+        assert_eq!((kept.knobs.depth, kept.knobs.bands.clone(), kept.allowances.wave), (3, vec![10, 60], 90_000));
+        advance(&host, 20).await;
+        run_waves(&host, 1).await;
+        let wave = wave_of(&host, 1).await.expect("the Warden was due past the tuned band");
+        assert_eq!((wave.knobs.depth, wave.knobs.bands.clone()), (3, vec![10, 60]));
+        assert_eq!(wave.allowances.wave, 90_000, "the wave records the allowances its ledger opened with");
+    }
+
+    /// Spec test `lease closes lazily`: a DM focus entry holds for the waves
+    /// inside its lease and is gone from the first wave after it; the document
+    /// keeps the entry until the DM next tunes.
+    #[tokio::test]
+    async fn a_dm_focus_entry_closes_in_the_first_wave_after_its_lease() {
+        let fixture = Fixture::new().await;
+        let port = ScriptedPort::new(vec![speaks("w0", "One."), speaks("w1", "Two."), speaks("w2", "Three.")]);
+        let (timelines, _stopped) = fixture.open(port.clone());
+        let host = timelines.host(&fixture.id).await.unwrap();
+        let world = host.world.snapshot().await.unwrap();
+        let gate = world.places.iter().find(|place| place.label == "Gatehouse").unwrap().id;
+        {
+            let mut store = host.knobs.lock().await;
+            let asked = serde_json::json!({
+                "bands": [10],
+                "focus_add": [{"target": id_text(gate), "lease_minutes": 60}],
+            });
+            let (next, _) = knobs::tune(&store.current(), &asked.to_string(), &world, world.now.0).unwrap();
+            store.replace(next).unwrap();
+        }
+        for (minutes, turn) in [(20, 1), (20, 2), (30, 3)] {
+            advance(&host, minutes).await;
+            run_waves(&host, turn).await;
+        }
+        let held = vec![Target::Place(gate)];
+        assert_eq!(wave_of(&host, 1).await.unwrap().focus, held, "inside the lease, at minute 20");
+        assert_eq!(wave_of(&host, 2).await.unwrap().focus, held, "inside the lease, at minute 40");
+        assert!(wave_of(&host, 3).await.unwrap().focus.is_empty(), "at minute 70 the lease has ended");
+
+        let hierarchy = host.world.hierarchy().await.unwrap();
+        let dm = host.knobs.lock().await.current();
+        assert_eq!(dm.focus.len(), 1, "demotion is lazy: the entry stays until the next tune");
+        let looks_at_gate = |now: u64| {
+            let mut then = world.clone();
+            then.now = FictionalMinutes(now);
+            focus_of(&then, &hierarchy, &dm).places.contains(&gate)
+        };
+        assert!(looks_at_gate(59), "a lease of 60 holds at minute 59");
+        assert!(!looks_at_gate(60), "and has ended at minute 60");
+    }
+
+    /// What `run_world` of the player's own place does to a timeline whose clock
+    /// has not moved, with the wave lane allowing `wave` tokens: the wave it
+    /// froze, whether the Warden acted, and the knobs after.
+    async fn forced_wave(wave: u64) -> (WaveRecord, bool, DmKnobs, usize) {
+        let fixture = Fixture::new().await;
+        let port = ScriptedPort::new(vec![]);
+        let (timelines, _stopped) = fixture.open(port.clone());
+        let host = timelines.host(&fixture.id).await.unwrap();
+        allow(&host, |allowances| allowances.wave = wave).await;
+        let world = host.world.snapshot().await.unwrap();
+        let commons = id_text(player_places(&world)[0]);
+        for answer in dm_turn_script(vec![(crate::play::RUN_WORLD_TOOL, serde_json::json!({"targets": [commons]}))]) {
+            port.push_answer(Ok(answer));
+        }
+        port.push_answer(Ok(speaks("w0", "The gate holds.")));
+        host.play.run(&principal(), Uuid::new_v4().to_string(), "I wait.".into()).await.unwrap();
+        assert_eq!(host.knobs.lock().await.current().forced.len(), 1, "queued until a wave takes it");
+        let seq = host.play.last_logged().await;
+        run_waves(&host, seq).await;
+        let log = host.world.operator_log().await.unwrap();
+        let wave = wave_of(&host, seq).await.expect("the asked-for node froze a wave though nothing was due");
+        let acted = log.iter().any(|act| act.speaker_label == "Warden");
+        (wave, acted, host.knobs.lock().await.current(), port.seen_requests().len())
+    }
+
+    /// Spec test `run_world forces within allowance`: a node the DM named runs
+    /// in the post-turn wave though its band has not passed, and the wave takes
+    /// the request with it.
+    #[tokio::test]
+    async fn run_world_runs_a_node_that_is_not_due() {
+        let (wave, acted, after, requests) = forced_wave(200_000).await;
+        let report = wave.report.expect("closed");
+        assert_eq!(report.nodes.len(), 1);
+        assert_eq!(report.nodes[0].label, "world");
+        assert!(acted, "the Warden took the turn the DM asked for");
+        assert_eq!(wave.opened_now, 0, "no time had passed: only the DM's ask made it due");
+        assert_eq!(wave.forced.len(), 1);
+        assert!(after.forced.is_empty(), "the wave took the request");
+        assert_eq!(requests, 3, "the DM's round, its narration and the Warden's turn");
+    }
+
+    /// The same ask with the wave allowance spent: the node is reported
+    /// deferred for the allowance, no provider is called for it and the request
+    /// is still the wave's, not carried to the next.
+    #[tokio::test]
+    async fn a_run_world_past_the_allowance_is_reported_deferred() {
+        let (wave, acted, after, requests) = forced_wave(0).await;
+        let report = wave.report.expect("a budget stop closes the wave");
+        assert!(report.out_of_allowance);
+        assert!(report.waiting.iter().any(|node| node.reason == Deferral::Allowance), "{report:?}");
+        assert!(!acted && requests == 2, "the Warden never reached the provider");
+        assert!(after.forced.is_empty());
+    }
+
+    /// The player's room is the DM's `react`: a wave gives its people no turn,
+    /// forced or due.
+    #[tokio::test]
+    async fn a_wave_gives_no_turn_to_the_players_room() {
+        let fixture = Fixture::in_the_room().await;
+        let port = ScriptedPort::new(vec![speaks("w0", "Doubled.")]);
+        let (timelines, _stopped) = fixture.open(port.clone());
+        let host = timelines.host(&fixture.id).await.unwrap();
+        let world = host.world.snapshot().await.unwrap();
+        let mut doc = host.knobs.lock().await.current();
+        doc.knobs.bands = vec![1];
+        let room = serde_json::json!({"targets": [id_text(player_places(&world)[0])]}).to_string();
+        doc.forced = knobs::run_world(&room, &world).unwrap();
+        host.knobs.lock().await.replace(doc).unwrap();
+        advance(&host, 400).await;
+        run_waves(&host, 1).await;
+        assert!(port.seen_requests().is_empty(), "the Warden stands in the player's room");
+        assert!(wave_of(&host, 1).await.is_none());
     }
 
     /// A port that holds the operational agent's call until the test lets it
@@ -826,8 +1064,7 @@ mod tests {
         advance(&host, 400).await;
         let waving = {
             let host = host.clone();
-            let scale = fixture.scale.clone();
-            tokio::spawn(async move { run_waves(&host, &scale, 1).await })
+            tokio::spawn(async move { run_waves(&host, 1).await })
         };
         tokio::time::timeout(std::time::Duration::from_secs(20), held.entered.notified())
             .await

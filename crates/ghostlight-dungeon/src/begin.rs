@@ -20,7 +20,7 @@ use crate::{
 use chrono::Utc;
 use ghostlight::{
     CommandBody, CommandId, ControllerError, CreateJurisdictionIntent, CreateWorldIntent,
-    EvidenceSource, LaneTokens, Lens, LensWeights, MailboxError, PrincipalCommandIntent, SeedPort, SubjectKind,
+    EvidenceSource, Lens, LensWeights, MailboxError, PrincipalCommandIntent, SeedPort, SubjectKind,
     VerifiedPrincipalEvidence, WorldEra, WorldPhase, WorldSnapshot,
 };
 use sha2::{Digest, Sha256};
@@ -44,21 +44,14 @@ pub(crate) struct Scale {
     /// Seed sessions Begin may spend before approving: the credit bound of a
     /// Begin, one model round trip each.
     pub(crate) seed_sessions: usize,
-    /// Elaboration sessions one run-ahead trigger may start.
-    pub(crate) sweep_sessions: usize,
     /// Permits one run-ahead sweep may hold at once.
     pub(crate) sweep_permits: usize,
-    /// What each background lane may spend in one post-turn window, in tokens.
-    /// Unset is unbounded: the ruled credit burn spends without a cap, and the
-    /// ledger reports.
-    pub(crate) window: LaneTokens,
 }
 
 const DEFAULT_PERSON_TARGET: u32 = 8;
 const DEFAULT_INSTITUTION_TARGET: u32 = 2;
 const DEFAULT_POPULATION_TARGET: u32 = 1;
 const DEFAULT_SEED_SESSIONS: usize = 2;
-const DEFAULT_SWEEP_SESSIONS: usize = 4;
 const DEFAULT_SWEEP_PERMITS: usize = 2;
 
 impl Scale {
@@ -83,12 +76,7 @@ impl Scale {
                 ),
             ]),
             seed_sessions: number(&read, "GHOSTLIGHT_BEGIN_SEED_SESSIONS", DEFAULT_SEED_SESSIONS),
-            sweep_sessions: number(&read, "GHOSTLIGHT_SWEEP_SESSIONS", DEFAULT_SWEEP_SESSIONS),
             sweep_permits: number(&read, "GHOSTLIGHT_SWEEP_PERMITS", DEFAULT_SWEEP_PERMITS).max(1),
-            window: LaneTokens {
-                wave: number(&read, "GHOSTLIGHT_WINDOW_WAVE_TOKENS", u64::MAX),
-                elaboration: number(&read, "GHOSTLIGHT_WINDOW_ELABORATION_TOKENS", u64::MAX),
-            },
         }
     }
 }
@@ -923,10 +911,15 @@ pub(crate) mod tests {
     /// and the lane's ledger stays empty.
     #[tokio::test]
     async fn an_exhausted_elaboration_allowance_refuses_the_sweep_before_the_provider() {
-        let mut rig = deferred_rig();
-        rig.scale = Arc::new(Scale { window: LaneTokens { wave: u64::MAX, elaboration: 0 }, ..(*rig.scale).clone() });
+        let rig = deferred_rig();
         let begun = begin_vault(&rig, Uuid::new_v4()).await;
         let host = rig.timelines.host(&begun.timeline).await.unwrap();
+        {
+            let mut knobs = host.knobs.lock().await;
+            let mut none = knobs.current();
+            none.allowances.elaboration = 0;
+            knobs.replace(none).unwrap();
+        }
         let draft = host.world.snapshot().await.unwrap();
         rig.port.push(Ok(author("seed-1", &draft, &["a", "b"])));
         rig.port.push(Ok(author("seed-2", &draft, &["c", "d"])));
@@ -938,7 +931,7 @@ pub(crate) mod tests {
         eventually(async || rig.port.seen_requests().into_iter().skip(2).find(|request| prompt_text(request).contains(NOTE))).await;
         let revision = host.world.snapshot().await.unwrap().revision;
         let window = ghostlight::RunId::new(&format!("window-{revision}")).unwrap();
-        assert_eq!(host.background.lane_spent(&window).unwrap(), LaneTokens { wave: 0, elaboration: 0 });
+        assert_eq!(host.background.lane_spent(&window).unwrap(), ghostlight::LaneTokens { wave: 0, elaboration: 0 });
     }
 
     /// Genesis stands the player at the commons, which no seed populates: a
@@ -1161,12 +1154,11 @@ pub(crate) mod tests {
         assert_eq!(scale.targets[&SubjectKind::Person], 8);
         assert_eq!(scale.targets[&SubjectKind::Institution], 2);
         assert_eq!(scale.targets[&SubjectKind::Population], 1);
-        assert_eq!((scale.seed_sessions, scale.sweep_sessions, scale.sweep_permits), (2, 4, 2));
+        assert_eq!((scale.seed_sessions, scale.sweep_permits), (2, 2));
         let moved = Scale::from_reader(|name| {
             match name {
                 "GHOSTLIGHT_BEGIN_PERSON_TARGET" => Some("12"),
                 "GHOSTLIGHT_BEGIN_SEED_SESSIONS" => Some("3"),
-                "GHOSTLIGHT_SWEEP_SESSIONS" => Some("junk"),
                 "GHOSTLIGHT_SWEEP_PERMITS" => Some("0"),
                 _ => None,
             }
@@ -1174,7 +1166,6 @@ pub(crate) mod tests {
         });
         assert_eq!(moved.targets[&SubjectKind::Person], 12);
         assert_eq!(moved.seed_sessions, 3);
-        assert_eq!(moved.sweep_sessions, 4, "an unreadable override is the default");
         assert_eq!(moved.sweep_permits, 1, "a sweep always holds at least one permit");
     }
 

@@ -6,6 +6,7 @@ mod catalog;
 mod heimdall;
 mod idunn_health;
 mod invite;
+mod knobs;
 mod page;
 #[cfg(test)]
 mod playtest;

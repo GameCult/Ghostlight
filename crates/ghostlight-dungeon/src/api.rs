@@ -440,7 +440,7 @@ async fn play(
                 .await
                 .is_some_and(|view| view.state == PlayTurnState::Closed);
         if closed {
-            run_waves(&spawned, &state.scale, spawned.play.last_logged().await).await;
+            run_waves(&spawned, spawned.play.last_logged().await).await;
             if let Some(evidence) = evidence_of(&state.catalog, state.vaults.as_ref(), &spawned, &timeline).await {
                 run_ahead(&spawned, evidence, &state.scale).await;
             }
